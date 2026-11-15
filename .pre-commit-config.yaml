@@ -1,0 +1,24 @@
+# 本地提交门禁：提交前自动执行，失败则提交被拒绝
+# 启用方式（装进项目 venv）：
+#   .venv/Scripts/pip install pre-commit
+#   .venv/Scripts/pre-commit install
+# 之后每次 git commit 自动触发；只检查本次改动的文件，存量代码不误伤。
+
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      # 高信号规则：F(pyflakes 未定义名/未用变量) + E9(语法级错误)
+      # 故意不开全量规则集，避免 10k 行存量代码噪音
+      - id: ruff
+        args: [--select, "F,E9", --fix]
+
+  - repo: local
+    hooks:
+      - id: arch-gate
+        name: AST 架构门禁（规则①模块级env ②代理嗅探 ③裸except）
+        # 依赖项目 venv：pre-commit 装在 .venv 里，python 即 venv 解释器
+        entry: python -m pytest tests/test_arch_gate.py -q
+        language: system
+        types: [python]
+        pass_filenames: false

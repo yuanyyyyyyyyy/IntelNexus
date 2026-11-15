@@ -136,24 +136,17 @@ def render_results_panels(view=None):
         st.markdown("---")
         st.markdown(f"## {icon('link', 'lg', 'terracotta')} {get_text('results_evidence_title')}", unsafe_allow_html=True)
         st.metric(get_text("label_evidence_coverage"), f"{ev['coverage']:.0%}")
+        # 延迟 import：evidence_links 引用本模块 _esc/_safe_md_url，模块级成环
+        from intelnexus.ui.evidence_links import build_claim_entry_html, claim_ref_map
+        # 角标编号反向映射：与报告内 <sup>[n]</sup> 同一编号权威（build_ref_index）；
+        # 点击联动由浏览器原生 fragment 导航 + styles.py 的 :target 动画完成
+        ref_by_claim = claim_ref_map(ev)
         with st.expander(get_text("evidence_details_expander")):
-            for claim in ev["claims"][:10]:
-                if claim["is_unsupported"]:
-                    st.markdown(f"{icon('error', 'sm', 'error')} _{_esc(claim['text'][:80])}..._ "
-                                f"— **{get_text('label_no_direct_evidence')}**",
-                                unsafe_allow_html=True)
-                else:
-                    best = claim["evidence"][0]
-                    st.markdown(f"{icon('success', 'sm', 'sage')} _{_esc(claim['text'][:80])}..._",
-                                unsafe_allow_html=True)
-                    # 外部 url 先过安全处理；不合法/伪协议时降级为转义纯文本，不渲染链接
-                    safe_url = _safe_md_url(best.get('url', ''))
-                    if safe_url:
-                        link_part = f"[{get_text('link_view_original')}]({safe_url})"
-                    else:
-                        link_part = f"{_esc(best.get('url', ''))} ({get_text('link_view_original')})"
-                    st.markdown(f" → {get_text('label_confidence')} {best['confidence']:.2f} | "
-                                f"{link_part}")
+            # 渲染全部 claim：角标锚点必须条条有落点（截断会让部分角标点击
+            # 无效）；expander 默认收起，展开长度即「证据明细」的本意
+            for i, claim in enumerate(ev["claims"]):
+                st.markdown(build_claim_entry_html(claim, i, ref_by_claim.get(i)),
+                            unsafe_allow_html=True)
 
     # 行动项清单面板
     actions = _get("action_items", [])

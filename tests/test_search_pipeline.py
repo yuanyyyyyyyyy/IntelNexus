@@ -77,7 +77,7 @@ class TestOllamaPreflight:
     def test_connection_error(self, mock_base):
         import requests
         from intelnexus.core.llm.utils import check_ollama_model_available
-        with patch("intelnexus.core.llm.utils.requests.get",
+        with patch("intelnexus.core.llm.utils.http_get",
                    side_effect=requests.exceptions.ConnectionError()):
             ok, msg = check_ollama_model_available("qwen2.5:7b", timeout=2.0)
         assert ok is False
@@ -88,7 +88,7 @@ class TestOllamaPreflight:
         from intelnexus.core.llm.utils import check_ollama_model_available
         fake_resp = MagicMock()
         fake_resp.json.return_value = {"models": [{"name": "qwen2.5:7b"}]}
-        with patch("intelnexus.core.llm.utils.requests.get", return_value=fake_resp):
+        with patch("intelnexus.core.llm.utils.http_get", return_value=fake_resp):
             ok, msg = check_ollama_model_available("llama3.1:8b", timeout=2.0)
         assert ok is False
         assert "未找到" in msg
@@ -98,7 +98,7 @@ class TestOllamaPreflight:
         from intelnexus.core.llm.utils import check_ollama_model_available
         fake_resp = MagicMock()
         fake_resp.json.return_value = {"models": [{"name": "qwen2.5:7b"}, {"name": "llava:7b"}]}
-        with patch("intelnexus.core.llm.utils.requests.get", return_value=fake_resp):
+        with patch("intelnexus.core.llm.utils.http_get", return_value=fake_resp):
             ok, msg = check_ollama_model_available("qwen2.5:7b", timeout=2.0)
         assert ok is True
         assert msg == ""

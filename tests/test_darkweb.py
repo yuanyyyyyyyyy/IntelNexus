@@ -2,6 +2,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from intelnexus.search_app import darkweb as dw
 
@@ -109,7 +110,7 @@ def test_fetch_ahmia_parses_onion_links(monkeypatch):
     monkeypatch.setattr(dw, "ENABLE_DARKWEB", True)
     resp = _html_response(AHMIA_HTML)
     # 实现用 requests.Session()（需保持 cookie 跨两次请求），故 patch Session 而非模块级 get
-    with patch.object(dw.requests, "Session") as session_cls:
+    with patch.object(requests, "Session") as session_cls:
         session_cls.return_value.get.return_value = resp
         results = dw.fetch_ahmia_results("leak")
     links = [r["link"] for r in results]
@@ -129,7 +130,7 @@ def test_fetch_ahmia_encodes_query(monkeypatch):
         captured["url"] = url
         return _html_response(AHMIA_HTML)
 
-    with patch.object(dw.requests, "Session") as session_cls:
+    with patch.object(requests, "Session") as session_cls:
         session_cls.return_value.get.side_effect = fake_get
         dw.fetch_ahmia_results("data breach test")
     assert "data%20breach%20test" in captured["url"]
@@ -144,7 +145,7 @@ def test_fetch_ahmia_retries_with_hidden_token(monkeypatch):
         calls.append((url, kwargs.get("params")))
         return _html_response(AHMIA_SHELL_HTML if len(calls) == 1 else AHMIA_HTML)
 
-    with patch.object(dw.requests, "Session") as session_cls:
+    with patch.object(requests, "Session") as session_cls:
         session_cls.return_value.get.side_effect = fake_get
         results = dw.fetch_ahmia_results("leak")
 

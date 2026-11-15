@@ -1,6 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
 
+REM Pin CWD to this script's folder: Streamlit discovers .streamlit/config.toml
+REM (theme/fonts, fileWatcherType) from the process CWD. Launching from another
+REM directory silently loses them (torchvision console noise, UI theme reset).
+cd /d "%~dp0"
+
 echo [IntelNexus] Starting IntelNexus...
 
 REM ---- Prefer the project venv created by setup.bat ----

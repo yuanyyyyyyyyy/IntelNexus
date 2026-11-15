@@ -16,6 +16,7 @@ import time
 from typing import Dict, List, Optional
 
 from intelnexus.core.logger import get_logger
+from intelnexus.core.search.errchan import append_last_error, set_last_error
 from intelnexus.search_app.darkweb import (
     CUSTOM_SITE_LAST_ERRORS,
     get_darkweb_results,
@@ -67,7 +68,7 @@ class DarkWebSource(BaseSearchSource):
                 self.tor_port, self.ui_sites)
         except Exception as e:
             logger.warning(f"DarkWebSource 检索失败: {e}")
-            self.last_error = f"{type(e).__name__}: {e}"[:200]
+            set_last_error(self, f"{type(e).__name__}: {e}"[:200])
             return []
         # R5：0 条先重试一次（Ahmia 软限流/壳页抖动多为瞬时），仍为 0 则写可观测
         # 信号——健康面板由「无相关结果」变为「检索异常+原因」，不再无解释。
@@ -80,13 +81,13 @@ class DarkWebSource(BaseSearchSource):
             except Exception as e:
                 logger.warning(f"DarkWebSource 重试失败: {e}")
         if not raw:
-            self.last_error = ("暗网引擎返回 0 条（Ahmia 可能限流/抖动，或该查询"
-                               "在暗网索引无覆盖；稍候重试或换威胁类关键词）")
+            set_last_error(self, ("暗网引擎返回 0 条（Ahmia 可能限流/抖动，或该查询"
+                                  "在暗网索引无覆盖；稍候重试或换威胁类关键词）"))
         # 保留降级警告：不能被无条件清空，否则「Tor 不通」在健康面板上永远不可见。
         # R7a（2026-10-20）：仅在确有降级警告时覆盖——此前无条件赋值会把 R5b 的
         # 「0 条重试后仍空」信号冲掉，健康面板退回无解释的「无相关结果」。
-        if tor_warning:
-            self.last_error = tor_warning
+        # 批次F6：经统一通道写入——非空才覆盖（R7a 底线①），语义与原 if 相同
+        set_last_error(self, tor_warning)
         # R1：自定义站点失败原因透出——拼进 last_error，空结果时随源进健康面板。
         # 已知边界：registry 对非空结果路径会清 last_error（F3），故「站点失败但
         # Ahmia 有结果」时仍可能不可见；彻底修复需 registry 收口（见 P2 路线）。
@@ -94,8 +95,7 @@ class DarkWebSource(BaseSearchSource):
             if CUSTOM_SITE_LAST_ERRORS:
                 detail = "; ".join(f"{k}: {v}"
                                    for k, v in list(CUSTOM_SITE_LAST_ERRORS.items())[:3])
-                self.last_error = f"{self.last_error}; " if self.last_error else ""
-                self.last_error += f"自定义源失败 — {detail}"
+                append_last_error(self, f"自定义源失败 — {detail}")
         except Exception:
             pass
         return self.normalize_results(raw)

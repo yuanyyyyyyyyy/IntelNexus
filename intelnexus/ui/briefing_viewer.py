@@ -143,13 +143,39 @@ def render_briefing_preview():
     # 会被正确渲染在 container 内部，而非作为 div 的兄弟元素。
     # CSS 通过 [data-key="bf-output"] 定位容器样式。
     with st.container(key="bf-output"):
-        st.markdown(st.session_state.current_briefing)
+        # 证据角标显示层联动（2026-11-15）：与搜索报告同一套编号权威
+        # （build_ref_index）与转换函数。仅当该简报带证据链数据时转换 +
+        # 开 HTML 渲染；旧简报/无证据数据保持原样渲染（存储文本不动）。
+        bf_md = st.session_state.current_briefing
+        bf_ev = None
+        bf_filename = st.session_state.get("current_briefing_filename")
+        if bf_filename:
+            bf_ev = get_briefing_history().load_briefing_evidence(bf_filename)
+        if bf_ev and bf_ev.get("claims"):
+            # 延迟 import：evidence_links 引用 results 的转义/URL 安全助手
+            from intelnexus.ui.evidence_links import transform_badges
+            bf_md = transform_badges(bf_md, bf_ev)
+        st.markdown(bf_md, unsafe_allow_html=bool(bf_ev and bf_ev.get("claims")))
+
+        # 证据链面板（与搜索结果页同构）：锚点 id 与角标成对，点报告角标
+        # 可跳到对应条目（浏览器原生 fragment 导航 + :target 高亮）
+        if bf_ev and bf_ev.get("claims"):
+            from intelnexus.ui.evidence_links import build_claim_entry_html, claim_ref_map
+            st.markdown(f"## {get_text('results_evidence_title')}", unsafe_allow_html=True)
+            st.metric(get_text("label_evidence_coverage"), f"{bf_ev['coverage']:.0%}")
+            ref_by_claim = claim_ref_map(bf_ev)
+            with st.expander(get_text("evidence_details_expander")):
+                for i, claim in enumerate(bf_ev["claims"]):
+                    st.markdown(build_claim_entry_html(claim, i, ref_by_claim.get(i)),
+                                unsafe_allow_html=True)
 
         col1, col2 = st.columns(2)
         with col1:
+            from intelnexus.export.report import sup_to_plain
+            # R12 口径：md 查看器多不渲染 HTML，角标转纯文本 [n]
             st.download_button(
                 label=get_text("download_md"),
-                data=st.session_state.current_briefing,
+                data=sup_to_plain(st.session_state.current_briefing),
                 file_name=f"briefing_{datetime.now().strftime('%Y%m%d')}.md",
                 mime="text/markdown",
                 key="briefing_download_md_main"

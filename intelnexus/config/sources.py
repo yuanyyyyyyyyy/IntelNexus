@@ -10,6 +10,7 @@ from pathlib import Path
 from datetime import datetime
 
 from intelnexus.core.logger import get_logger
+from intelnexus.core.net import http_get  # 批次F4：统一 HTTP 出口层
 from intelnexus.core.settings.file_lock import (
     read_for_update, safe_read_json, safe_write_json,
 )
@@ -297,7 +298,10 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
     for headers in header_sets:
         try:
             start = time.time()
-            resp = requests.get(source_url, timeout=timeout, headers=headers, proxies=proxies)
+            # 批次F4：统一出口层 explicit policy——显式代理权威（trust_env=False，
+            # 不再可能被 env 压掉）；proxies 为 None 时等价直连。
+            resp = http_get(source_url, timeout=timeout, headers=headers,
+                            policy="explicit", proxies=proxies)
             elapsed = int((time.time() - start) * 1000)
             if fetch_type == "rss":
                 if resp.status_code == 200 and _looks_like_feed(resp.text):

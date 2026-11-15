@@ -131,16 +131,41 @@ def run_briefing_pipeline(
     except Exception as e:
         logger.warning(f"Could not generate HTML for email: {e}")
 
+    # ---- 2.5 证据链追踪与角标标注（与搜索报告同口径，失败降级不阻塞）----
+    # 标注版 md（md_annotated）只进 UI/历史；返回值中的 "md" 保持原始文本
+    # ——邮件 html 与推送（scheduler/briefing_runner 消费 "md"）里的 <sup>
+    # 会以字面出现，推送链路也不允许被追踪环节的异常波及。
+    evidence_data = None
+    md_annotated = md
+    try:
+        scraped = _extract_scraped(all_collected)
+        if scraped:
+            from intelnexus.analysis.evidence_tracer import EvidenceTracer
+            from intelnexus.analysis.evidence_annotator import annotate_report
+            evidence_data = EvidenceTracer().trace(md, scraped)
+            if evidence_data and evidence_data.get("claims"):
+                md_annotated = annotate_report(md, evidence_data)
+    except Exception as e:
+        logger.warning(
+            f"Briefing evidence trace failed (degraded): {type(e).__name__}: {e}")
+
     # ---- 3. 保存历史 + 条目数据（反向飞轮：供取证快速入口）----
     on_progress("save", "保存简报历史...", 0.95)
     from intelnexus.config.briefing_history import get_briefing_history
     history = get_briefing_history()
     filename = history.save_briefing(
-        markdown_content=md,
+        markdown_content=md_annotated,
         html_content=briefing_html,
         organization_name=org_name or BRIEFING_CONFIG["organization"].get("name", ""),
         categories=list(all_collected.keys()),
     )
+
+    # 保存证据链数据（claim→evidence 映射，供预览角标锚点联动）；失败不影响主流程
+    if evidence_data and evidence_data.get("claims"):
+        try:
+            history.save_briefing_evidence(filename, evidence_data)
+        except Exception as e:
+            logger.warning(f"Save briefing evidence failed: {e}")
 
     # 保存条目数据（含可信度评分），供简报预览中「一键取证」
     on_progress("save_entries", "保存条目数据...", 0.96)
@@ -202,6 +227,8 @@ def run_briefing_pipeline(
     elapsed = round(time.time() - start, 1)
     return {
         "md": md,
+        "md_annotated": md_annotated,
+        "filename": filename,
         "html": briefing_html,
         "warnings": warnings,
         "collected_counts": collected_counts,
@@ -209,6 +236,18 @@ def run_briefing_pipeline(
         "elapsed": elapsed,
         "categories": list(all_collected.keys()),
     }
+
+
+def _extract_scraped(collected_data: dict) -> dict:
+    """从采集数据提取 {url: 正文} 映射（证据追踪与可信度评估共用口径）。"""
+    scraped = {}
+    for it_list in collected_data.values():
+        for it in it_list:
+            url = it.get("url") or it.get("link", "")
+            text = it.get("content") or it.get("description", "")
+            if url and text:
+                scraped[url] = text
+    return scraped
 
 
 def _build_briefing_entries(collected_data: dict) -> list:
@@ -237,13 +276,7 @@ def _build_briefing_entries(collected_data: dict) -> list:
 
     # 运行可信度评估
     try:
-        scraped = {}
-        for it_list in collected_data.values():
-            for it in it_list:
-                url = it.get("url") or it.get("link", "")
-                text = it.get("content") or it.get("description", "")
-                if url and text:
-                    scraped[url] = text
+        scraped = _extract_scraped(collected_data)
 
         from intelnexus.analysis.credibility import SourceScorer, ConflictDetector
         scorer = SourceScorer()

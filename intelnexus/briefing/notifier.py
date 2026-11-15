@@ -15,6 +15,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Dict, Optional
 import requests
+from intelnexus.core.net import http_post  # 批次F4：统一 HTTP 出口层
 from intelnexus.core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -283,7 +284,7 @@ class AIBriefingNotifier:
             }
         }
         
-        response = requests.post(webhook_url, json=payload, timeout=10)
+        response = http_post(webhook_url, json=payload, timeout=10, policy="env")
         
         if response.status_code == 200:
             result = response.json()
@@ -335,7 +336,7 @@ class AIBriefingNotifier:
             }
         }
         
-        response = requests.post(webhook_url, json=payload, timeout=10)
+        response = http_post(webhook_url, json=payload, timeout=10, policy="env")
         
         if response.status_code == 200:
             result = response.json()
@@ -466,7 +467,7 @@ class AIBriefingNotifier:
                     "content": "AI简报系统连接测试"
                 }
             }
-            response = requests.post(self.wecom_webhook, json=payload, timeout=10)
+            response = http_post(self.wecom_webhook, json=payload, timeout=10, policy="env")
             return response.status_code == 200 and response.json().get("errcode") == 0
         except Exception as e:
             logger.error(f"Wecom connection test failed: {e}")
@@ -484,7 +485,7 @@ class AIBriefingNotifier:
                     "content": "AI简报系统连接测试"
                 }
             }
-            response = requests.post(self.dingtalk_webhook, json=payload, timeout=10)
+            response = http_post(self.dingtalk_webhook, json=payload, timeout=10, policy="env")
             return response.status_code == 200 and response.json().get("errcode") == 0
         except Exception as e:
             logger.error(f"Dingtalk connection test failed: {e}")

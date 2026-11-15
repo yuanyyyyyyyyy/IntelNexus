@@ -328,6 +328,41 @@ def render_hermes_theme_css():
         margin-bottom: 12px;
     }
 
+    /* --- 证据角标联动（报告 <sup>[n]</sup> → 证据链面板条目） ---
+       机制：角标是页内锚点（ui/evidence_links.py 生成），点击后浏览器原生
+       fragment 导航滚动到目标条目，并自动展开包裹它的 <details>（expander）；
+       高亮由 CSS :target 触发，无需任何脚本。 */
+    a.ev-ref-link {
+        color: var(--accent-orange);
+        font-weight: 600;
+        text-decoration: none;
+        cursor: pointer;
+    }
+    a.ev-ref-link:hover { text-decoration: underline; }
+    .ev-claim {
+        padding: 4px 8px;
+        border-radius: var(--radius-sm, 6px);
+        /* 原生 fragment 滚动的落点留白，避免条目贴住容器顶端 */
+        scroll-margin-top: 48px;
+    }
+    .ev-claim:target { animation: ev-claim-flash 1.6s ease-out; }
+    @keyframes ev-claim-flash {
+        0%   { background: rgba(0, 85, 255, 0.18); }
+        100% { background: transparent; }
+    }
+    .ev-ref-chip {
+        display: inline-block;
+        font-size: 11px;
+        line-height: 16px;
+        color: var(--text-secondary);
+        background: var(--bg-tag);
+        border: 1px solid var(--border-light);
+        border-radius: 4px;
+        padding: 0 5px;
+        margin-right: 6px;
+        vertical-align: middle;
+    }
+
     /* ============================================================
        SEARCH HISTORY PANEL
        ============================================================ */

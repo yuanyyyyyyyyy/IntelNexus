@@ -1,6 +1,6 @@
 import os
 
-import requests
+import requests  # noqa: F401 — except 子句引用其异常类型（批次F4 后仅此用途）
 from urllib.parse import urljoin
 from langchain_openai import ChatOpenAI
 from langchain_ollama import ChatOllama
@@ -8,6 +8,7 @@ from typing import Callable, Dict, Optional, List
 from langchain_core.callbacks.base import BaseCallbackHandler
 from intelnexus.core.settings import get as get_config
 
+from intelnexus.core.net import http_get  # 批次F4：统一 HTTP 出口层
 from intelnexus.core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -42,9 +43,8 @@ _common_llm_params = {
     "max_retries": 3,
 }
 
-# 本地 Ollama 探测使用的「无代理」配置：本地服务必须直连，
-# 否则 requests 会继承 HTTP(S)_PROXY 环境变量，把 127.0.0.1 的请求也路由给代理。
-_NO_PROXY = {"http": None, "https": None}
+# 批次F4：本地 Ollama 探测经统一出口层 policy="direct"（trust_env=False）——
+# 本地服务必须直连，否则会被 HTTP(S)_PROXY 环境变量把 127.0.0.1 的请求路由给代理。
 
 # ---------------------------------------------------------------------------
 # LLM 直连（代理隔离）
@@ -57,12 +57,14 @@ _NO_PROXY = {"http": None, "https": None}
 # 并被积极拒绝（[WinError 10061] / ProxyError）。统一对策：为 LLM 客户端注入显式
 # 直连传输（trust_env=False），不再读取代理环境变量。
 
-_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
-
-
 def _llm_proxy_env_active() -> bool:
-    """当前环境是否存在 HTTP(S)_PROXY 代理环境变量（无代理时不做任何注入）。"""
-    return any(os.getenv(k) for k in _PROXY_ENV_KEYS)
+    """当前环境是否存在 HTTP(S)_PROXY 代理环境变量（无代理时不做任何注入）。
+
+    批次F5：代理 env 嗅探收口到 proxy_settings.read_env_proxy（架构门禁
+    规则②），键集与原常量完全一致（HTTP/HTTPS 大小写各一）。
+    """
+    from intelnexus.config.proxy_settings import read_env_proxy
+    return bool(read_env_proxy())
 
 
 def _build_direct_http_clients():
@@ -168,7 +170,7 @@ def fetch_ollama_models() -> List[str]:
 
     try:
         # 本地 Ollama 必须直连：显式禁用代理，避免环境代理把本机请求转给不可用的代理
-        resp = requests.get(urljoin(base_url, "api/tags"), timeout=3, proxies=_NO_PROXY)
+        resp = http_get(urljoin(base_url, "api/tags"), timeout=3, policy="direct")
         resp.raise_for_status()
         models = resp.json().get("models", [])
         available = []
@@ -210,7 +212,7 @@ def check_ollama_model_available(model: str, timeout: float = 3.0) -> tuple[bool
         return False, "未配置 OLLAMA_BASE_URL，无法连接本地模型服务。"
 
     try:
-        resp = requests.get(urljoin(base_url, "api/tags"), timeout=timeout, proxies=_NO_PROXY)
+        resp = http_get(urljoin(base_url, "api/tags"), timeout=timeout, policy="direct")
         resp.raise_for_status()
     except requests.exceptions.ConnectionError:
         return False, "无法连接 Ollama 服务，请确认 Ollama 已启动。"

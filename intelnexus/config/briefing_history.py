@@ -161,9 +161,12 @@ class BriefingHistory:
                     fp = os.path.realpath(os.path.join(self.briefings_dir, entry["filename"]))
                     if fp.startswith(os.path.realpath(self.briefings_dir)) and os.path.exists(fp):
                         os.remove(fp)
-                    df = self._data_filename(entry["filename"])
-                    if os.path.exists(df):
-                        os.remove(df)
+                    # 附带数据/证据文件一并删除（历史 bug：此前用相对路径
+                    # os.path.exists(df)，实际永不命中，_entries.json 永久残留）
+                    for suffix_fn in (self._data_filename, self._evidence_filename):
+                        aux = os.path.join(self.briefings_dir, suffix_fn(entry["filename"]))
+                        if os.path.exists(aux):
+                            os.remove(aux)
                     purged += 1
                     continue
             kept.append(entry)
@@ -253,6 +256,52 @@ class BriefingHistory:
         except Exception as e:
             logger.warning(f"Failed to load briefing data {data_filename}: {e}")
             return []
+
+    @staticmethod
+    def _evidence_filename(md_filename: str) -> str:
+        """由简报文件名推导证据链 JSON 文件名"""
+        base = os.path.splitext(md_filename)[0]
+        return f"{base}_evidence.json"
+
+    def save_briefing_evidence(self, md_filename: str, evidence_data: dict) -> str:
+        """保存简报证据链数据（claim→evidence 映射，供预览角标锚点联动）
+
+        Args:
+            md_filename: 简报 .md 文件名
+            evidence_data: EvidenceTracer.trace 的返回结构
+                          {claims: [...], coverage: float}
+
+        Returns:
+            str: 证据文件名
+        """
+        ev_filename = self._evidence_filename(md_filename)
+        filepath = os.path.join(self.briefings_dir, ev_filename)
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(evidence_data, f, ensure_ascii=False, indent=2)
+        return ev_filename
+
+    def load_briefing_evidence(self, md_filename: str) -> Optional[dict]:
+        """加载简报证据链数据
+
+        Args:
+            md_filename: 简报 .md 文件名
+
+        Returns:
+            dict 或 None：证据链结构，文件不存在/损坏时返回 None
+        """
+        ev_filename = self._evidence_filename(md_filename)
+        filepath = os.path.realpath(os.path.join(self.briefings_dir, ev_filename))
+        if not filepath.startswith(os.path.realpath(self.briefings_dir)):
+            return None
+        if not os.path.exists(filepath):
+            return None
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.warning(f"Failed to load briefing evidence {ev_filename}: {e}")
+            return None
 
 
 _briefing_history_instance = None

@@ -257,7 +257,10 @@ def _briefing_progress_fragment(key_prefix: str, compact: bool):
         result = state.get("result", {})
         if result:
             # 写入 session_state 供 briefing_preview 等下游使用
-            st.session_state.current_briefing = result.get("md", "")
+            # md_annotated = 带角标的 UI 版（推送/邮件仍走原始 "md"）；带
+            # filename 供预览加载证据链数据、点亮角标锚点联动
+            st.session_state.current_briefing = result.get("md_annotated") or result.get("md", "")
+            st.session_state.current_briefing_filename = result.get("filename") or None
             st.session_state[f"{key_prefix}_result"] = result
             # 渲染统计
             _render_stats(key_prefix, compact, result)

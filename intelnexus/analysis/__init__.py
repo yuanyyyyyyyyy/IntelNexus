@@ -17,7 +17,9 @@ _MODEL_LOAD_TIMEOUT = 60  # R13：30s 在冷加载（torch import ~14s + 权重 
 # sentence-transformer 开关：默认**启用**。历史默认 true 曾让语义排序/弱相关过滤
 # （relevance.py 全链）在所有默认安装下静默失效。国内网络由 ModelScope 离线
 # 下载兜底；确需关闭时显式设 DISABLE_SENTENCE_TRANSFORMER=true。
-DISABLE_SENTENCE_TRANSFORMER = os.getenv("DISABLE_SENTENCE_TRANSFORMER", "false").lower() == "true"
+# 批次F5：env 改为调用期读取（禁模块级 env 读），语义不变。
+def sentence_transformer_disabled() -> bool:
+    return os.getenv("DISABLE_SENTENCE_TRANSFORMER", "false").lower() == "true"
 
 # 锚定仓库根目录（不依赖进程 cwd）
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -45,10 +47,9 @@ _download_lock = threading.Lock()
 
 def _hf_reachable() -> bool:
     """huggingface.co 主站能否 2s 内直连可达（海外/代理用户走官方路径）。"""
-    import requests as _requests
+    from intelnexus.core.net import http_request  # 批次F4：统一 HTTP 出口层
     try:
-        _requests.head("https://huggingface.co", timeout=2,
-                       proxies={"http": None, "https": None})
+        http_request("HEAD", "https://huggingface.co", policy="direct", timeout=2)
         return True
     except Exception:
         return False
@@ -62,7 +63,7 @@ def _ensure_local_model_from_modelscope() -> str:
     下次搜索恢复」是自愈过程。全局单飞锁：并发调用只允许一个下载者，
     避免 15s 窗口超时后的重试线程互相截断对方的进度。
     """
-    import requests
+    from intelnexus.core.net import make_session  # 批次F4：统一 HTTP 出口层
 
     marker = os.path.join(_LOCAL_MODEL_DIR, ".complete")
     if os.path.exists(marker):
@@ -76,8 +77,8 @@ def _ensure_local_model_from_modelscope() -> str:
         base = f"https://www.modelscope.cn/{_MODELSCOPE_REPO}/resolve/master/"
         # 权重优先 safetensors（无 pickle 风险）；镜像缺失该文件则回退 pytorch 权重
         weights = "model.safetensors"
-        session = requests.Session()
-        session.trust_env = False  # 直连：绕过环境变量与系统注册表代理
+        # 批次F4：统一出口层 direct policy（trust_env=False，绕过环境/注册表代理）
+        session = make_session("direct")
         try:
             head = session.head(base + weights, timeout=8)
             if head.status_code >= 400:
@@ -163,7 +164,7 @@ def load_sentence_model():
     global _shared_model
 
     # 禁用检查：直接跳过，不尝试加载
-    if DISABLE_SENTENCE_TRANSFORMER:
+    if sentence_transformer_disabled():
         return None
 
     if _shared_model is not None:

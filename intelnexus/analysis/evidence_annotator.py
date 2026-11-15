@@ -6,6 +6,9 @@
 - 文末「证据参考」按唯一 URL 聚合去重，标注每源被引用次数
 
 仅对 confidence >= 0.5 且有证据支撑的 claim 注入角标。
+
+build_ref_index 是角标编号的唯一权威：注入器与 UI 证据链联动
+（ui/evidence_links.py，显示层锚点跳转）共用同一编号口径。
 """
 import re
 from urllib.parse import urlparse
@@ -34,6 +37,58 @@ def _find_sentence_end(text: str, start: int) -> int:
     while end < len(text) and text[end] in "」』\"'.！？。":
         end += 1
     return end
+
+
+def build_ref_index(evidence_data) -> list:
+    """角标编号唯一权威：生成「编号 -> 源」索引，annotate_report 与 UI 共用。
+
+    从 evidence_data["claims"] 按 annotate_report 同一过滤口径
+    （有证据支撑、confidence >= _MIN_CONFIDENCE、文本非空）筛出被标注的
+    claim，按 URL 首次出现顺序编号（同 URL 共享一个编号）。
+
+    Returns:
+        list[dict]，每项：
+          no            1 起始编号（与报告内 <sup>[n]</sup> 一致）
+          url / source / conf   该编号对应源
+          count         该编号被引用的 claim 数
+          claim_indices 该编号覆盖的 claim 在 claims 中的下标
+                        （供 UI 把角标锚到证据链面板对应条目）
+    """
+    claims = (evidence_data or {}).get("claims", [])
+    ref_by_url = {}
+    ordered = []
+    for idx, claim in enumerate(claims):
+        if claim.get("is_unsupported"):
+            continue
+        if claim.get("confidence", 0) < _MIN_CONFIDENCE:
+            continue
+        if not claim.get("text"):
+            continue
+        _ev = claim.get("evidence")
+        if isinstance(_ev, dict):
+            best_evidence = _ev  # 兼容单证据对象形态
+        elif isinstance(_ev, list) and _ev:
+            best_evidence = _ev[0]
+        else:
+            continue
+        if not best_evidence:
+            continue
+        url = best_evidence.get("url", "")
+        entry = ref_by_url.get(url)
+        if entry is None:
+            entry = {
+                "no": len(ordered) + 1,
+                "url": url,
+                "source": _extract_source_name(url),
+                "conf": best_evidence.get("confidence", 0),
+                "count": 0,
+                "claim_indices": [],
+            }
+            ref_by_url[url] = entry
+            ordered.append(entry)
+        entry["count"] += 1
+        entry["claim_indices"].append(idx)
+    return ordered
 
 
 def annotate_report(report: str, evidence_data: dict) -> str:
@@ -69,36 +124,23 @@ def annotate_report(report: str, evidence_data: dict) -> str:
             "section": claim.get("section", ""),
         })
 
-    if not annotated_claims:
+    # 编号统一取自 build_ref_index（唯一权威），与证据链面板/导出口径同源
+    refs = build_ref_index(evidence_data)
+    if not refs:
         return report
+    ref_by_url = {r["url"]: r for r in refs}
 
     annotated = report
-    # url -> {ref_no, source, conf, count}：同 URL 只占一个编号
-    ref_by_url = {}
-    ordered_refs = []
 
     for ac in annotated_claims:
-        anchor = ac["text"][:_MAX_ANCHOR_TEXT]
-        ev = ac["evidence"]
-        url = ev.get("url", "")
-
-        entry = ref_by_url.get(url)
+        entry = ref_by_url.get(ac["evidence"].get("url", ""))
         if entry is None:
-            idx = len(ordered_refs) + 1
-            entry = {
-                "no": idx,
-                "source": _extract_source_name(url),
-                "conf": ev.get("confidence", 0),
-                "url": url,
-                "count": 0,
-            }
-            ref_by_url[url] = entry
-            ordered_refs.append(entry)
-        entry["count"] += 1
+            continue
         footnote = f"<sup>[{entry['no']}]</sup>"
 
         # 找 anchor 首次出现；角标插到所在句子的末尾（而非 anchor 尾部），
         # 并拒绝注入 URL/链接内部
+        anchor = ac["text"][:_MAX_ANCHOR_TEXT]
         pos = annotated.find(anchor) if anchor in annotated else -1
         # 表格行内不注入角标：句尾插入会把 <sup> 推到下一管道行行首，
         # 撕裂 markdown 表格结构（导出 PDF/Word 时整表错乱）
@@ -114,9 +156,9 @@ def annotate_report(report: str, evidence_data: dict) -> str:
             logger.debug("anchor not found in report: %s", anchor[:40])
         # pos 在 URL 内部时放弃本条角标（宁缺毋滥）
 
-    if ordered_refs:
+    if refs:
         lines = []
-        for e in ordered_refs:
+        for e in refs:
             count_note = f"（引用 {e['count']} 次）" if e["count"] > 1 else ""
             lines.append(
                 f"[{e['no']}] **{e['source']}**{count_note} · "

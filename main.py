@@ -489,6 +489,14 @@ def ui(ui_port, ui_host, no_scheduler, no_browser):
     # 启动后立即开一个标签页），与下方 _auto_open_browser 线程冲突导致双标签页。
     # 我们的自定义函数带健康检查 + 延迟，确保 app 完全就绪后才打开。
     os.environ["STREAMLIT_SERVER_HEADLESS"] = "true"
+    # （b373dc2，为消 transformers/torchvision 满屏噪音），但 Streamlit 按
+    # 进程 CWD 发现 .streamlit/config.toml——从其它目录启动时静默回落 "auto"，
+    # watcher 激活并在首次 rerun 枚举 sys.modules 时对 transformers 惰性模块
+    # 逐个触发 torchvision 导入 → 满屏 Traceback（详见 docs/autoclaw-audit/
+    # Streamlit-torchvision控制台噪音审计-20261023.md）。环境变量优先级高于
+    # config 且与启动 CWD 无关，在此兜底。如需恢复热重载观察，删除本行并在
+    # 项目根目录启动即可。
+    os.environ["STREAMLIT_SERVER_FILE_WATCHER_TYPE"] = "none"
 
     from streamlit.web import cli as stcli
 
@@ -513,9 +521,20 @@ def ui(ui_port, ui_host, no_scheduler, no_browser):
         ).start()
 
     ui_script = os.path.join(base, "ui.py")
+    # 批次G（2026-10-23）：fileWatcherType="none" 是 config.toml 的既有配置
+    # （b373dc2，为消 transformers/torchvision 满屏噪音），但 Streamlit 按进程
+    # CWD 发现 .streamlit/config.toml——从其它目录启动时静默回落 "auto"，watcher
+    # 激活并在首次 rerun 枚举 sys.modules 时对 transformers 惰性模块逐个触发
+    # torchvision 导入 → 满屏 Traceback（详见 docs/autoclaw-audit/
+    # Streamlit-torchvision控制台噪音审计-20261023.md）。CLI flag 优先级最高
+    # （高于 config.toml，与启动 CWD 无关），在此显式钉死。注意 1.62 的
+    # STREAMLIT_* 环境变量机制挂在 click 层（auto_envvar_prefix），只在经
+    # stcli.main() 解析时生效，直接 import streamlit 后 get_option 的探针
+    # 测不到它——故选 CLI flag 这个不依赖解析路径的硬通道。
     sys.argv = [
         "streamlit", "run", ui_script,
         "--global.developmentMode=false",
+        "--server.fileWatcherType=none",
     ]
     sys.exit(stcli.main())
 

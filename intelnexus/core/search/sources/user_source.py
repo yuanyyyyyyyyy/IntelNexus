@@ -16,10 +16,10 @@ import re
 from typing import Dict, List, Optional
 from urllib.parse import quote, urljoin
 
-import requests
 from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
+from intelnexus.core.net import make_session  # 批次F3：统一 HTTP 出口层
 from intelnexus.core.search import USER_AGENTS, get_http_proxies_for, get_tor_proxy_port, \
     get_session, get_shared_tor_session, \
     is_blocked_domain, relevance_passes
@@ -171,14 +171,6 @@ class UserSource(BaseSearchSource):
             except Exception:
                 pass
 
-        session = requests.Session()
-        from requests.adapters import HTTPAdapter
-        from urllib3.util.retry import Retry
-        _retry = Retry(total=3, read=3, connect=3, backoff_factor=0.3,
-                       status_forcelist=[500, 502, 503, 504])
-        session.mount("http://", HTTPAdapter(max_retries=_retry))
-        session.mount("https://", HTTPAdapter(max_retries=_retry))
-        session.headers.update({"User-Agent": random.choice(USER_AGENTS)})
         # 代理收口：优先用统一 get_proxies()（沿用 get_http_proxies_for），
         # 未配置全局代理时回退到本地 Tor SOCKS5（onion 必须走 Tor）。
         proxy = self.get_proxies()
@@ -188,7 +180,11 @@ class UserSource(BaseSearchSource):
                 "http": f"socks5h://127.0.0.1:{port}",
                 "https": f"socks5h://127.0.0.1:{port}",
             }
-        session.proxies = proxy
+        # 批次F3（2026-10-22）：统一出口层 explicit policy——显式代理权威
+        # （trust_env=False，env 代理不得压掉会话代理，同 R17b 机理）；
+        # 重试配置与原实现同款。
+        session = make_session("explicit", proxies=proxy, retries=3)
+        session.headers.update({"User-Agent": random.choice(USER_AGENTS)})
         if auth:
             if auth.get("type") == "basic":
                 session.auth = (auth.get("username"), auth.get("password"))

@@ -148,3 +148,66 @@ def test_singleton_get_briefing_history(tmp_path):
     # 不同 storage_dir 不应影响单例（单例固定默认 data/）
     inst = bh.get_briefing_history()
     assert isinstance(inst, bh.BriefingHistory)
+
+
+# ---------------------------------------------------------------------------
+# 证据链数据存取（预览角标锚点联动的数据源）
+# ---------------------------------------------------------------------------
+
+_EV = {"claims": [{"text": "结论。", "confidence": 0.8, "is_unsupported": False,
+                   "evidence": [{"url": "https://a.com", "confidence": 0.9}]}],
+       "coverage": 0.5}
+
+
+def test_briefing_evidence_roundtrip(history):
+    fn = history.save_briefing(markdown_content="md")
+    history.save_briefing_evidence(fn, _EV)
+    assert history.load_briefing_evidence(fn) == _EV
+
+
+def test_briefing_evidence_missing_returns_none(history):
+    fn = history.save_briefing(markdown_content="md")
+    assert history.load_briefing_evidence(fn) is None
+
+
+def test_briefing_evidence_traversal_guard(history):
+    assert history.load_briefing_evidence("../evil") is None
+
+
+def test_briefing_evidence_corrupt_returns_none(history):
+    fn = history.save_briefing(markdown_content="md")
+    ev_path = os.path.join(history.briefings_dir, fn.replace(".md", "_evidence.json"))
+    with open(ev_path, "w", encoding="utf-8") as f:
+        f.write("{broken json")
+    assert history.load_briefing_evidence(fn) is None
+
+
+def test_purge_removes_evidence_file(history):
+    fn = history.save_briefing(markdown_content="md")
+    history.save_briefing_evidence(fn, _EV)
+    history.delete_briefing(fn)
+    n = history.purge_deleted(days=0)
+    assert n == 1
+    assert history.load_briefing_evidence(fn) is None
+
+
+def test_purge_removes_entries_file(history):
+    # 回归：purge 曾用相对路径删 _entries.json，实际永不命中（文件永久残留）
+    fn = history.save_briefing(markdown_content="md")
+    history.save_briefing_data(fn, [{"title": "t"}])
+    entries_path = os.path.join(history.briefings_dir, fn.replace(".md", "_entries.json"))
+    assert os.path.exists(entries_path)
+    history.delete_briefing(fn)
+    history.purge_deleted(days=0)
+    assert not os.path.exists(entries_path)
+
+
+def test_extract_scraped_last_wins_and_skips_empty():
+    from intelnexus.briefing.pipeline import _extract_scraped
+    data = {
+        "cat1": [{"url": "https://a.com", "content": "A"},
+                 {"link": "https://b.com", "description": "B"}],
+        "cat2": [{"url": "", "description": "no url"},
+                 {"url": "https://a.com", "content": "A2"}],
+    }
+    assert _extract_scraped(data) == {"https://a.com": "A2", "https://b.com": "B"}

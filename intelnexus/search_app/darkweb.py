@@ -12,7 +12,6 @@ import os
 import socket
 
 import base64
-import requests
 import random
 import json
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
@@ -20,6 +19,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search_constants import USER_AGENTS
+from intelnexus.core.net import http_get, make_session  # 批次F2：统一 HTTP 出口层
 
 logger = get_logger(__name__)
 
@@ -99,22 +99,12 @@ def fetch_with_auth(url, auth=None, tor_port=None):
     """使用认证访问暗网站点"""
     headers = {"User-Agent": random.choice(USER_AGENTS)}
 
-    session = requests.Session()
+    # 批次F2（2026-10-22）：经统一出口层构造。policy="tor" 内置 R17b 语义：
+    # requests 合并顺序是 env > 请求级 > 会话级，显式代理必须 trust_env=False
+    # 才不被 .env 注入的 HTTP_PROXY（Clash:7890）压掉——此前 .onion 被劫持走
+    # Clash 瞬间 502 空体（OnionLand/Tor66 双站实测复现）。socks5h：DNS 同走 Tor。
+    session = make_session("tor", tor_port=tor_port or None)
     session.headers.update(headers)
-
-    # R17b（2026-10-21）：trust_env=False——.env 经 load_dotenv 注入的
-    # HTTP_PROXY（Clash:7890）按 requests 合并语义（环境代理入请求级桶，
-    # 请求级 > 会话级）会压掉下面的 session.proxies，.onion 请求改走
-    # Clash 必然瞬间 502 空体（OnionLand/Tor66 双站实测复现）。自定义源
-    # 必须经 Tor SOCKS，显式禁用环境代理；同 R7b 对 Ahmia 的处理口径。
-    session.trust_env = False
-
-    # 设置代理
-    port = tor_port or get_tor_proxy_port()
-    session.proxies = {
-        "http": f"socks5h://127.0.0.1:{port}",
-        "https": f"socks5h://127.0.0.1:{port}"
-    }
 
     if auth:
         if auth.get("type") == "basic":
@@ -245,10 +235,13 @@ def fetch_ahmia_results(query, proxies=None, trust_env=True):
     results = []
     try:
         headers = {"User-Agent": random.choice(USER_AGENTS)}
-        session = requests.Session()
-        session.trust_env = trust_env
+        # 批次F2：双通道语义收口到统一出口层——显式传入 proxies 时必须权威
+        # 生效（trust_env=False，R7b/R17b 口径）；未传时按 trust_env 走
+        # env（主通道，跟随环境代理）或 direct（备用直连通道）。
         if proxies:
-            session.proxies.update(proxies)
+            session = make_session("explicit", proxies=proxies)
+        else:
+            session = make_session("env" if trust_env else "direct")
 
         response = session.get(
             f"https://ahmia.fi/search/?q={quote(query)}",
@@ -316,7 +309,8 @@ def fetch_onionlink_search(query):
     try:
         url = f"https://onionlink.net/?s={quote(query)}"
         headers = {"User-Agent": random.choice(USER_AGENTS)}
-        response = requests.get(url, headers=headers, timeout=12)
+        # 批次F2：统一出口层 env policy（明网引擎，跟随环境代理，原行为）
+        response = http_get(url, headers=headers, timeout=12, policy="env")
         
         if response.status_code == 200:
             soup = BeautifulSoup(response.text, "html.parser")
@@ -345,11 +339,9 @@ def fetch_tordex_search(query, tor_port=None):
     try:
         url = f"https://tordexu72joez4ofvtvk6hxdlh3cvt7qexvzuwcyhyhj5f5xt22b5gfqd.onion/search?q={quote(query)}"
         headers = {"User-Agent": random.choice(USER_AGENTS)}
-        port = tor_port or get_tor_proxy_port()
-        response = requests.get(url, headers=headers, timeout=12, proxies={
-            "http": f"socks5h://127.0.0.1:{port}",
-            "https": f"socks5h://127.0.0.1:{port}"
-        })
+        # 批次F2：统一出口层 tor policy（trust_env=False，显式代理权威）
+        response = http_get(url, headers=headers, timeout=12,
+                            policy="tor", tor_port=tor_port or None)
         
         if response.status_code == 200:
             soup = BeautifulSoup(response.text, "html.parser")
@@ -379,11 +371,9 @@ def fetch_onionland_search(query, tor_port=None):
         url = (f"http://3bbad7fauom4d6sgppalyqddsqbf5u5p56b5k5uk2zxsy3d6ey2jobad."
                f"onion/search?q={quote(query)}")
         headers = {"User-Agent": random.choice(USER_AGENTS)}
-        port = tor_port or get_tor_proxy_port()
-        response = requests.get(url, headers=headers, timeout=30, proxies={
-            "http": f"socks5h://127.0.0.1:{port}",
-            "https": f"socks5h://127.0.0.1:{port}"
-        })
+        # 批次F2：统一出口层 tor policy（trust_env=False，显式代理权威）
+        response = http_get(url, headers=headers, timeout=30,
+                            policy="tor", tor_port=tor_port or None)
         if response.status_code != 200:
             logger.warning(f"OnionLand 返回 HTTP {response.status_code}")
             return results
@@ -409,11 +399,9 @@ def fetch_tor66_search(query, tor_port=None):
         url = (f"http://tor66sewebgixwhcqfnp5inzp5x5uohhdy3kvtnyfxc2e5mxiuh34iid."
                f"onion/search?q={quote(query)}")
         headers = {"User-Agent": random.choice(USER_AGENTS)}
-        port = tor_port or get_tor_proxy_port()
-        response = requests.get(url, headers=headers, timeout=30, proxies={
-            "http": f"socks5h://127.0.0.1:{port}",
-            "https": f"socks5h://127.0.0.1:{port}"
-        })
+        # 批次F2：统一出口层 tor policy（trust_env=False，显式代理权威）
+        response = http_get(url, headers=headers, timeout=30,
+                            policy="tor", tor_port=tor_port or None)
         if response.status_code != 200:
             logger.warning(f"Tor66 返回 HTTP {response.status_code}")
             return results
@@ -491,7 +479,8 @@ def get_darkweb_results(refined_query, max_workers=5, advanced_mode=False, tor_p
         # 在国内网络下常见 RST/超时抖动，双通道显著降低整轮 0 条的概率。
         if not search_results:
             try:
-                if os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY"):
+                from intelnexus.config.proxy_settings import read_env_proxy
+                if read_env_proxy():
                     alt_results = fetch_ahmia_results(query, trust_env=False)
                 else:
                     clash = {"http": "http://127.0.0.1:7890",

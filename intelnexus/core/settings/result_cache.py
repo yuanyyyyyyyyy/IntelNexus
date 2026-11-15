@@ -18,11 +18,19 @@ from typing import Any, Dict, Optional
 
 _RESULT_CACHE_DIR = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "result_cache")
-_RESULT_TTL = int(os.getenv("INTELNEXUS_RESULT_CACHE_TTL", "3600"))
 
-# 内存加速层的独立 TTL（秒）：与文件层解耦，防止长驻进程读到陈旧结果。
-# 取 min(文件层TTL, 10分钟)，既快又不会明显滞后于文件层过期。
-_LOCAL_TTL_SECONDS = min(_RESULT_TTL, 600)
+
+def _result_ttl() -> int:
+    """文件层 TTL（秒）。批次F5：env 改为调用期读取（禁模块级 env 读）。"""
+    return int(os.getenv("INTELNEXUS_RESULT_CACHE_TTL", "3600"))
+
+
+def _local_ttl() -> int:
+    """内存加速层的独立 TTL（秒）：与文件层解耦，防止长驻进程读到陈旧结果。
+
+    取 min(文件层TTL, 10分钟)，既快又不会明显滞后于文件层过期。
+    """
+    return min(_result_ttl(), 600)
 
 # 进程内加速层（payload 附带 _cached_at_monotonic 内部时间戳）
 _local_cache: Dict[str, Dict[str, Any]] = {}
@@ -42,14 +50,16 @@ def _path(key: str) -> str:
     return os.path.join(_RESULT_CACHE_DIR, f"{key}.json")
 
 
-def get_result(key: str, ttl: int = _RESULT_TTL) -> Optional[Dict[str, Any]]:
+def get_result(key: str, ttl: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """读取查询级整段结果缓存，过期返回 None。"""
+    if ttl is None:
+        ttl = _result_ttl()
     now = time.time()
     with _local_lock:
         cached = _local_cache.get(key)
         if cached is not None:
             # 内存层同样校验 TTL：进程长驻时避免读到已过期的旧查询产物
-            if now - cached.get("_cached_at_monotonic", now) > _LOCAL_TTL_SECONDS:
+            if now - cached.get("_cached_at_monotonic", now) > _local_ttl():
                 _local_cache.pop(key, None)
                 return None
             # 剥离内部时间戳，保证调用方拿到的与写入的 payload 一致
@@ -79,8 +89,10 @@ def get_result(key: str, ttl: int = _RESULT_TTL) -> Optional[Dict[str, Any]]:
         return None
 
 
-def set_result(key: str, payload: Dict[str, Any], ttl: int = _RESULT_TTL) -> None:
+def set_result(key: str, payload: Dict[str, Any], ttl: Optional[int] = None) -> None:
     """写入整段结果缓存（文件 + 进程内）。"""
+    if ttl is None:
+        ttl = _result_ttl()
     import copy as _copy
     cached_payload = _copy.deepcopy(payload)
     cached_payload["_cached_at_monotonic"] = time.time()

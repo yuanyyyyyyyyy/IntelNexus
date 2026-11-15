@@ -2,11 +2,10 @@ import random
 import os
 import re
 import threading
-import requests
 from typing import Optional
 from urllib.parse import urlparse
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+
+from intelnexus.core.net import make_session  # 批次F3：统一 HTTP 出口层
 
 # Re-export shared constants/helpers from a standalone module to avoid a
 # circular import when darkweb (pulled in by the search source registry)
@@ -18,24 +17,12 @@ def get_tor_session():
     """
     Creates a requests Session with Tor SOCKS proxy and automatic retries.
     """
-    session = requests.Session()
-    retry = Retry(
-        total=3,
-        read=3,
-        connect=3,
-        backoff_factor=0.3,
-        status_forcelist=[500, 502, 503, 504]
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-
-    port = get_tor_proxy_port()
-    session.proxies = {
-        "http": f"socks5h://127.0.0.1:{port}",
-        "https": f"socks5h://127.0.0.1:{port}"
-    }
-    return session
+    # 批次F3（2026-10-22）：下沉到统一出口层。policy="tor" 含 trust_env=False
+    # ——修复原实现隐患：requests 合并顺序 env > 请求级 > 会话级，原会话未关
+    # trust_env，.env 的 HTTP_PROXY 会把 Tor SOCKS 压掉（同 R17b 机理）。
+    # 重试配置与原实现同款（total/read/connect=3, backoff 0.3, forcelist
+    # 500/502/503/504）。
+    return make_session("tor", retries=3)
 
 
 # ========== 共享 Tor Session 单例（避免每次抓取都重建 SOCKS 连接） ==========
@@ -74,24 +61,10 @@ def get_session(proxies: Optional[dict] = None):
         cached = _session_cache.get(key)
         if cached is not None:
             return cached
-        session = requests.Session()
-        retry = Retry(
-            total=3,
-            read=3,
-            connect=3,
-            backoff_factor=0.3,
-            status_forcelist=[500, 502, 503, 504],
-        )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        if proxies:
-            session.proxies = proxies
-        else:
-            # 直连会话必须屏蔽环境代理：requests 的 trust_env 默认为 True，
-            # 即使不显式设置 proxies 也会读取 HTTP_PROXY/HTTPS_PROXY 环境变量，
-            # 导致「国内源强制直连」被环境里的幽灵代理（尤其已失效的）击穿。
-            session.trust_env = False
+        # 批次F3（2026-10-22）：下沉到统一出口层。direct/explicit 两种 policy
+        # 均 trust_env=False——直连不被幽灵代理击穿（原修复保持），显式代理
+        # 也不再可能被 env 压掉（新修复，同 R17b 机理）。重试配置与原实现同款。
+        session = make_session("explicit" if proxies else "direct", retries=3)
         _session_cache[key] = session
         return session
 

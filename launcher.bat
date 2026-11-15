@@ -1,4 +1,8 @@
 @echo off
+REM Pin CWD to this script's folder: Streamlit discovers .streamlit/config.toml
+REM (theme/fonts, fileWatcherType) from the process CWD; launching from another
+REM directory silently loses them.
+cd /d "%~dp0"
 REM ============================================================
 REM  IntelNexus Launcher - EXE distribution entry point
 REM  Double-click to start. Browser opens automatically.

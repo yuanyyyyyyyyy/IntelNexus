@@ -107,6 +107,15 @@ def _read_env_proxy() -> str:
     return http or https or ""
 
 
+def read_env_proxy() -> str:
+    """读取 HTTP_PROXY / HTTPS_PROXY 环境变量（代理 env 嗅探的唯一合法入口）。
+
+    批次F5（2026-10-22）：业务模块需要判断「环境是否配了代理」时一律走
+    这里，不允许各自 os.getenv("HTTP_PROXY") 散落嗅探（架构门禁规则②强制）。
+    """
+    return _read_env_proxy()
+
+
 # ============================================================================
 # 统一读取 / 保存
 # ============================================================================
@@ -247,11 +256,11 @@ def test_proxy_connection(proxy_url: str, timeout: int = 10) -> tuple:
     proxies = {"http": proxy_url, "https": proxy_url}
 
     try:
-        import requests
-        resp = requests.get(
+        import requests  # noqa: F401 — 下方 except 子句引用其异常类型
+        from intelnexus.core.net import http_get  # 批次F4：统一 HTTP 出口层
+        resp = http_get(
             "https://www.google.com",
-            proxies=proxies,
-            timeout=timeout,
+            policy="explicit", proxies=proxies, timeout=timeout,
         )
         if resp.status_code < 500:
             return True, f"代理可用 (HTTP {resp.status_code})"

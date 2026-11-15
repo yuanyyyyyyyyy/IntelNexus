@@ -71,7 +71,7 @@ def test_user_source_onion_uses_tor_proxy():
     assert src.requires_proxy is True
     session_mock = MagicMock()
     session_mock.get.return_value = _resp(ONION_HTML)
-    with patch("intelnexus.core.search.sources.user_source.requests.Session",
+    with patch("intelnexus.core.net.requests.Session",
                return_value=session_mock), \
          patch("intelnexus.core.search.get_http_proxies", return_value={"http": "socks5h://127.0.0.1:9150"}):
         out = src.search("query", max_results=10)

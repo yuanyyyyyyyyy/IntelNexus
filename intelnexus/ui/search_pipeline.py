@@ -283,6 +283,12 @@ def render_search_report(view=None):
     # 报告全文
     # R12（2026-10-20）：开启 unsafe_allow_html——证据角标 <sup>[n]</sup> 渲染为
     # 上标、可视化注入的 <img> 图表可显示；否则全部以字面「代码串」出现。
+    # 角标联动（2026-11-15）：显示层把 <sup>[n]</sup> 转为页内锚点（编号与
+    # 证据链面板同源），仅改渲染文本；存储文本与导出仍是静态角标。
+    evidence_data = _get("evidence_data")
+    if evidence_data:
+        from intelnexus.ui.evidence_links import transform_badges
+        report = transform_badges(report, evidence_data)
     st.markdown(report, unsafe_allow_html=True)
 
     # TL;DR 速览卡

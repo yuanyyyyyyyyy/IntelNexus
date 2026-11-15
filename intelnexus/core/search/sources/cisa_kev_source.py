@@ -10,7 +10,7 @@ import re
 import time
 from typing import Dict, List
 
-import requests
+from intelnexus.core.net import http_get  # 批次F3：统一 HTTP 出口层
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search import get_http_proxies
@@ -119,7 +119,9 @@ class CISAKEVSource(BaseSearchSource):
         # 从远程拉取
         try:
             proxies = get_http_proxies()
-            resp = requests.get(KEV_URL, proxies=proxies, timeout=30)
+            # 批次F3：统一出口层 explicit policy——显式代理权威（trust_env=False，
+            # 不再可能被 env 压掉）；proxies 为 None 时等价直连。
+            resp = http_get(KEV_URL, policy="explicit", proxies=proxies, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             vulns = data.get("vulnerabilities", [])

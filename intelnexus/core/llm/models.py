@@ -377,6 +377,7 @@ def test_provider_connection(base_url: str, api_key: str = "", api_format: str =
     """
     import time
     import requests
+    from intelnexus.core.net import http_post  # 批次F4：统一 HTTP 出口层
 
     logger.info("[PROVIDER TEST] ======== 开始测试供应商连接 ========")
     logger.info("[PROVIDER TEST] 原始 URL: %s", base_url)
@@ -434,8 +435,9 @@ def test_provider_connection(base_url: str, api_key: str = "", api_format: str =
             try:
                 start_time = time.time()
                 # 禁用代理，直连目标服务器（避免系统代理导致连接失败）
-                proxies = {"http": None, "https": None}
-                response = requests.post(test_url, json=test_payload, headers=headers, timeout=10, proxies=proxies)
+                # 批次F4：统一出口层 direct policy（trust_env=False）
+                response = http_post(test_url, json=test_payload, headers=headers,
+                                     timeout=10, policy="direct")
                 latency_ms = int((time.time() - start_time) * 1000)
                 
                 logger.info("[PROVIDER TEST] 响应状态码: %d", response.status_code)

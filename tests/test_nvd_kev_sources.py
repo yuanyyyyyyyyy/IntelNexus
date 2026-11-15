@@ -96,7 +96,7 @@ class TestCISAKEVSource:
         src._cache = [{"cveID": "CVE-2025-9999", "vendorProject": "V", "product": "P",
                         "shortDescription": "Test"}]
         src._cache_time = time.time()
-        with patch("intelnexus.core.search.sources.cisa_kev_source.requests.get") as mock_get:
+        with patch("intelnexus.core.search.sources.cisa_kev_source.http_get") as mock_get:
             results = src.search("CVE-2025-9999")
             mock_get.assert_not_called()
         assert len(results) == 1
