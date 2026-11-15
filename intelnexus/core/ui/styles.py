@@ -243,8 +243,13 @@ def render_hermes_theme_css():
         font-weight: 600 !important;
         border-bottom-color: var(--accent-orange) !important;
     }
-    /* 隐藏 radio 圆点，仅保留 tab 文字（选项 > 内容列 > 行 > 首个子元素即圆点） */
-    .element-container:has(.main-nav-marker) + .element-container div[data-testid="stRadio"] [data-testid="stRadioOption"] > div > div > div:first-child {
+    /* 隐藏 radio 圆点，仅保留 tab 文字。
+       1.62 DOM：选项 > 内容列 > 行 > 首子元素 = 圆点 div；
+       1.67 DOM：选项 > div(行) > div(圆点容器) > div(圆点) + div(md 标签)，
+       圆点容器和原生 input 壳一并隐藏。 */
+    .element-container:has(.main-nav-marker) + .element-container div[data-testid="stRadio"] [data-testid="stRadioOption"] > div > div > div:first-child,
+    .element-container:has(.main-nav-marker) + .element-container div[data-testid="stRadio"] [data-testid="stRadioOption"] > div > div:first-child,
+    .element-container:has(.main-nav-marker) + .element-container div[data-testid="stRadio"] [data-testid="stRadioOption"] > span {
         display: none !important;
     }
 
