@@ -178,7 +178,7 @@ def render_hermes_theme_css():
         background-color: #FAFAFA !important;
         background-image: none !important;
     }
-    section[data-testid="stMain"] {
+    [data-testid="stMain"] {
         background-color: #FAFAFA !important;
         background-image: radial-gradient(circle, #D5D5D5 1px, transparent 1px) !important;
         background-size: 32px 32px !important;
@@ -642,8 +642,8 @@ def render_hermes_theme_css():
     /* Main area buttons — 普通扁平：白底灰边、无光晕（exclude sidebar）。
        蓝色光晕仅保留给主行动按钮（primary / 表单提交，见下方专属规则）；
        次要/列表行按钮一律扁平（2026-10-21 UI 纪律统一）。 */
-    section[data-testid="stMain"] .stButton > button,
-    section[data-testid="stMain"] .search-button button {
+    [data-testid="stMain"] .stButton > button,
+    [data-testid="stMain"] .search-button button {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -653,17 +653,17 @@ def render_hermes_theme_css():
         box-shadow: none !important;
         transition: all 0.2s ease !important;
     }
-    section[data-testid="stMain"] .stButton > button:hover,
-    section[data-testid="stMain"] .search-button button:hover {
+    [data-testid="stMain"] .stButton > button:hover,
+    [data-testid="stMain"] .search-button button:hover {
         background: #F5F5F5 !important;
         border-color: #CCCCCC !important;
         box-shadow: none !important;
     }
 
     /* 全局主按钮风格 — 白底深色文字+蓝色阴影（与生成简报一致） */
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primary"] > button,
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primary"] button,
-    section[data-testid="stMain"] button[data-testid="stBaseButton-primary"] {
+    [data-testid="stMain"] div[data-testid="stBaseButton-primary"] > button,
+    [data-testid="stMain"] div[data-testid="stBaseButton-primary"] button,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primary"] {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -675,18 +675,18 @@ def render_hermes_theme_css():
         box-shadow: 0 4px 12px rgba(0,85,255,0.45) !important;
         transition: all 0.2s ease !important;
     }
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primary"] > button:hover,
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primary"] button:hover,
-    section[data-testid="stMain"] button[data-testid="stBaseButton-primary"]:hover {
+    [data-testid="stMain"] div[data-testid="stBaseButton-primary"] > button:hover,
+    [data-testid="stMain"] div[data-testid="stBaseButton-primary"] button:hover,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primary"]:hover {
         background: #F5F5F5 !important;
         box-shadow: 0 4px 16px rgba(0,85,255,0.4) !important;
     }
 
     /* 表单提交按钮（搜索按钮）— 白底深色文字+蓝色阴影 */
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primaryFormSubmit"] button,
-    section[data-testid="stMain"] div[data-testid="stBaseButton-secondaryFormSubmit"] button,
-    section[data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"],
-    section[data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"] {
+    [data-testid="stMain"] div[data-testid="stBaseButton-primaryFormSubmit"] button,
+    [data-testid="stMain"] div[data-testid="stBaseButton-secondaryFormSubmit"] button,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"],
+    [data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"] {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -698,26 +698,26 @@ def render_hermes_theme_css():
         box-shadow: 0 4px 12px rgba(0,85,255,0.45) !important;
         transition: all 0.2s ease !important;
     }
-    section[data-testid="stMain"] div[data-testid="stBaseButton-primaryFormSubmit"] button:hover,
-    section[data-testid="stMain"] div[data-testid="stBaseButton-secondaryFormSubmit"] button:hover,
-    section[data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
-    section[data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"]:hover {
+    [data-testid="stMain"] div[data-testid="stBaseButton-primaryFormSubmit"] button:hover,
+    [data-testid="stMain"] div[data-testid="stBaseButton-secondaryFormSubmit"] button:hover,
+    [data-testid="stMain"] button[data-testid="stBaseButton-primaryFormSubmit"]:hover,
+    [data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"]:hover {
         background: #F5F5F5 !important;
         box-shadow: 0 4px 16px rgba(0,85,255,0.4) !important;
     }
 
     /* 按钮与下拉框垂直对齐 — 列布局底部对齐 */
-    section[data-testid="stMain"] [data-testid="stHorizontalBlock"] {
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"] {
         align-items: flex-end !important;
     }
-    section[data-testid="stMain"]:has(.ov-scope) [data-testid="stHorizontalBlock"] {
+    [data-testid="stMain"]:has(.ov-scope) [data-testid="stHorizontalBlock"] {
         align-items: stretch !important;
     }
-    section[data-testid="stMain"] [data-testid="column"] > div > .stButton {
+    [data-testid="stMain"] [data-testid="column"] > div > .stButton {
         padding-bottom: 0 !important;
         margin-bottom: 0 !important;
     }
-    section[data-testid="stMain"] [data-testid="column"] > div > .stButton > button {
+    [data-testid="stMain"] [data-testid="column"] > div > .stButton > button {
         margin-bottom: 0 !important;
         margin-top: 0 !important;
     }
@@ -1730,7 +1730,7 @@ def render_workbench_css():
        radio 主导航替代，旧 Tab panel 锚点失效）。
        CSS 变量与白纸表面挂在主区（等价旧 Tab panel 的白纸背景）；
        不改写 padding，避免标题/导航条位移。 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) {
+    [data-testid="stMain"]:has(.bf-workbench-scope) {
         --wb-surface: #FFFFFF;
         --wb-card: #FFFFFF;
         --wb-text-primary: #1A1A1A;
@@ -1747,21 +1747,21 @@ def render_workbench_css():
     }
 
     /* 去掉简报 Tab 内 .stMarkdown 容器自带的背景 / padding / margin */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stMarkdown {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stMarkdown {
         background: transparent !important;
         padding: 0 !important;
         margin: 0 !important;
     }
 
     /* Override page title for workbench context */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .main-title {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .main-title {
         font-size: 28px !important;
         font-weight: 700 !important;
         color: var(--wb-text-primary) !important;
         letter-spacing: -0.02em !important;
         margin-bottom: 4px !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .main-subtitle {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .main-subtitle {
         display: none !important;
     }
 
@@ -1847,7 +1847,7 @@ def render_workbench_css():
     }
 
     /* 引导条按钮卡片样式 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button {
         width: 100%;
         text-align: left;
         justify-content: flex-start;
@@ -1866,10 +1866,10 @@ def render_workbench_css():
         color: var(--wb-text-primary);
         display: flex;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button:hover {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button:hover {
         box-shadow: 0 2px 8px rgba(0,0,0,0.10);
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button .bf-step__index {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button .bf-step__index {
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -1882,45 +1882,45 @@ def render_workbench_css():
         background: #F0F0F0;
         color: var(--wb-text-secondary);
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button .bf-step__title {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker) [data-testid="stButton"] > button .bf-step__title {
         line-height: 1.4;
     }
     /* 三态配色 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--done) [data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--done) [data-testid="stButton"] > button {
         border-top-color: var(--wb-accent);
         background: #EFF6FF;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--done) [data-testid="stButton"] > button .bf-step__index {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--done) [data-testid="stButton"] > button .bf-step__index {
         background: var(--wb-accent);
         color: #FFFFFF;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--current) [data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--current) [data-testid="stButton"] > button {
         border-top-color: var(--wb-accent);
         background: #FFF7ED;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--current) [data-testid="stButton"] > button .bf-step__index {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--current) [data-testid="stButton"] > button .bf-step__index {
         background: var(--wb-accent);
         color: #FFFFFF;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--pending) [data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container [data-testid="stVerticalBlock"]:has(.bf-step-marker.bf-step--pending) [data-testid="stButton"] > button {
         border-top-color: var(--wb-border);
         opacity: 0.85;
     }
 
     /* 可折叠配置区 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stTabs [data-baseweb="tab-panel"] {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stTabs [data-baseweb="tab-panel"] {
         background: transparent !important;
         padding-left: 0 !important;
         padding-right: 0 !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stTabs .bf-panel {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stTabs .bf-panel {
         margin: 8px 0 0 0 !important;
         border-top-width: 3px !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container > div[data-testid="stVerticalBlock"] > div[data-testid="stToggle"] {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container > div[data-testid="stVerticalBlock"] > div[data-testid="stToggle"] {
         margin-top: 18px !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stContainer {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .stContainer {
         border: 1px solid var(--wb-border);
         border-radius: 8px;
         padding: 14px 16px 4px 16px;
@@ -1929,7 +1929,7 @@ def render_workbench_css():
     }
 
     /* Section label as card header */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label {
         display: flex;
         align-items: center;
         gap: 10px;
@@ -1937,10 +1937,10 @@ def render_workbench_css():
         padding-bottom: 0;
         border-bottom: none;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + [data-testid="stExpander"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div [data-testid="stExpander"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div [data-testid="stAlertContainer"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div .stAlert {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + [data-testid="stExpander"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div [data-testid="stExpander"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div [data-testid="stAlertContainer"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel > .bf-label + div .stAlert {
         margin-top: 0 !important;
     }
 
@@ -1982,7 +1982,7 @@ def render_workbench_css():
     }
 
     /* 工作台作用域内所有按钮 — 白底深色文字（primary 规则在后面自然覆盖） */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -1993,15 +1993,15 @@ def render_workbench_css():
         min-height: 30px !important;
         transition: all 0.15s ease !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button:hover {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button:hover {
         background: #F5F5F5 !important;
         border-color: #CCCCCC !important;
     }
 
     /* 生成简报 / 添加笔记主按钮 — 白底深色文字+蓝色阴影（统一风格） */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] > button,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] button,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-primary"] {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] > button,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] button,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-primary"] {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -2013,25 +2013,25 @@ def render_workbench_css():
         box-shadow: 0 4px 12px rgba(0,85,255,0.45) !important;
         transition: all 0.2s ease !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] > button:hover,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] button:hover,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-primary"]:hover {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] > button:hover,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-primary"] button:hover,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-primary"]:hover {
         background: #F5F5F5 !important;
         box-shadow: 0 4px 16px rgba(0,85,255,0.4) !important;
     }
 
     /* Generate 概览折叠条 — 去掉边框（expander 在 .bf-panel--gen 内部） */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel--gen [data-testid="stExpander"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) div[data-testid="stExpander"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) + .element-container div[data-testid="stExpander"] {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel--gen [data-testid="stExpander"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) div[data-testid="stExpander"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) + .element-container div[data-testid="stExpander"] {
         border: none !important;
         border-radius: 0 !important;
         background: transparent !important;
         box-shadow: none !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel--gen [data-testid="stExpander"] > summary,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) div[data-testid="stExpander"] > summary,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) + .element-container div[data-testid="stExpander"] > summary {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-panel--gen [data-testid="stExpander"] > summary,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) div[data-testid="stExpander"] > summary,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .element-container:has(> div > .bf-panel--gen) + .element-container div[data-testid="stExpander"] > summary {
         border: none !important;
         font-size: 13px !important;
         font-weight: 500 !important;
@@ -2040,11 +2040,11 @@ def render_workbench_css():
     }
 
     /* 配置区 tab 切换器 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] > div {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] > div {
         display: flex;
         gap: 4px;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] label {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] label {
         border-radius: 6px 6px 0 0 !important;
         padding: 8px 16px !important;
         background: transparent !important;
@@ -2052,11 +2052,11 @@ def render_workbench_css():
         border-bottom: 2px solid transparent !important;
         color: var(--wb-text-secondary) !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] label:hover {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] label:hover {
         background: var(--wb-surface) !important;
         color: var(--wb-text-primary) !important;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] input:checked + div {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .bf-settings-tabs-marker + .element-container div[data-testid="stRadio"] input:checked + div {
         background: var(--wb-surface) !important;
         color: var(--wb-text-primary) !important;
         border-color: var(--wb-border) !important;
@@ -2073,9 +2073,9 @@ def render_workbench_css():
     }
 
     /* 通用确认/操作按钮 */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-secondary"] > button,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-secondary"],
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button:not(:has(~ [data-testid="stBaseButton-primary"])):not(:has(~ [data-testid="stBaseButton-secondary"])) {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stBaseButton-secondary"] > button,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container button[data-testid="stBaseButton-secondary"],
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button:not(:has(~ [data-testid="stBaseButton-primary"])):not(:has(~ [data-testid="stBaseButton-secondary"])) {
         padding: 6px 14px !important;
         min-height: 32px !important;
         font-size: 13px !important;
@@ -2199,15 +2199,15 @@ def render_workbench_css():
     }
 
     /* Clean up old briefing styles */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-step-card,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-tip-box,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-config-panel,
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-config-divider {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-step-card,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-tip-box,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-config-panel,
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .briefing-config-divider {
         display: none !important;
     }
 
     /* Status dots */
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .status-dot {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .status-dot {
         width: 6px;
         height: 6px;
     }
@@ -2253,15 +2253,15 @@ def render_workbench_css():
         margin-left: 6px;
         white-space: nowrap;
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card {
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card {
         background: var(--wb-surface);
         border-color: var(--wb-border);
         box-shadow: 0 1px 3px rgba(0,0,0,0.04);
     }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--healthy { border-left-color: rgba(74,222,128,0.35); }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--degraded { border-left-color: rgba(251,146,60,0.35); }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--down { border-left-color: rgba(239,68,68,0.35); }
-    section[data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--stale { border-left-color: rgba(154,160,166,0.45); }
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--healthy { border-left-color: rgba(74,222,128,0.35); }
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--degraded { border-left-color: rgba(251,146,60,0.35); }
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--down { border-left-color: rgba(239,68,68,0.35); }
+    [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container .hc-card--stale { border-left-color: rgba(154,160,166,0.45); }
 
     /* ============================================================
        今日概览首页（任务5 · intelnexus/ui/overview.py）
@@ -2361,7 +2361,7 @@ def render_workbench_css():
     }
 
     /* 主操作入口按钮 — 白底 + 柔和蓝色阴影 */
-    section[data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button {
+    [data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
         border: 1px solid #E0E0E0 !important;
@@ -2374,13 +2374,13 @@ def render_workbench_css():
         transition: all 0.2s ease !important;
         letter-spacing: 0.01em !important;
     }
-    section[data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button:hover {
+    [data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button:hover {
         background: #F5F5F5 !important;
         border-color: #CCCCCC !important;
         box-shadow: 0 4px 12px rgba(0,85,255,0.2) !important;
         transform: translateY(-1px) !important;
     }
-    section[data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button:active {
+    [data-testid="stMain"]:has(.ov-scope) div[data-testid="stButton"] > button:active {
         transform: scale(0.98) !important;
     }
 </style>

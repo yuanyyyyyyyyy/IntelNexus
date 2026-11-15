@@ -26,7 +26,7 @@ jieba>=0.42.1
 trafilatura>=1.8.0
 
 # Web界面（st.iframe 需 1.48+，用于替代已弃用的 st.components.v1.html）
-streamlit>=1.48.0
+streamlit>=1.67.0  # 1.62 的 keyed 元素重挂载/delta 重放 bug 是历史切换卡顿根因（R17）；1.63+ 已修
 
 # 环境配置
 python-dotenv>=1.0.0

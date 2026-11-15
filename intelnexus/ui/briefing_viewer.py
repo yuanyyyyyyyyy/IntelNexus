@@ -603,8 +603,22 @@ def render_briefing_history():
                     st.toast(get_text("briefing_purged").format(n=n))
                     st.rerun()
 
+        # ---- 分页（与搜索历史共用 pagers；差量树治理同源）----
+        from intelnexus.ui.pagers import paginate_entries, render_pager
+        st.session_state.setdefault("bf_list_page", 1)
+        page_entries, total_pages, page = paginate_entries(
+            filtered, st.session_state["bf_list_page"])
+        st.session_state["bf_list_page"] = page
+
+        def _go_bf_page(new_page):
+            st.session_state["bf_list_page"] = new_page
+            st.rerun()
+
+        render_pager(page, total_pages, len(filtered),
+                     key_prefix="bf", on_page_change=_go_bf_page)
+
         # ---- 正常列表 ----
-        for entry in filtered:
+        for entry in page_entries:
             date_str, time_str = _parse_created_at(entry.get("created_at", ""))
             org = entry.get("organization", "") or "—"
             categories = entry.get("categories") or []

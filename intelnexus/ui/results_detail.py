@@ -105,8 +105,11 @@ def _render_save_to_kb_button(item: dict, key_suffix: str):
             st.rerun()
 
 
-# 每页条数：主列表与弱相关折叠区共用同一口径（R17，2026-10-21）
-ITEMS_PER_PAGE = 40
+# 每页条数：主列表与弱相关折叠区共用同一口径（R17，2026-10-21）。
+# 40 → 20（2026-11-15）：明细列表是「查看」预览 rerun 里最大的元素子树
+# （每条含 expander/markdown/操作），40 条/页让整页 delta 重放明显变慢；
+# 20 条/页把预览树砍半，切换延迟直接受益。
+ITEMS_PER_PAGE = 20
 
 
 def render_results_detail(view=None, key_prefix: str = "", page_key: str = "result_page"):

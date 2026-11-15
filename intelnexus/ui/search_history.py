@@ -140,23 +140,8 @@ def _parse_timestamp(ts: str):
 # 列表分页（R17「卡墙」残余治理）
 # ---------------------------------------------------------------------------
 
-# 单页条数：点「查看」触发整页 rerun 时，旧树（列表）与新树（预览）在前端
-# delta 重放中短暂互叠（R17 Phase1-revert 记录的现象），互叠时长随元素数
-# 增长——65 条 × 每条数个 widget 的全量列表是「乱码方块」体感的主要来源。
-# 12 条/页把差量压到原来的 ~1/5。
-_HISTORY_PAGE_SIZE = 12
-
-
-def paginate_entries(entries, page=1, per_page=_HISTORY_PAGE_SIZE):
-    """历史列表分页（纯函数）：页码越界自动钳制到有效范围。
-
-    Returns:
-        (page_entries, total_pages, page)
-    """
-    total_pages = max(1, -(-len(entries) // per_page))
-    page = min(max(1, int(page)), total_pages)
-    start = (page - 1) * per_page
-    return entries[start:start + per_page], total_pages, page
+# 纯函数与分页条 UI 沉到 leaf 模块，简报历史共用（搜索/简报两侧口径一致）
+from intelnexus.ui.pagers import paginate_entries, render_pager  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -455,19 +440,13 @@ def render_search_history():
         page_entries, total_pages, page = paginate_entries(
             filtered, st.session_state["sh_list_page"])
         st.session_state["sh_list_page"] = page
-        if total_pages > 1:
-            pager_cols = st.columns([1, 1.5, 3.5])
-            with pager_cols[0]:
-                if page > 1 and st.button(get_text("prev_page"), key="sh_list_prev"):
-                    st.session_state["sh_list_page"] = page - 1
-                    _panel_rerun()
-            with pager_cols[1]:
-                st.markdown(
-                    f"**{get_text('history_showing').format(page=page, total_pages=total_pages, total=len(filtered))}**")
-            with pager_cols[2]:
-                if page < total_pages and st.button(get_text("next_page"), key="sh_list_next"):
-                    st.session_state["sh_list_page"] = page + 1
-                    _panel_rerun()
+
+        def _go_page(new_page):
+            st.session_state["sh_list_page"] = new_page
+            _panel_rerun()
+
+        render_pager(page, total_pages, len(filtered),
+                     key_prefix="sh", on_page_change=_go_page)
 
         # ---- 正常列表 ----
         for entry in page_entries:

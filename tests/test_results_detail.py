@@ -100,11 +100,16 @@ def test_weak_related_rendered_exactly_once():
 # ---------------------------------------------------------------------------
 
 def test_weak_related_paged():
-    at = _run(_render_results_script, _weak_snapshot(n_weak=45))
+    from intelnexus.ui.results_detail import ITEMS_PER_PAGE
+
+    at = _run(_render_results_script, _weak_snapshot(n_weak=ITEMS_PER_PAGE + 5))
     assert not at.exception, at.exception
     values = [m.value for m in at.markdown]
-    assert any("弱相关条目039" in v for v in values), "第 1 页应含第 40 条弱相关"
-    assert not any("弱相关条目040" in v for v in values), "第 1 页不应渲染第 41 条弱相关"
+    # 页边界从 ITEMS_PER_PAGE 推导（页大小可调，测试不钉死具体数值）
+    last_of_p1 = f"弱相关条目{ITEMS_PER_PAGE - 1:03d}"
+    first_of_p2 = f"弱相关条目{ITEMS_PER_PAGE:03d}"
+    assert any(last_of_p1 in v for v in values), "第 1 页应含第 %d 条弱相关" % ITEMS_PER_PAGE
+    assert not any(first_of_p2 in v for v in values), "第 1 页不应渲染第 %d 条弱相关" % (ITEMS_PER_PAGE + 1)
 
     # 翻到第 2 页
     nxt = [b for b in at.button if b.key == "hist_test_result_page_weak_next"]
@@ -112,8 +117,8 @@ def test_weak_related_paged():
     nxt[0].click().run()
     assert not at.exception, at.exception
     values = [m.value for m in at.markdown]
-    assert any("弱相关条目040" in v for v in values), "第 2 页应含第 41 条弱相关"
-    assert not any("弱相关条目039" in v for v in values), "第 2 页不应再渲染第 40 条弱相关"
+    assert any(first_of_p2 in v for v in values), "第 2 页应含第 %d 条弱相关" % (ITEMS_PER_PAGE + 1)
+    assert not any(last_of_p1 in v for v in values), "第 2 页不应再渲染第 %d 条弱相关" % ITEMS_PER_PAGE
 
 
 def test_zero_main_weak_expanded_paged():
