@@ -46,22 +46,41 @@ def _looks_like_proxy_error(exc: Exception) -> bool:
     return False
 
 
+def _cloud_mode_enabled() -> bool:
+    """云端部署加固开关（INTELNEXUS_CLOUD_MODE=true）。
+
+    core 层不依赖 streamlit/root config，直接读环境变量。三种注入源都落在
+    环境变量上：.env（root config 的 load_dotenv 在进程早期已加载，UI/CLI
+    入口均先 import config）、docker env_file、Streamlit secrets（st.secrets
+    会把顶层标量键提升为 os.environ，见 streamlit/runtime/secrets.py）。
+    """
+    return os.getenv("INTELNEXUS_CLOUD_MODE", "").strip().lower() == "true"
+
+
 def _base_url_guard_ok(base_url) -> bool:
     """入库前安全校验模型/供应商 base_url（SSRF 防御）。
 
-    - 仅强制协议与主机名合法性；回环/私网地址放行（allow_local=True），
-      因 Ollama 默认 http://127.0.0.1:11434 与局域网自建推理服务是内置支持场景；
-    - 校验器不可用/自身异常时放行原流程（仅记日志），不阻塞正常功能。
+    - 本地部署（默认）：放行回环/私网地址（allow_local=True），因 Ollama
+      默认 http://127.0.0.1:11434 与局域网自建推理服务是内置支持场景；
+    - 云端部署（INTELNEXUS_CLOUD_MODE=true）：一律严格模式。公网/云环境下
+      放行本地地址等于把「云元数据端点 / 内网探测」的 SSRF 面开放给任意
+      访客（可配合自定义 Provider 的自定义 header 伪造元数据 token）；
+    - 校验器不可用/自身异常：本地模式放行原流程（仅记日志），云端模式
+      fail-close 一律拒绝（与 url_guard 自身的 fail-close 口径一致）。
     """
     if not base_url:
         return True  # 空值交由上层必填校验处理（部分类型可不填）
+    cloud = _cloud_mode_enabled()
     try:
         from intelnexus.core.security.url_guard import validate_external_url
-        ok, reason = validate_external_url(base_url, allow_local=True)
+        ok, reason = validate_external_url(base_url, allow_local=not cloud)
         if not ok:
             logger.warning(f"模型/供应商 base_url 被安全校验拒绝 ({reason}): {base_url}")
         return ok
     except Exception as e:
+        if cloud:
+            logger.error(f"云端模式 URL 校验器不可用，按 fail-close 拒绝: {e}")
+            return False
         logger.warning(f"URL 校验器不可用，放行原流程: {e}")
         return True
 

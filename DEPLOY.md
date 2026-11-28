@@ -7,6 +7,8 @@
 - **数据安全**：用户数据挂 Docker 卷持久化，密钥经 `.env` 注入、绝不入镜像。
 
 > 前置：一台有公网 IP 的 Linux 云主机（Ubuntu 22.04+ 推荐），已解析一个域名到该主机，开放 80/443 端口。本机已装 Docker 与 docker-compose v2。
+>
+> 学生免信用卡路线（Azure for Students，$100/年额度，含公网部署加固项说明）：见 [DEPLOY-STUDENT.md](DEPLOY-STUDENT.md)。
 
 ---
 

@@ -725,7 +725,9 @@ def build_evidence_chain(results: List[dict],
         lines.append("")
         for c in conflicts[:5]:
             severity = c.get("severity", 0)
-            desc = c.get("description", "")
+            # 渲染兜底：描述压成单行。上游若漏进换行（源网页残留的 HTTP 头
+            # 等），会把列表项截断，溢出行紧跟 "---" 被解析成 setext 大标题
+            desc = re.sub(r'\s+', ' ', c.get("description", ""))
             ctype = c.get("type", "未知")
             # Markdown 不支持 HTML SVG，改用 Unicode 警告符号
             lines.append(f"- ⚠️ [{ctype}] {desc}（严重度：{severity:.0%}）")

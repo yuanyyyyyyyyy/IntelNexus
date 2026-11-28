@@ -12,6 +12,14 @@ from intelnexus.search_app.i18n import LANG as _SEARCH_LANG
 
 # 简报中心词条（内联，原 intel-briefing/src/ui/i18n 在重构后并入此处）
 _BRIEFING_ZH = {
+    # ---- 访问口令门（auth_gate，公网部署加固）----
+    "auth_title": "IntelNexus 情报工作台",
+    "auth_subtitle": "本站点已启用访问口令保护，输入口令后继续。",
+    "auth_password_label": "访问口令",
+    "auth_login_btn": "进入工作台",
+    "auth_wrong": "口令不正确，还可以尝试 {left} 次。",
+    "auth_locked": "失败次数过多，本会话已锁定，请刷新页面后再试。",
+    "auth_hint": "口令由站点管理员配置（环境变量 INTELNEXUS_ACCESS_PASSWORD）。",
     "briefing_center": "简报中心",
     "briefing_preview": "简报预览",
     "briefing_history": "简报历史",
@@ -268,7 +276,18 @@ _BRIEFING_ZH = {
     "col_source": "来源",
     "col_credibility": "可信度",
     "col_level": "等级",
+    "col_authority": "层级",
     "col_reason": "原因",
+    # R20b：权威度来源层级徽标（authority_source → 展示文案）
+    "authority_unknown": "—",
+    "tier_user": "用户覆盖",
+    "tier_seed_trusted": "策展",
+    "tier_seed_platform": "平台",
+    "tier_seed_tld": "TLD",
+    "tier_learned": "经验",
+    "tier_online": "在线",
+    "tier_baseline": "基线",
+    "tier_engine": "引擎",
     "level_high": "高",
     "level_mid": "中",
     "level_low": "低",
@@ -724,6 +743,14 @@ _BRIEFING_ZH = {
 }
 
 _BRIEFING_EN = {
+    # ---- Auth gate (public deployment hardening) ----
+    "auth_title": "IntelNexus Intelligence Workbench",
+    "auth_subtitle": "This site is protected by an access passphrase. Enter it to continue.",
+    "auth_password_label": "Access passphrase",
+    "auth_login_btn": "Enter",
+    "auth_wrong": "Incorrect passphrase, {left} attempt(s) left.",
+    "auth_locked": "Too many failed attempts. This session is locked — refresh the page to retry.",
+    "auth_hint": "Configured by the site admin (INTELNEXUS_ACCESS_PASSWORD).",
     "briefing_center": "Briefing",
     "briefing_preview": "Briefing Preview",
     "briefing_history": "Briefing History",
@@ -1003,7 +1030,18 @@ _BRIEFING_EN = {
     "col_source": "Source",
     "col_credibility": "Credibility",
     "col_level": "Level",
+    "col_authority": "Tier",
     "col_reason": "Reason",
+    # R20b: authority tier badges
+    "authority_unknown": "—",
+    "tier_user": "Override",
+    "tier_seed_trusted": "Curated",
+    "tier_seed_platform": "Platform",
+    "tier_seed_tld": "TLD",
+    "tier_learned": "Learned",
+    "tier_online": "Online",
+    "tier_baseline": "Baseline",
+    "tier_engine": "Engine",
     "level_high": "High",
     "level_mid": "Mid",
     "level_low": "Low",

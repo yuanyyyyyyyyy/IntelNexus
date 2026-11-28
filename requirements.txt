@@ -1,54 +1,77 @@
 # IntelNexus 核心依赖（必装）
 # 安装方式: pip install -r requirements.txt
 # 可选功能（Anthropic/Gemini 模型、语义分析、知识图谱 NLP）见 requirements-extras.txt
+#
+# 版本锁定策略（2026-11-15，上线前安全专项）：
+# - 直接依赖一律 == 精确锁定（与本地 venv 实装版本一致，pip-audit 扫描通过），
+#   保证 Docker 构建可复现；升级时手动改版本号，并重跑 tests/ 与 pip-audit；
+# - 「传递依赖安全下限」一节用 >= 钉住 pip-audit 扫出过已知 CVE 的传递包，
+#   防止依赖解析回退到带洞旧版（不设上限，允许未来的修复版）。
 
 # HTTP请求与解析
-requests>=2.31.0
-urllib3>=2.0.0
+requests==2.34.2
+urllib3==2.8.0
 # SOCKS 代理支持（暗网源经 Tor 的 socks5h:// 请求必需；缺失时请求直接抛
 # InvalidSchema 且被暗网模块静默吞掉，表现为「爬不到」）
-PySocks>=1.7.1
-beautifulsoup4>=4.12.0
-lxml>=4.9.0
+PySocks==1.7.1
+beautifulsoup4==4.15.0
+lxml==6.1.2
 
 # 文件锁（多进程安全写 JSON 配置；win32 extra 在 Windows 提供 pywin32 共享锁，
 # 缺失时所有 data/*.json 读取都会失败）
-portalocker[win32]>=2.8.0; sys_platform == 'win32'
-portalocker>=2.8.0; sys_platform != 'win32'
+portalocker[win32]==4.2.0; sys_platform == 'win32'
+portalocker==4.2.0; sys_platform != 'win32'
 
 # 日期解析增强（可信度评估的发布时间解析，缺失时降级）
-python-dateutil>=2.8.0
+python-dateutil==2.9.0.post0
 
 # 中文分词（搜索相关性评分；缺失时 tokenizer 静默降级为 bi-gram，中文查询效果变差）
-jieba>=0.42.1
+jieba==0.42.1
 
 # 正文主内容提取（抓取去导航/广告/侧栏；缺失时 scrape 静默降级为整页文本）
-trafilatura>=1.8.0
+trafilatura==2.2.0
 
 # Web界面（st.iframe 需 1.48+，用于替代已弃用的 st.components.v1.html）
-streamlit>=1.67.0  # 1.62 的 keyed 元素重挂载/delta 重放 bug 是历史切换卡顿根因（R17）；1.63+ 已修
+streamlit==1.67.0  # 1.62 的 keyed 元素重挂载/delta 重放 bug 是历史切换卡顿根因（R17）；1.63+ 已修
 
 # 环境配置
-python-dotenv>=1.0.0
+python-dotenv==1.2.3
 
 # LLM框架（核心：OpenAI兼容API覆盖 DeepSeek/通义/智谱/Moonshot 等；Ollama 覆盖本地模型）
-langchain>=0.1.0
-langchain-core>=0.1.0
-langchain-openai>=0.0.5
-langchain-ollama>=0.0.1
+langchain==1.3.16
+langchain-core==1.6.0
+langchain-openai==1.6.0
+langchain-ollama==1.1.0
 
 # 报告导出（PDF 用 reportlab；docx/openpyxl 对应 Word/Excel）
-reportlab>=4.0.0
-python-docx>=1.1.0
-openpyxl>=3.1.0
+reportlab==5.0.1
+python-docx==1.2.0
+openpyxl==3.1.5
 
 # 知识图谱可视化（轻量纯Python）
-networkx>=3.1
-pyvis>=0.3.1
-numpy>=1.24.0
+networkx==3.6.1
+pyvis==0.3.2
+numpy==2.5.2
 
 # CLI框架
-click>=8.0.0
+click==8.4.2
 
 # AI简报模块（定时调度）
-apscheduler>=3.10.0
+apscheduler==3.11.3
+
+# ---------------------------------------------------------------------------
+# 传递依赖安全下限（2026-11-15 pip-audit 扫描后钉住，均为部署依赖树内的包；
+# 仅开发环境才装到的 filelock/pypdf/pyasn1/brotli 不在此列）
+# ---------------------------------------------------------------------------
+# pillow（经 streamlit/reportlab；streamlit 约束 <14）：12.x 有 40+ 已知 CVE。
+# 注意：13.0.0 需搭配 matplotlib>=3.11.2（requirements-extras.txt 已钉），
+# 3.11.1 组合在 Windows/cp314 下会让全量测试套件段错误（已实测复现）。
+pillow>=13.0.0
+# soupsieve（经 beautifulsoup4）：2.9.x 有 4 个已知 CVE
+soupsieve>=4.0.0
+# certifi（经 requests/trafilatura/langchain-openai）
+certifi>=2026.10.18
+# langgraph-sdk（经 langchain→langgraph）
+langgraph-sdk>=0.4.6
+# setuptools（随基础环境分发；钉住过 GHSA-xmj3-9gf7-h52w）
+setuptools>=84.1.0

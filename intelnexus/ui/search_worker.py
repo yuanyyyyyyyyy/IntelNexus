@@ -354,6 +354,9 @@ def run_search_computation(
                     "score": r.get("credibility_score", 0.5),
                     "reason": d.get("reason", ""),
                     "domain": d.get("domain_score", 0),
+                    # R20b：权威度来源层级（seed/learned/online/baseline/engine…），
+                    # UI 表格展示「这个分哪来的」；旧快照无此字段时 UI 兜底显示 —
+                    "authority_source": d.get("authority_source", ""),
                 })
             avg = (sum(s["score"] for s in scores_list) / len(scores_list)
                    if scores_list else 0.5)

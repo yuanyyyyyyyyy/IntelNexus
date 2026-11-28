@@ -235,20 +235,21 @@ class TestDomainAuthority:
     def test_platform_domain_scored_not_engine(self):
         """juejin.cn 的文章不应因来自 Yahoo 而按聚合器计分。"""
         s = self._scorer()
-        assert s._domain_authority("https://juejin.cn/post/123", "Yahoo") == 0.6
+        # R20：返回 (score, tier)
+        assert s._domain_authority("https://juejin.cn/post/123", "Yahoo") == (0.6, "seed_platform")
 
     def test_subdomain_platform_matched(self):
         s = self._scorer()
-        assert s._domain_authority("https://zhuanlan.zhihu.com/p/1", "Yahoo") == 0.6
+        assert s._domain_authority("https://zhuanlan.zhihu.com/p/1", "Yahoo") == (0.6, "seed_platform")
 
     def test_redirect_host_falls_back_to_engine(self):
         """无法识别发布者的包装域才退回按引擎名评分。"""
         s = self._scorer()
-        assert s._domain_authority("https://r.search.yahoo.com/x", "Yahoo") == 0.5
+        assert s._domain_authority("https://r.search.yahoo.com/x", "Yahoo") == (0.5, "engine")
 
     def test_unknown_publisher_conservative_score(self):
         s = self._scorer()
-        assert s._domain_authority("https://kelen.cc/share/x", "Yahoo") == 0.45
+        assert s._domain_authority("https://kelen.cc/share/x", "Yahoo") == (0.45, "baseline")
 
 
 # ---------------------------------------------------------------------------

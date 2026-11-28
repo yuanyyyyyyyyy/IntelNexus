@@ -25,6 +25,17 @@ def pytest_configure(config):
     _health_dir = tempfile.mkdtemp(prefix="intelnexus-health-")
     _health_mod.HEALTH_FILE = os.path.join(_health_dir, "source_health.json")
 
+    # R20（2026-11-19）：域名权威度的三个可写文件同样做会话级重定向。
+    # SourceScorer.evaluate() 每次评分都会沉淀经验权威度（EWMA 跨检索聚合），
+    # 若不重定向，全量回归会把测试语料的域名统计写进开发机 data/domain_stats.json，
+    # 且多次跑测试会让 random-blog.com 等用例域名累积观测数（n>=3）后激活
+    # 经验层，test_unknown_domain_low_score 的 0.45 断言随跑随变。
+    from intelnexus.analysis import domain_authority as _da_mod
+    _da_dir = tempfile.mkdtemp(prefix="intelnexus-domainauthority-")
+    _da_mod.USER_SCORES_FILE = os.path.join(_da_dir, "domain_scores.user.json")
+    _da_mod.DOMAIN_STATS_FILE = os.path.join(_da_dir, "domain_stats.json")
+    _da_mod.DOMAIN_RANK_CACHE_FILE = os.path.join(_da_dir, "domain_rank_cache.json")
+
 
 # Add project root first (so `import config` resolves to root config.py,
 # and the single intelnexus package is importable without sys.path hacks).

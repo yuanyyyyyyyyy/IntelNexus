@@ -40,6 +40,23 @@ def _cred_label(score: float) -> str:
     return get_text("level_low")
 
 
+# R20b：authority_source 层级 → i18n key 前缀（tier_ 前缀的文案在 i18n.py）
+_TIER_LABEL_PREFIX = "tier_"
+
+
+def _authority_label(tier: str) -> str:
+    """权威度来源层级 → 展示文案。
+
+    旧快照的 scores 行没有 authority_source 字段（R20 之前的历史数据），
+    显示 — 占位；未知层级回退显示原始值，缺 i18n key 时 get_text 会回键名，
+    再退回原始 tier 字符串兜底。
+    """
+    if not tier:
+        return get_text("authority_unknown")
+    label = get_text(_TIER_LABEL_PREFIX + tier)
+    return label if label != _TIER_LABEL_PREFIX + tier else tier
+
+
 def render_results_panels(view=None):
     """渲染所有结果可视化面板。
 
@@ -85,11 +102,13 @@ def render_results_panels(view=None):
         rows = []
         for s in cred['scores'][:20]:
             rows.append(
-                f"| {_esc(s['name'])} | {s['score']:.2f} | {_cred_label(s['score'])} | {_esc(s['reason'])} |")
+                f"| {_esc(s['name'])} | {s['score']:.2f} | {_cred_label(s['score'])} "
+                f"| {_authority_label(s.get('authority_source', ''))} | {_esc(s['reason'])} |")
         if rows:
             header = (f"| {get_text('col_source')} | {get_text('col_credibility')} | "
-                      f"{get_text('col_level')} | {get_text('col_reason')} |\n"
-                      "|------|--------|------|------|")
+                      f"{get_text('col_level')} | {get_text('col_authority')} | "
+                      f"{get_text('col_reason')} |\n"
+                      "|------|--------|------|------|------|")
             st.markdown(header + "\n" + "\n".join(rows))
 
     # 结构化摘要（事实/分析/推测）

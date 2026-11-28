@@ -41,6 +41,19 @@ OPENROUTER_BASE_URL = _get_secret("OPENROUTER_BASE_URL", "https://openrouter.ai/
 OPENROUTER_API_KEY = _get_secret("OPENROUTER_API_KEY")
 GOOGLE_API_KEY = _get_secret("GOOGLE_API_KEY")
 
+# ========== 公网部署加固 ==========
+# 整站访问口令（公网部署建议必填）：非空即启用应用层口令门，口令通过前
+# ui.py 不渲染任何页面、不预热缓存。本地留空即直通（EXE/本地开发零变化）。
+# 云主机走 .env；Streamlit Community Cloud 填在 Secrets 面板——st.secrets
+# 会把顶层标量键提升为环境变量，两种注入方式等价。
+INTELNEXUS_ACCESS_PASSWORD = _get_secret("INTELNEXUS_ACCESS_PASSWORD", "")
+# 云端模式：true 时「自定义模型/供应商 base_url」强制严格 SSRF 校验
+# （拒绝回环/私网/云元数据端点，校验器异常时 fail-close），见
+# intelnexus/core/llm/models.py 的 _base_url_guard_ok。
+INTELNEXUS_CLOUD_MODE = (
+    _get_secret("INTELNEXUS_CLOUD_MODE", "false").strip().lower() == "true"
+)
+
 # ========== 搜索配置 ==========
 NEWS_API_KEY = _get_secret("NEWS_API_KEY", "")
 if NEWS_API_KEY and NEWS_API_KEY.startswith("your_"):

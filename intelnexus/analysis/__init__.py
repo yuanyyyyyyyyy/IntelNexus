@@ -1,5 +1,6 @@
 import threading
 import os
+import sys
 
 from intelnexus.core.logger import get_logger
 
@@ -13,6 +14,52 @@ _model_load_lock = threading.Lock()
 # 首次下载（约470MB权重）超过该窗口时本次降级，但下载线程继续断点续传，
 # 后续搜索即可在窗口内完成加载（自愈设计）。
 _MODEL_LOAD_TIMEOUT = 60  # R13：30s 在冷加载（torch import ~14s + 权重 + 内存压力）下不够
+
+# 模型加载的最低内存余量（提交余量与物理可用取较小者）。torch 全家桶 import +
+# 权重加载会瞬时申请数 GB 提交内存；Windows 页面文件偏小时，提交上限
+# （物理内存 + 页面文件）容易被日常进程耗尽——此时 torch_cpu.dll 在**原生层**
+# 直接崩溃（0xc0000005，try/except 无法拦截），连带整个进程退出、Streamlit
+# 静默消失（2026-11-16 审计：事件日志显示 commit 20.9/23.2GB 时启动即崩，
+# 崩溃模块 torch_cpu.dll，偏移恒定 0x8e4a269）。
+# 预检不足即降级（语义排序关闭、App 保命），内存缓解后下次搜索自动恢复。
+_MIN_MODEL_LOAD_HEADROOM = int(1.5 * (1 << 30))  # 1.5 GiB
+_low_memory_warned = False
+
+
+def _memory_headroom_ok() -> bool:
+    """内存余量是否足够加载模型（提交余量与物理可用都需 ≥ 1.5 GiB）。
+
+    Windows 用 GlobalMemoryStatusEx 读提交配额（ullAvailPageFile ≈
+    提交上限 - 已提交），这正是 torch 分配失败时的瓶颈维度；
+    其他平台回退 psutil 的物理可用。探测失败时放行（不阻塞正常加载）。
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                headroom = min(st.ullAvailPhys, st.ullAvailPageFile)
+                return headroom >= _MIN_MODEL_LOAD_HEADROOM
+            return True
+        import psutil
+        return psutil.virtual_memory().available >= _MIN_MODEL_LOAD_HEADROOM
+    except Exception:
+        return True  # 探测失败不阻塞正常加载
 
 # sentence-transformer 开关：默认**启用**。历史默认 true 曾让语义排序/弱相关过滤
 # （relevance.py 全链）在所有默认安装下静默失效。国内网络由 ModelScope 离线
@@ -124,12 +171,28 @@ def _ensure_local_model_from_modelscope() -> str:
 def _build_sentence_model():
     """构造 SentenceTransformer 实例，失败抛异常（由调用方捕获处理）。
 
-    三级策略：
+    四级策略：
+    ⓪ 内存预检：提交余量/物理可用不足 1.5GiB 时直接放弃——torch 在内存
+       耗尽时于原生层崩溃（0xc0000005），无法被 try/except 捕获，会让
+       整个 App 静默退出；主动降级比陪葬好（2026-11-16 审计新增）。
     ① 用户显式设置 HF_ENDPOINT → 尊重其配置在线加载；
     ② huggingface.co 可直连（海外网络）→ 官方端点在线加载；
     ③ 国内网络（主站被墙/DNS 污染）→ 从 ModelScope 下载到本地后离线加载。
     """
+    global _low_memory_warned
+
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+    # ⓪ 内存预检：不足即降级（只打一次 WARNING，避免每次搜索刷屏）
+    if not _memory_headroom_ok():
+        if not _low_memory_warned:
+            _low_memory_warned = True
+            logger.warning(
+                "系统内存余量不足 1.5GiB，跳过语义模型加载（语义排序降级，"
+                "防止 torch 在内存耗尽时原生崩溃拖垮整个进程；释放内存后"
+                "下次搜索自动恢复）")
+        raise MemoryError("内存余量不足 1.5GiB，跳过语义模型加载")
+
     # 注意：import sentence_transformers 本身就要 ~14s（torch 全家桶），因此
     # 「本地缓存直载」分支必须在任何 st 导入之前判断——否则 15s 加载窗口必然超时。
 

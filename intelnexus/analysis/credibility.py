@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from intelnexus.analysis import load_sentence_model
 from intelnexus.analysis.embed_cache import encode_texts
+# R20：域名权威度分层解析与经验沉淀（种子表/用户覆盖/自学习/可选在线源）
+from intelnexus.analysis.domain_authority import DomainAuthorityResolver, DomainStatsStore
 
 
 class SourceScorer:
@@ -27,96 +29,38 @@ class SourceScorer:
       - Cross-source consistency (25%)
     """
 
-    TLD_SCORES = {
-        '.gov': 0.90, '.gov.cn': 0.90, '.mil': 0.85, '.int': 0.75,
-        '.edu': 0.80, '.edu.cn': 0.80, '.org': 0.70, '.org.cn': 0.70,
-    }
-
-    TRUSTED_DOMAINS = {
-        # 权威媒体
-        'reuters.com': 0.90, 'ap.org': 0.90,
-        'bbc.com': 0.85, 'bbc.co.uk': 0.85,
-        'nytimes.com': 0.85, 'bloomberg.com': 0.85,
-        'wsj.com': 0.85, 'economist.com': 0.85,
-        'washingtonpost.com': 0.85, 'ft.com': 0.85,
-        'cnn.com': 0.80, 'nbcnews.com': 0.80,
-        # 科技媒体
-        'arstechnica.com': 0.85, 'techcrunch.com': 0.85,
-        'theverge.com': 0.80, 'wired.com': 0.85,
-        'zdnet.com': 0.80, 'infoworld.com': 0.80,
-        'computerworld.com': 0.80, 'theregister.com': 0.80,
-        'arstechnica.com': 0.85, 'hackernews.com': 0.75,
-        # 安全媒体
-        'darkreading.com': 0.85, 'securityweek.com': 0.85,
-        'scmagazine.com': 0.80, 'cyberscoop.com': 0.80,
-        'bleepingcomputer.com': 0.85, 'krebsonsecurity.com': 0.90,
-        'securityweek.com': 0.85, 'threatpost.com': 0.80,
-        # 安全厂商
-        'kaspersky.com': 0.85, 'symantec.com': 0.85,
-        'crowdstrike.com': 0.85, 'mandiant.com': 0.90,
-        'fireeye.com': 0.85, 'paloaltonetworks.com': 0.85,
-        'fortinet.com': 0.80, 'checkpoint.com': 0.80,
-        'trendmicro.com': 0.80, 'mcafee.com': 0.80,
-        'sophos.com': 0.80, 'recordedfuture.com': 0.85,
-        # 学术与研究
-        'nature.com': 0.90, 'ieee.org': 0.85, 'acm.org': 0.85,
-        'springer.com': 0.80, 'sciencedirect.com': 0.85,
-        'scholar.google.com': 0.80, 'arxiv.org': 0.85,
-        # 漏洞库与标准组织
-        'nvd.nist.gov': 0.95, 'cve.mitre.org': 0.95,
-        'cisa.gov': 0.95, 'nist.gov': 0.90,
-        'enisa.europa.eu': 0.90, 'owasp.org': 0.85,
-        'first.org': 0.85, 'exploit-db.com': 0.75,
-        # 中国政府与机构
-        'cert.org.cn': 0.90, 'isc.org.cn': 0.85,
-        'tc260.org.cn': 0.85, 'gov.cn': 0.90,
-        'miit.gov.cn': 0.85, 'cac.gov.cn': 0.85,
-        # 新闻聚合
-        'news.ycombinator.com': 0.75, 'reddit.com': 0.65,
-        'medium.com': 0.70, 'substack.com': 0.70,
-    }
-
-    AGGREGATOR_SOURCES = {'Bing', 'Google', 'DuckDuckGo', 'Yahoo', 'Yandex', 'Baidu'}
-
-    # 搜索引擎重定向/聚合页域名：URL 无法识别真实发布者时才退回按
-    # 来源（引擎）类型评分
-    REDIRECT_HOSTS = {
-        'r.search.yahoo.com', 'search.yahoo.com',
-        'www.baidu.com', 'baidu.com',
-        'news.google.com', 'www.bing.com', 'cn.bing.com', 'bing.com',
-        'html.duckduckgo.com', 'duckduckgo.com',
-        'www.google.com', 'google.com', 'yandex.com', 'www.yandex.com',
-    }
-
-    # 常见内容平台域名：重定向解码后按平台自身权重评分，而非按投放引擎计分
-    PLATFORM_DOMAINS = {
-        'juejin.cn': 0.6, 'zhihu.com': 0.6, 'bilibili.com': 0.55,
-        'csdn.net': 0.55, 'segmentfault.com': 0.6, 'linux.do': 0.55,
-        'openrouter.ai': 0.75, 'github.com': 0.75, 'huggingface.co': 0.7,
-        'wikipedia.org': 0.75, 'medium.com': 0.65, 'substack.com': 0.65,
-        'solidot.org': 0.6, '36kr.com': 0.6, 'ithome.com': 0.6,
-        'technode.com': 0.7, 'scmp.com': 0.8, 'binance.com': 0.5,
-        # 预订/OTA 平台：解析出真实出版方后必须有对应权重，否则会落到
-        # 「未收录域名」的 0.45 保守分，低于旧的引擎回退分（0.5），
-        # 出现「真实出版方评分反而更低」的倒挂
-        'ctrip.com': 0.6, 'trip.com': 0.6, 'qunar.com': 0.6,
-        'agoda.com': 0.6, 'booking.com': 0.6, 'expedia.com': 0.6,
-        'hotels.com': 0.6, 'priceline.com': 0.6, 'meituan.com': 0.55,
-        'youtube.com': 0.5, 'twitter.com': 0.5, 'x.com': 0.5,
-        'facebook.com': 0.5, 'ycombinator.com': 0.75,
-        # UGC / 社交媒体（SOCMINT 源）：按内容平台自身权重计分，而非落
-        # 「可识别但未收录域名」的 0.45 保守分（小红书主站与短链）
-        'xiaohongshu.com': 0.5, 'xhslink.com': 0.5,
-    }
-
-    NEWS_SOURCES = {'Google News', 'Bing News', 'Yahoo News',
-                    'Reuters', 'TechCrunch', 'The Verge', 'Wired', 'BBC', 'CNN',
-                    'BleepingComputer', 'SecurityWeek', 'Dark Reading', 'The Hacker News',
-                    'FreeBuf', 'Solidot', 'IT之家', 'InfoQ', 'AI科技评论',
-                    'CyberScoop', 'The Record', 'Ars Technica', 'ZDNet'}
+    # R20（2026-11-19）：TLD_SCORES / TRUSTED_DOMAINS / PLATFORM_DOMAINS 三张
+    # 硬编码表已外置为 intelnexus/analysis/data/domain_scores.json（种子层），
+    # 由 domain_authority.DomainAuthorityResolver 分层解析：
+    #   用户覆盖 > 种子 > 经验权威度(跨检索自学习) > 在线分(可选) > 基线 0.45
+    # 调分值/加域名直接改 JSON（data/domain_scores.user.json 可运行时覆盖），
+    # 无需改代码。语义兼容：种子表分值与原三张表逐条一致（见 JSON _meta）。
+    #
+    # R20b（2026-11-20）：AGGREGATOR_SOURCES / NEWS_SOURCES / REDIRECT_HOSTS /
+    # trust_keywords（引擎回退四表）同样外置到种子 JSON 的 redirect_hosts 与
+    # engine_fallback 节——域名/来源计分数据全部收敛到同一个种子文件，
+    # 经 resolver.seed_section() 读取（mtime 缓存）。
 
     def __init__(self):
         self._model = load_sentence_model()
+        # R20：域名权威度分层解析器 + 经验沉淀存储（跨检索自学习长尾域名）
+        self._domain_resolver = DomainAuthorityResolver()
+        self._domain_stats = DomainStatsStore()
+
+    # ---- R20b：种子表读取（redirect_hosts / engine_fallback）----
+    def _redirect_hosts(self):
+        """跳转壳域名集合（种子 JSON redirect_hosts 节）。"""
+        return frozenset(
+            self._domain_resolver.seed_section("redirect_hosts", []))
+
+    def _news_sources(self):
+        """新闻来源名集合（种子 JSON engine_fallback.news_sources 节）。"""
+        return set(self._domain_resolver.seed_section(
+            "engine_fallback", {}).get("news_sources", []))
+
+    def _engine_fallback_tables(self):
+        """引擎回退三表：aggregators / news_sources / trust_keywords。"""
+        return self._domain_resolver.seed_section("engine_fallback", {}) or {}
 
     def evaluate(self, results, scraped_content, emb_by_url=None):
         """
@@ -149,6 +93,7 @@ class SourceScorer:
         # Precompute pairwise similarity matrix for O(1) lookups
         pairwise_sim = self._precompute_pairwise_similarity(emb_cache)
 
+        scored_details = []
         for r in results:
             # 优先用解析后的真实地址：搜索引擎跳转壳（baidu/link?url=…）本身
             # 不是出版方，拿它打分等于把「携程页面」按 www.baidu.com 计分。
@@ -159,6 +104,12 @@ class SourceScorer:
             r["credibility_details"] = detail
             # 出版方对外可见，供报告分层展示（渠道 ≠ 出版方）
             r["publisher"] = detail["publisher"]
+            scored_details.append(detail)
+
+        # R20：把本批评分沉淀进经验权威度存储（跨检索 EWMA 聚合长尾域名，
+        # 观测充足后未收录域名不再永远 0.45）。内部 try/except + 原子写盘，
+        # 失败只记日志，不影响评分主流程。
+        self._domain_stats.observe(scored_details)
 
         return results
 
@@ -198,13 +149,14 @@ class SourceScorer:
         host = host.split("@")[-1].split(":")[0]
         if host.startswith("www."):
             host = host[4:]
-        if host in self.REDIRECT_HOSTS:
+        if host in self._redirect_hosts():
             return "", False
         return host, True
 
     def _build_detail(self, url, source_name, scraped, emb_cache, pairwise_sim, result=None):
         publisher, publisher_resolved = self._publisher_from_url(url)
-        domain_score = self._domain_authority(url, source_name)
+        # R20：_domain_authority 返回 (score, tier)，tier 供报告解释分值来源
+        domain_score, authority_source = self._domain_authority(url, source_name)
         freshness_score = self._freshness(source_name, result)
         depth_score = self._content_depth(url, scraped)
         consis_score = pairwise_sim.get(url, 0.5)
@@ -243,10 +195,18 @@ class SourceScorer:
             "publisher": publisher,
             "publisher_resolved": publisher_resolved,
             "engine": source_name,
+            # R20：权威度来源层级（user/seed_trusted/seed_platform/seed_tld/
+            # learned/online/baseline/engine），供报告与 UI 解释「这个分哪来的」
+            "authority_source": authority_source,
             "reason": ", ".join(parts) if parts else "无明显特征"
         }
 
     def _domain_authority(self, url, source_name):
+        """域名权威度（R20 起走分层解析器，返回 (score, tier)）。
+
+        解析顺序与防倒挂边界见 domain_authority.DomainAuthorityResolver；
+        引擎回退路径（跳转壳/未解析 URL 按来源类型计分）语义不变。
+        """
         # Try to extract real domain from URL first (not just source/engine name)
         try:
             parsed = urlparse(url)
@@ -254,55 +214,38 @@ class SourceScorer:
             if domain and domain not in ('', 'localhost', '127.0.0.1'):
                 if domain.startswith('www.'):
                     domain = domain[4:]
-                for trusted, score in self.TRUSTED_DOMAINS.items():
-                    if domain == trusted or domain.endswith('.' + trusted):
-                        return score
-                for tld, score in self.TLD_SCORES.items():
-                    if domain.endswith(tld):
-                        return score
-                for plat, score in self.PLATFORM_DOMAINS.items():
-                    if domain == plat or domain.endswith('.' + plat):
-                        return score
-                # 可识别的真实发布者域名但未收录：给保守基准分。不能退回按
-                # 来源（搜索引擎）名评分——那会把 juejin.cn 的文章按 "Yahoo" 计分
-                if domain not in self.REDIRECT_HOSTS:
-                    return 0.45
+                # 可识别的真实发布方域名：走分层解析（不能退回按搜索引擎名
+                # 评分——那会把 juejin.cn 的文章按 "Yahoo" 计分）
+                if domain not in self._redirect_hosts():
+                    return self._domain_resolver.resolve(domain)
         except Exception:
             pass
 
         # Fallback: score by source type (case-insensitive partial match)
+        # （R20b：三张表来自种子 JSON engine_fallback 节）
+        tables = self._engine_fallback_tables()
+        aggregators = tables.get("aggregators", [])
+        news_sources = tables.get("news_sources", [])
+        trust_keywords = tables.get("trust_keywords", {})
         source_lower = source_name.lower()
         # 聚合器精确名优先（修复：'Bing' 曾被 'Bing News' 的子串包含规则
         # 误判为新闻源 0.7，聚合器按设计应为 0.5）
-        for agg in self.AGGREGATOR_SOURCES:
+        for agg in aggregators:
             if source_lower == agg.lower():
-                return 0.5
-        for ns in self.NEWS_SOURCES:
+                return 0.5, "engine"
+        for ns in news_sources:
             if ns.lower() in source_lower or source_lower in ns.lower():
-                return 0.7
-        for agg in self.AGGREGATOR_SOURCES:
+                return 0.7, "engine"
+        for agg in aggregators:
             if agg.lower() in source_lower or source_lower in agg.lower():
-                return 0.5
+                return 0.5, "engine"
 
         # Keyword-based trust detection for known authoritative sources
-        trust_keywords = {
-            'reuters': 0.90, 'associated press': 0.90, 'ap ': 0.90,
-            'bbc': 0.85, 'nytimes': 0.85, 'bloomberg': 0.85,
-            'krebs': 0.90, 'dark reading': 0.85, 'securityweek': 0.85,
-            'bleepingcomputer': 0.85, 'techcrunch': 0.85, 'wired': 0.85,
-            'zdnet': 0.80, 'ars technica': 0.85, 'the register': 0.80,
-            'kaspersky': 0.85, 'crowdstrike': 0.85, 'mandiant': 0.90,
-            'palo alto': 0.85, 'fortinet': 0.80, 'symantec': 0.85,
-            'nist': 0.90, 'cisa': 0.95, 'nvd': 0.95,
-            'exploit': 0.80, 'exploitdb': 0.80,
-            'cnvd': 0.85, 'otx': 0.80, 'alienvault': 0.80,
-            'freebuf': 0.70, 'solidot': 0.65, 'infoq': 0.70,
-        }
         for keyword, score in trust_keywords.items():
             if keyword in source_lower:
-                return score
+                return float(score), "engine"
 
-        return 0.4
+        return 0.4, "engine"
 
     def _freshness(self, source_name, result=None):
         """Compute freshness from published_at date, falling back to source type."""
@@ -392,7 +335,8 @@ class SourceScorer:
                             pass
                 except Exception:
                     pass
-        return 0.8 if source_name in self.NEWS_SOURCES else 0.5
+        # R20b：新闻源集合来自种子 JSON（engine_fallback.news_sources）
+        return 0.8 if source_name in self._news_sources() else 0.5
 
     def _content_depth(self, url, scraped):
         text = scraped.get(url, "")
@@ -542,6 +486,17 @@ class ConflictDetector:
         return any(p.search(window) for p in self._DATE_LIKE_RES) \
             or bool(self._EVENT_CTX_RE.search(window))
 
+    @staticmethod
+    def _flat_ctx(text: str) -> str:
+        """把上下文压成单行。
+
+        裸切片 t[a:b] 可能带进源网页的换行/制表符（如 HTTP 头残留
+        "Expires: ...\\nDate: ..."），拼进报告的 Markdown 列表项后会把条目
+        截断：溢出的第二行紧跟其后的 "---" 分隔线会被解析成 setext 标题，
+        表现为"报告层级错乱"。上下文一律压成单行再入库。
+        """
+        return re.sub(r'\s+', ' ', text).strip()
+
     def detect(self, results, scraped_content):
         """
         Args:
@@ -630,7 +585,7 @@ class ConflictDetector:
                     ctx_start = max(0, m.start() - 30)
                     ctx_end = min(len(t), m.end() + 30)
                     context = t[ctx_start:ctx_end]
-                    entries.append((i, context, norm, unit))
+                    entries.append((i, self._flat_ctx(context), norm, unit))
                 except Exception:
                     continue
 
@@ -655,6 +610,10 @@ class ConflictDetector:
                 idx_a, ctx_a, n_a, u_a = entries[a]
                 idx_b, ctx_b, n_b, u_b = entries[b]
                 if idx_a == idx_b:
+                    continue
+                # 同源互比不构成跨源冲突（与 _detect_temporal 同一口径）
+                if (results[idx_a].get("source", "Unknown")
+                        == results[idx_b].get("source", "Unknown")):
                     continue
 
                 # 语义关联过滤：仅对标题有关键词重叠的来源进行比对
@@ -713,7 +672,7 @@ class ConflictDetector:
                 ctx_start = max(0, pos - 20)
                 ctx_end = min(len(t), pos + 20)
                 context = t[ctx_start:ctx_end]
-                entries.append((i, year_val, context.strip()))
+                entries.append((i, year_val, self._flat_ctx(context)))
 
         # 预计算标题关键词
         title_words = []
@@ -727,6 +686,12 @@ class ConflictDetector:
                 idx_a, y_a, ctx_a = entries[a]
                 idx_b, y_b, ctx_b = entries[b]
                 if idx_a == idx_b:
+                    continue
+                # 跨源冲突只比较不同来源：同一来源的多条结果互比只会产生
+                # "ExploitDB 与 ExploitDB" 这类噪声（还可能拿 HTTP 头残留
+                # 的 Expires/Date 假日期凭空造出"相差 N 年"）
+                if (results[idx_a].get("source", "Unknown")
+                        == results[idx_b].get("source", "Unknown")):
                     continue
                 if abs(y_a - y_b) >= 2:
                     # 标题关联过滤

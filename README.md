@@ -187,6 +187,8 @@ python main.py ui                       # 启动 Web 界面（自动打开浏览
 - `data/` 目录包含凭据与用户数据（API key、SMTP 密码、订阅者信息、历史简报等），已通过 `.gitignore` 整目录忽略，请勿手动提交入库或随包分发。
 - `.env` 同样含密钥，仅保留在本地；分发请优先使用 `scripts\make_release.bat`（自动排除敏感文件并扫描密钥泄露）。
 - 自定义数据源/暗网站点/模型端点等 URL 入库时会进行协议与目标地址校验，拒绝非 http/https 协议及指向回环/内网/链路本地的地址（本地模型端点如 Ollama 除外）。
+- 公网部署双保险：整站口令门（`INTELNEXUS_ACCESS_PASSWORD`，见 `intelnexus/ui/auth_gate.py`——口令通过前不渲染页面、不预热缓存）与云端严格 SSRF 校验（`INTELNEXUS_CLOUD_MODE=true` 时自定义模型/供应商 base_url 拒绝回环/私网/云元数据端点，校验异常 fail-close）。
+- 学生免费部署路线（免信用卡，Azure for Students，$100/年额度）：见 `DEPLOY-STUDENT.md`；通用云主机 Docker 部署见 `DEPLOY.md`。
 
 ---
 

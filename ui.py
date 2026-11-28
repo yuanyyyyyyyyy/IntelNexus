@@ -25,6 +25,13 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# --- 访问口令门（公网部署加固，见 DEPLOY-STUDENT.md）---
+# 必须在 set_page_config 之后、一切渲染/预热之前调用：口令通过前不渲染
+# 页面、不执行 warm_ui_caches、不加载搜索注册表，匿名访客无法触发 LLM
+# 调用或消耗数据源额度。口令未配置（本地模式）时直通，行为零变化。
+from intelnexus.ui.auth_gate import render_auth_gate
+render_auth_gate()
+
 # --- Fixed imports: use real merged modules ---
 from intelnexus.ui.i18n import get_text
 from intelnexus.core.ui.styles import render_hermes_theme_css, render_workbench_css, render_status_bar
