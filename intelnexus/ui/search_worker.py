@@ -116,8 +116,14 @@ def run_search_computation(
     tor_port: int = 9050,
     ui_sites: list = None,
     darkweb_boost: bool = False,
+    cancel_event=None,
 ) -> Dict[str, Any]:
     """搜索管线纯计算入口（后台线程安全）。
+
+    cancel_event（可选 threading.Event）：TaskRunner 注入的协作式取消信号。
+    每次进度上报（即每个管线步骤边界）都是取消检查点——事件置位后抛
+    TaskCancelled 提前退出，已完成的中间产物不落盘、不入历史。当前一步
+    的阻塞调用（多源检索 / LLM 生成）无法中断，取消在下一步边界生效。
 
     论文 5.2 节定义的八阶段（对外表述以论文为准）：
     1. 预检：Ollama 模型可达性
@@ -157,6 +163,18 @@ def run_search_computation(
         "search_mode": search_mode,
         "model": model,
     }
+
+    # 协作式取消：把进度回调包装成「先查取消、再上报」的检查点。
+    # 管线 12 个步骤每步都以 progress_callback 开场，包装一处即覆盖全部边界；
+    # 取消时已完成的中间产物在缓存/历史写入之前抛出，不产生半截数据。
+    if cancel_event is not None:
+        _raw_progress_callback = progress_callback
+
+        def progress_callback(phase: str, message: str, progress: float):
+            if cancel_event.is_set():
+                from intelnexus.core.task_runner import TaskCancelled
+                raise TaskCancelled()
+            _raw_progress_callback(phase, message, progress)
 
     # 智能路由
     from intelnexus.core.search.modes import SMART_MODE_KEY, resolve_mode

@@ -135,6 +135,10 @@ def _render_darkweb_settings():
         col_tor1, col_tor2 = st.columns([1, 1])
         with col_tor1:
             if st.button(get_text("detect_tor"), key="detect_tor_btn"):
+                # cached_tor_state TTL 已拉长到 600s：手动点「检测」必须主动失效，
+                # 否则按钮只 rerun、读到的还是 10 分钟前的旧探测结果
+                from intelnexus.ui._caches import cached_tor_state
+                cached_tor_state.clear()
                 st.rerun()
 
         advanced_mode = st.checkbox(

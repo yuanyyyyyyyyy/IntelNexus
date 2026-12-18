@@ -222,3 +222,79 @@ class TestTaskRunnerSingleton:
 
         assert not errors
         assert all(results)  # 所有任务都应成功启动
+
+    def test_cancel_running_task(self):
+        """取消协作式任务：cancel 置位 → worker 检查点抛 TaskCancelled → status=cancelled。"""
+        from intelnexus.core.task_runner import TaskCancelled
+
+        runner = TaskRunner()
+        started = threading.Event()
+
+        def worker(progress_cb, cancel_event=None):
+            started.set()
+            # 模拟搜索管线：循环里每步检查取消事件（阻塞调用之间）
+            for _ in range(100):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TaskCancelled()
+                time.sleep(0.02)
+            return {"done": True}
+
+        ok = runner.start("cancel_test", worker)
+        assert ok is True
+        assert started.wait(timeout=5)
+        assert runner.is_running("cancel_test") is True
+
+        assert runner.cancel("cancel_test") is True
+        assert runner.is_cancel_requested("cancel_test") is True
+
+        assert _wait_until(lambda: runner.get_snapshot("cancel_test")["status"] == "cancelled")
+        state = runner.get_snapshot("cancel_test")
+        assert state["status"] == "cancelled"
+        assert state["phase"] == "cancelled"
+        assert runner.is_running("cancel_test") is False
+
+    def test_cancel_completed_task_is_noop(self):
+        """对已完成/未启动任务取消应返回 False，不产生副作用。"""
+        runner = TaskRunner()
+        assert runner.cancel("never_started") is False
+        # 未启动任务的 is_cancel_requested 应为 False
+        assert runner.is_cancel_requested("never_started") is False
+
+        gate = threading.Event()
+
+        def worker(progress_cb):
+            gate.wait(timeout=5)
+            return {}
+
+        runner.start("fast_task", worker)
+        gate.set()
+        assert _wait_until(lambda: runner.get_snapshot("fast_task")["status"] == "completed")
+        assert runner.cancel("fast_task") is False
+
+    def test_cancel_event_not_shared_across_restarts(self):
+        """重启同 ID 任务时旧取消请求不残留：cancel 后重跑应能正常完成。"""
+        from intelnexus.core.task_runner import TaskCancelled
+
+        runner = TaskRunner()
+        started = threading.Event()
+
+        def worker(progress_cb, cancel_event=None):
+            started.set()
+            for _ in range(100):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TaskCancelled()
+                time.sleep(0.02)
+            return {"ok": True}
+
+        runner.start("restart_test", worker)
+        started.wait(timeout=5)
+        runner.cancel("restart_test")
+        assert _wait_until(lambda: runner.get_snapshot("restart_test")["status"] == "cancelled")
+
+        # reset 后重跑：新事件是干净的，任务应正常完成
+        runner.reset("restart_test")
+        started.clear()
+        ok = runner.start("restart_test", worker)
+        assert ok is True
+        started.wait(timeout=5)
+        assert _wait_until(lambda: runner.get_snapshot("restart_test")["status"] == "completed")

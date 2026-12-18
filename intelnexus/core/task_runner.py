@@ -11,6 +11,7 @@
 - daemon=True 确保主进程退出时自动清理残留线程。
 """
 
+import inspect
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,13 +28,39 @@ ProgressCallback = Callable[[str, str, float], None]
 WorkerFn = Callable[..., Dict[str, Any]]
 
 
+class TaskCancelled(Exception):
+    """worker 在取消检查点主动抛出：TaskRunner 捕获后把状态置为 cancelled。
+
+    取消是协作式的——Python 线程不可强杀，worker 在各步骤边界检查
+    cancel_event，置位后抛出本异常提前退出（当前一步的阻塞调用
+    如网络请求/LLM 生成无法中断，取消在下一步边界生效）。
+    """
+    pass
+
+
+def _accepts_cancel_event(fn: Callable) -> bool:
+    """worker 是否能安全接收 cancel_event 参数。
+
+    按签名探测：显式声明 cancel_event 形参、或带 **kwargs 的 worker
+    可以注入；显式固定参数签名的老 worker 不注入（避免 TypeError）。
+    """
+    try:
+        sig = inspect.signature(fn)
+        if "cancel_event" in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD
+                   for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+
 @dataclass
 class TaskState:
     """线程安全的任务状态快照。
 
     由 TaskRunner 在锁保护下读写，外部只通过 get_snapshot() 获取不可变副本。
     """
-    status: str = "idle"          # idle | running | completed | failed
+    status: str = "idle"          # idle | running | completed | failed | cancelled
     phase: str = ""               # 当前阶段标识（如 "searching", "generating"）
     message: str = ""             # 人类可读进度信息
     progress: float = 0.0         # 0.0 - 1.0
@@ -82,6 +109,7 @@ class TaskRunner:
         self._lock = threading.Lock()
         self._states: Dict[str, TaskState] = {}
         self._threads: Dict[str, threading.Thread] = {}
+        self._cancel_events: Dict[str, threading.Event] = {}
 
     def start(self, task_id: str, fn: WorkerFn,
               kwargs: Optional[Dict[str, Any]] = None) -> bool:
@@ -115,10 +143,14 @@ class TaskRunner:
                 started_at=time.time(),
             )
 
+            # 每次启动配一个全新的取消事件（旧任务的取消请求不残留）
+            cancel_event = threading.Event()
+            self._cancel_events[task_id] = cancel_event
+
             # 创建并启动后台线程
             thread = threading.Thread(
                 target=self._run_worker,
-                args=(task_id, fn, kwargs or {}),
+                args=(task_id, fn, kwargs or {}, cancel_event),
                 daemon=True,
                 name=f"task-{task_id}",
             )
@@ -127,8 +159,14 @@ class TaskRunner:
             logger.info("任务 %s 已启动后台线程", task_id)
             return True
 
-    def _run_worker(self, task_id: str, fn: WorkerFn, kwargs: dict):
-        """后台线程入口：执行 worker 并管理状态转换。"""
+    def _run_worker(self, task_id: str, fn: WorkerFn, kwargs: dict,
+                    cancel_event: threading.Event):
+        """后台线程入口：执行 worker 并管理状态转换。
+
+        cancel_event 通过 kwargs 注入 worker（键名 ``cancel_event``）：
+        - 显式声明该参数的 worker（如搜索管线）在各步骤边界响应取消；
+        - 未声明的 worker（如简报 worker 用 ``**kwargs`` 吞掉）行为不变。
+        """
         def progress_callback(phase: str, message: str, progress: float):
             with self._lock:
                 state = self._states.get(task_id)
@@ -137,8 +175,12 @@ class TaskRunner:
                     state.message = message
                     state.progress = min(1.0, max(0.0, progress))
 
+        worker_kwargs = dict(kwargs)
+        if _accepts_cancel_event(fn):
+            worker_kwargs["cancel_event"] = cancel_event
+
         try:
-            result = fn(progress_callback, **kwargs)
+            result = fn(progress_callback, **worker_kwargs)
             with self._lock:
                 state = self._states.get(task_id)
                 if state:
@@ -149,6 +191,15 @@ class TaskRunner:
                     state.message = "完成"
                     state.completed_at = time.time()
             logger.info("任务 %s 执行完成", task_id)
+        except TaskCancelled:
+            with self._lock:
+                state = self._states.get(task_id)
+                if state:
+                    state.status = "cancelled"
+                    state.phase = "cancelled"
+                    state.message = "已取消"
+                    state.completed_at = time.time()
+            logger.info("任务 %s 已被用户取消", task_id)
         except Exception as e:
             logger.error("任务 %s 执行失败: %s", task_id, e, exc_info=True)
             with self._lock:
@@ -177,6 +228,39 @@ class TaskRunner:
                 state.completed_at = time.time()
                 return False
             return False
+
+    def cancel(self, task_id: str) -> bool:
+        """请求取消任务（协作式）。
+
+        置位取消事件并在状态里标记「正在取消」；worker 在下一个步骤
+        边界（下一次进度上报处）检测到后抛 TaskCancelled 提前退出。
+        当前一步的阻塞调用（网络请求 / LLM 生成）无法中断，取消通常
+        在数秒内生效。
+
+        Returns:
+            True 表示任务正在运行、取消请求已受理；
+            False 表示任务不在运行（无须取消）。
+        """
+        with self._lock:
+            state = self._states.get(task_id)
+            thread = self._threads.get(task_id)
+            if not (state and state.status == "running"
+                    and thread and thread.is_alive()):
+                return False
+            event = self._cancel_events.get(task_id)
+            if event is None:
+                return False
+            state.message = "正在取消（等待当前步骤结束）..."
+            state.phase = "cancelling"
+        event.set()
+        logger.info("任务 %s 收到取消请求", task_id)
+        return True
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        """是否已对任务发出取消请求（供 UI 禁用重复点击）。"""
+        with self._lock:
+            event = self._cancel_events.get(task_id)
+            return bool(event and event.is_set())
 
     def get_snapshot(self, task_id: str) -> dict:
         """获取任务状态的不可变快照。
@@ -210,6 +294,7 @@ class TaskRunner:
         with self._lock:
             self._states[task_id] = TaskState()
             self._threads.pop(task_id, None)
+            self._cancel_events.pop(task_id, None)
 
     def has_result(self, task_id: str) -> bool:
         """任务是否已完成且有结果。"""

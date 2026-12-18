@@ -156,6 +156,21 @@ def _search_progress_fragment(status_slot_key: str = ""):
             f'</div></div>',
             unsafe_allow_html=True,
         )
+        # 取消按钮：协作式取消——worker 在下一步骤边界退出（阻塞中的
+        # 网络/LLM 调用无法中断，通常数秒内生效）。已请求过则禁用防连点。
+        _cancel_requested = runner.is_cancel_requested(_SEARCH_TASK_ID)
+        if st.button(get_text("cancel_task"),
+                     key="cancel_search_btn",
+                     use_container_width=True,
+                     disabled=_cancel_requested):
+            runner.cancel(_SEARCH_TASK_ID)
+        return
+
+    if status == "cancelled":
+        st.warning(get_text("task_cancelled"))
+        st.session_state.search_completed = False
+        runner.reset(_SEARCH_TASK_ID)
+        st.rerun()
         return
 
     if status == "completed":

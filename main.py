@@ -500,6 +500,20 @@ def ui(ui_port, ui_host, no_scheduler, no_browser):
 
     from streamlit.web import cli as stcli
 
+    # 抑制 Streamlit 模块枚举噪音（2026-12-18）：fileWatcherType=none 只禁用了
+    # 文件系统 watcher（NoOpPathWatcher），但 LocalSourcesWatcher.update_watched_modules()
+    # 在每次脚本跑完仍会枚举全部 sys.modules；transformers 的惰性 __getattr__ 逐个
+    # 尝试导入视觉模块（image_processing_*_fast），它们 import torchvision 失败
+    # → 满屏 "Examining the path of ... raised" Traceback（见
+    # docs/autoclaw-audit/Streamlit-torchvision控制台噪音审计-20261023.md）。
+    # 纯噪音：脚本运行不受影响，也没有任何真实 watcher 在跑。注意必须放在
+    # streamlit 导入之后——streamlit 的 get_logger 在模块首次导入时会用全局
+    # 级别覆盖预设 level，main.py 顶部提前 setLevel 无效。
+    import streamlit.watcher.local_sources_watcher  # noqa: F401 先注册 logger
+    logging.getLogger("streamlit.watcher.local_sources_watcher").setLevel(
+        logging.ERROR
+    )
+
     if getattr(sys, "frozen", False):
         base = sys._MEIPASS
     else:

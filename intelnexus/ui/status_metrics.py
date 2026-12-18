@@ -19,8 +19,10 @@ from datetime import datetime
 
 import streamlit as st
 
-# 缓存 TTL（秒）：状态栏等高频刷新组件共用，15s 口径
-_METRICS_TTL = 15
+# 缓存 TTL（秒）：状态栏等高频刷新组件共用。
+# 900s（2026-12-18）：答辩演示 10 分钟内全程热缓存。写路径（新增简报/推送/
+# 搜索）统一经 invalidate_status_metrics() 主动失效，拉长 TTL 不影响正确性。
+_METRICS_TTL = 900
 
 # 安全默认值：任何异常/缺失数据的返回形态（测试与下游渲染以此为契约）
 # stale（待复核）= 失败判定已过期（超过 STALE_AFTER_HOURS 无观测）或 down 源

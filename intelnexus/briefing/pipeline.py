@@ -115,6 +115,15 @@ def run_briefing_pipeline(
         on_progress=on_progress,
     )
 
+    # ---- 2.1 伪列表规范化（2026-12-18）：LLM 输出的 `•` 条目行不是合法
+    # markdown 列表，渲染时会被合并成一个密集段落；落盘/导 HTML 前统一
+    # 转成 `- ` 标准列表项（后续 trace/annotate/HTML 全部基于规范化文本）----
+    try:
+        from intelnexus.briefing.md_normalize import normalize_bullets
+        md = normalize_bullets(md)
+    except Exception as e:
+        logger.warning(f"normalize_bullets failed (degraded): {type(e).__name__}: {e}")
+
     # ---- 2.5 生成 HTML 版本（用于邮件推送）----
     briefing_html = None
     try:

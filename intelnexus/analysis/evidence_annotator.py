@@ -27,16 +27,31 @@ def _is_inside_url(text: str, pos: int) -> bool:
     return text.rfind("(", 0, pos) > text.rfind(")", 0, pos)
 
 
+# 句末正则：`.` 夹在数字中间（如 19.8%、v2.0）不算句末，
+# 防止角标插进数字中间把「19.8%」撕成「19.[33]8%」（2026-12-18 修复）
+_SENTENCE_END_RE = re.compile(r"[。！？!?]|\.(?!\d)")
+
+
 def _find_sentence_end(text: str, start: int) -> int:
-    """从 start 向后找句末位置（。！？.!?. 或换行），返回插入点（句末标点之后）。"""
-    m = re.search(r"[。！？!?.]|\n", text[start:])
-    if not m:
-        return len(text)
-    end = start + m.end()
-    # 连续结尾标点（如 ”。 或 ！）一并吞掉
-    while end < len(text) and text[end] in "」』\"'.！？。":
-        end += 1
-    return end
+    """从 start 向后找句末插入点（句末标点之后、换行之前）。
+
+    关键约束：插入点必须落在换行之前。若本行无句末标点，以换行为句末、
+    角标接到本行行尾——一旦越过换行落到下一行行首，会撕裂 markdown
+    列表/段落结构（``<sup>[1]</sup>- 列表项`` 不再是列表项，多个短行
+    还会被渲染器合并成一个密集段落）。
+    """
+    m = _SENTENCE_END_RE.search(text, start)
+    nl = text.find("\n", start)
+    if m and (nl < 0 or m.end() <= nl):
+        end = m.end()
+        # 连续结尾标点（如 ”。 或 ！）一并吞掉（集合无换行，不会跨行）
+        while end < len(text) and text[end] in "」』\"'.！？。":
+            end += 1
+        return end
+    # 句末即换行（本行无句末标点）或直到文末：插入点回到换行之前
+    if nl >= 0:
+        return nl
+    return len(text)
 
 
 def build_ref_index(evidence_data) -> list:

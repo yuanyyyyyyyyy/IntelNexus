@@ -15,31 +15,40 @@
 import streamlit as st
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cached_model_choices() -> list:
-    """模型下拉选项（含 Ollama 探测）：按 TTL 复用，消除每次切 Tab 的 HTTP 探测。"""
+    """模型下拉选项（含 Ollama 探测）：按 TTL 复用，消除每次切 Tab 的 HTTP 探测。
+
+    TTL 拉长到 600s（答辩/演示场景：某页停留几分钟后再切 Tab 不再触发
+    重新探测；写路径（增删自定义模型）已有 .clear() 兜底，正确性不受影响）。
+    """
     from intelnexus.core.llm.utils import get_model_choices
     return get_model_choices()
 
 
-@st.cache_data(ttl=15, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cached_tor_state() -> tuple:
-    """返回 (tor_port, tor_running)：探测 Tor SOCKS 端口，按 TTL 复用。"""
+    """返回 (tor_port, tor_running)：探测 Tor SOCKS 端口，按 TTL 复用。
+
+    TTL 600s：Tor 未运行时 find_tor_port 并发探测 3 个候选端口全部等满
+    超时，本机实测固定 ~1.0s——原来 15s TTL 意味着演示时每页停留 15s 后
+    切 Tab 必卡 1s。「检测 Tor」按钮与暗网面板已补 .clear() 主动失效。
+    """
     from intelnexus.core.ui.helpers import find_tor_port
     port = find_tor_port()
     return port, port is not None
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cached_system_proxy() -> str:
     """系统代理探测（读 Windows 注册表）：按 TTL 复用。"""
     from intelnexus.config.proxy_settings import detect_system_proxy
     return detect_system_proxy()
 
 
-@st.cache_data(ttl=15, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def cached_all_health() -> list:
-    """数据源健康表（只读）：与运行指标 15s 口径一致。"""
+    """数据源健康表（只读）：与运行指标 900s 口径一致（答辩 10min+ 缓冲）。"""
     from intelnexus.core.search.health import get_all_health
     return get_all_health()
 

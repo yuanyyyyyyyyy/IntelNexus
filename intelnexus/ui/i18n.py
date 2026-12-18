@@ -171,6 +171,8 @@ _BRIEFING_ZH = {
     # 搜索流水线异常兜底提示
     "no_model_error": "未配置可用模型：请在左侧栏启动 Ollama 或添加自定义模型后再搜索。",
     "search_failed": "搜索失败",
+    "cancel_task": "停止搜索",
+    "task_cancelled": "搜索已取消，可随时重新发起。",
     "settings_tabs_label": "简报设置分区",
     # 第二阶段：反馈机制
     "feedback_up": "有用",
@@ -900,6 +902,8 @@ _BRIEFING_EN = {
     "ob_step": "Step {current}/{total}",
     "no_model_error": "No model configured: start Ollama or add a custom model in the sidebar, then search again.",
     "search_failed": "Search failed",
+    "cancel_task": "Stop search",
+    "task_cancelled": "Search cancelled — start a new one anytime.",
     "settings_tabs_label": "Briefing settings section",
     # Phase 2: Feedback mechanism
     "feedback_up": "Useful",

@@ -155,6 +155,14 @@ def render_briefing_preview():
             # 延迟 import：evidence_links 引用 results 的转义/URL 安全助手
             from intelnexus.ui.evidence_links import transform_badges
             bf_md = transform_badges(bf_md, bf_ev)
+        # 显示层排版修复（2026-12-18）：LLM 简报大量短行以单换行分隔，
+        # 标准 markdown 渲染会合并成密集段落；加硬换行让每行独立成行。
+        # 不动持久化文本（仅影响预览渲染）。
+        try:
+            from intelnexus.briefing.md_normalize import hard_line_breaks
+            bf_md = hard_line_breaks(bf_md)
+        except Exception:
+            pass
         st.markdown(bf_md, unsafe_allow_html=bool(bf_ev and bf_ev.get("claims")))
 
         # 证据链面板（与搜索结果页同构）：锚点 id 与角标成对，点报告角标
