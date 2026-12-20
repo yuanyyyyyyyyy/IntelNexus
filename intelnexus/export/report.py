@@ -1,7 +1,8 @@
 """
 Report Export Module
+报告统一转换入口：导出为 Markdown、PDF、Word、Excel 格式，支持中文和英文，专业排版。
 ===================
-Export intelligence reports to various formats (Markdown, PDF, Word).
+Export intelligence reports to various formats (Markdown, PDF, Word, Excel).
 Supports Chinese and English with professional formatting.
 """
 

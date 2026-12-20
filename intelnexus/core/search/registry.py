@@ -321,7 +321,7 @@ class SearchSourceRegistry:
         return healthy + degraded + stale
 
     # ------------------------------------------------------------------
-    # 执行 + 出口收口
+    # 执行 + 出口收口：多源并发采集
     # ------------------------------------------------------------------
     def collect(self, mode: str, query, max_results: int = 20,
                 threads: int = 5, global_timeout: int = 60,

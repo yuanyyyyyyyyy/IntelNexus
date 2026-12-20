@@ -1,5 +1,6 @@
 """
 域名权威度分层解析器（R20，2026-11-19）
+自学习
 ========================================
 把 M-SCORE 的域名权威度从「credibility.py 类常量硬编码」迁移为
 「数据文件 + 分层解析 + 经验自学习」，解决硬编码方案的四个结构性问题：
@@ -386,6 +387,11 @@ class DomainAuthorityResolver:
         return None
 
     def resolve(self, host) -> tuple:
+        """域名权威度自学习 
+            5 层解析链：用户覆盖 > 内置种子 > 经验 EWMA > OpenPageRank > 基线 0.45
+            防倒挂三件套：种子先返回、经验层 clamp (0.25, 0.75)（:66）、
+            观测 <3 不生效（:64）；EWMA α=0.3
+        """
         if not host:
             return 0.45, "baseline"
         host = host.strip().lower()

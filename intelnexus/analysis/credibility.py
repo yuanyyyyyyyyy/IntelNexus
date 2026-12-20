@@ -161,6 +161,7 @@ class SourceScorer:
         depth_score = self._content_depth(url, scraped)
         consis_score = pairwise_sim.get(url, 0.5)
 
+        # 总分：权威度 30% + 时效性 25% + 内容深度 20% + 一致性 25%
         final = (domain_score * 0.30 + freshness_score * 0.25
                  + depth_score * 0.20 + consis_score * 0.25)
 
@@ -201,6 +202,7 @@ class SourceScorer:
             "reason": ", ".join(parts) if parts else "无明显特征"
         }
 
+    # ---- R20b：域名权威度分层解析器 ----
     def _domain_authority(self, url, source_name):
         """域名权威度（R20 起走分层解析器，返回 (score, tier)）。
 
@@ -247,6 +249,7 @@ class SourceScorer:
 
         return 0.4, "engine"
 
+    # 时效性（Freshness）：内容发布时间与当前时间的差异
     def _freshness(self, source_name, result=None):
         """Compute freshness from published_at date, falling back to source type."""
         import re
@@ -338,6 +341,7 @@ class SourceScorer:
         # R20b：新闻源集合来自种子 JSON（engine_fallback.news_sources）
         return 0.8 if source_name in self._news_sources() else 0.5
 
+    # 内容深度（Content Depth）：内容长度，越长越深
     def _content_depth(self, url, scraped):
         text = scraped.get(url, "")
         length = len(text)
@@ -354,6 +358,8 @@ class SourceScorer:
 
 class ConsistencyAnalyzer:
     """
+    跨源一致性
+    句向量两两余弦相似度矩阵，均值 <0.3 判离群源，无信号兜底 0.5
     Computes cross-source consistency matrix and identifies outlier sources.
     """
 
