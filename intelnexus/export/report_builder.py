@@ -6,8 +6,8 @@
 架构：混合生成模式
 - 程序化生成：板块 01/03/04/05/07/14/15（确定性高、零 LLM 成本）
 - LLM 生成：板块 02/08/09/10/11/12/13（需要语义理解）
-- 混合生成：板块 06 证据链分析（结论—证据节点取自 LLM 输出，跨源冲突与
-  来源级统计由程序化补充；LLM 缺席时只输出来源级统计，不是整块消失）
+- 混合生成：板块 06 证据链分析（结论—证据节点取自 LLM 输出，可信度统计摘要
+  与跨源冲突由程序化确定性补充，LLM 路径与降级路径都输出统计，不是整块消失）
 
 15 板块结构：
  01. 报告概览          02. 核心摘要(LLM)       03. 事件画像
@@ -646,15 +646,46 @@ def _unverifiable_citations(text: str, known: set) -> List[str]:
     return unknown
 
 
+def _format_credibility_stats(credibility_data: Optional[dict]) -> Optional[List[str]]:
+    """来源级可信度统计摘要（总体证据强度/高低可信度来源数/跨源一致性）。
+
+    LLM 路径与降级路径共用：数字由程序化确定性输出，不依赖 LLM 是否复述。
+    只含摘要四行；来源证据详情由降级路径专属渲染，避免与 LLM 正文重复堆来源。
+    credibility_data 为空时返回 None——LLM 路径静默跳过，
+    降级路径自行输出提示文本。
+    """
+    if not credibility_data:
+        return None
+    avg_score = credibility_data.get("avg_score", 0.5)
+    high_count = credibility_data.get("high_count", 0)
+    low_count = credibility_data.get("low_count", 0)
+    consistency = credibility_data.get("overall_consistency", 1.0)
+    return [
+        f"**总体证据强度**：{avg_score:.0%}",
+        "",
+        f"- **高可信度来源**（≥70%）：{high_count} 个",
+        f"- **低可信度来源**（<40%）：{low_count} 个",
+        f"- **跨源一致性**：{consistency:.0%}",
+        "",
+    ]
+
+
 def build_evidence_chain(results: List[dict],
                          credibility_data: Optional[dict] = None,
                          conflicts: List[dict] = None,
                          llm_sections: Dict[str, str] = None) -> str:
-    """板块 06：证据链分析（LLM 生成结论→证据节点 + 程序化补充跨源冲突）。
+    """板块 06：证据链分析（LLM 生成结论→证据节点 + 程序化补充可信度统计与跨源冲突）。
 
     展示关键结论的证据支撑情况，每个结论有独立的证据节点和置信度。
     """
     lines = ["## 六、证据链分析", ""]
+
+    # 可信度统计摘要：两路径统一输出。放在 if/else 之前是为了保持降级路径
+    # 输出顺序与历史版本逐字节一致（摘要在前、详情在后）；LLM 路径下
+    # credibility_data 为空时静默跳过，不输出未定义文案。
+    stats_lines = _format_credibility_stats(credibility_data)
+    if stats_lines:
+        lines.extend(stats_lines)
 
     llm_sections = llm_sections or {}
     llm_evidence = llm_sections.get("evidence_chain", "")
@@ -682,24 +713,12 @@ def build_evidence_chain(results: List[dict],
                          "其支持度不应作为已证实证据采信。")
             lines.append("")
     else:
-        # 降级：无可信度数据时提示
+        # 降级：无可信度数据时仅追加提示，不提前返回——
+        # 提前 return 会连带跳过后面的跨源冲突展示
         if not credibility_data:
             lines.append("> 无可信度评估数据，证据链未生成")
-            return "\n".join(lines)
-
-        avg_score = credibility_data.get("avg_score", 0.5)
-        high_count = credibility_data.get("high_count", 0)
-        low_count = credibility_data.get("low_count", 0)
-        consistency = credibility_data.get("overall_consistency", 1.0)
-
-        lines.append(f"**总体证据强度**：{avg_score:.0%}")
-        lines.append("")
-        lines.append(f"- **高可信度来源**（≥70%）：{high_count} 个")
-        lines.append(f"- **低可信度来源**（<40%）：{low_count} 个")
-        lines.append(f"- **跨源一致性**：{consistency:.0%}")
-        lines.append("")
-
-        if credibility_data.get("scores"):
+            lines.append("")
+        elif credibility_data.get("scores"):
             lines.append("### 来源证据详情")
             lines.append("")
             # 按来源聚合评分（同一来源取最高分）
@@ -710,7 +729,7 @@ def build_evidence_chain(results: List[dict],
                 reason = s.get("reason", "")
                 if name not in source_scores or score > source_scores[name]["score"]:
                     source_scores[name] = {"score": score, "reason": reason}
-            
+
             sorted_sources = sorted(source_scores.items(), key=lambda x: -x[1]["score"])[:10]
             for name, data in sorted_sources:
                 score = data["score"]

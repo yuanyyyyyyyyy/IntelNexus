@@ -389,6 +389,10 @@ def run_search_computation(
             cred_lines = []
             for s in scores_list[:15]:
                 cred_lines.append(f"- {s['name']}: credibility_score {s['score']:.2f} ({s['reason']})")
+            # 一致性数字注入 LLM 输入上下文：算出来的指标必须让 LLM 看得见，
+            # 证据链叙述才能引用该数值（报告侧另有程序化统计兜底，双保险）
+            cred_lines.append(
+                f"- 跨源一致性: {_credibility_data['overall_consistency']:.0%}")
             credibility_context = "\n".join(cred_lines)
 
             conflicts_context = ""
