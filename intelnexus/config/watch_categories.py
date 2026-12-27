@@ -129,22 +129,28 @@ def update_category(cid: str, cfg: Dict) -> bool:
 
 
 def remove_category(cid: str) -> bool:
-    """移除用户覆盖（恢复默认，或彻底删除自定义类目）。"""
+    """移除关注点：内置类目置为禁用（保留用户的其它编辑），自定义类目彻底删除。"""
     _ensure_file()
     overrides = _load_overrides()
     if overrides is None:
         logger.warning("读取 watch_categories.json 失败，放弃移除关注点（防止覆盖）")
         return False
-    if cid in overrides:
+    if cid in _default_categories():
+        # 内置类目无法物理删除，只能标记为禁用。不能因为「覆盖里已有这个 id」
+        # 就删覆盖：被编辑过的内置类目删掉覆盖后会以默认配置重新出现，且是启用状态。
+        override = overrides.get(cid)
+        override = dict(override) if isinstance(override, dict) else {}
+        override["enabled"] = False
+        overrides[cid] = override
+    elif cid in overrides:
         del overrides[cid]
     else:
-        # 默认类目无法物理删除，标记为禁用
-        overrides[cid] = {"enabled": False}
+        return False
     return safe_write_json(WATCH_CATEGORIES_FILE, overrides)
 
 
 def get_disabled_default_ids() -> List[str]:
-    """列出被禁用的默认关注点 ID（供 UI 提供"恢复默认"入口）。
+    """列出被禁用的默认关注点 ID。
 
     判定标准：ID 在代码默认 WATCH_CATEGORIES 中，且用户覆盖文件里
     enabled 显式为 False。
@@ -160,15 +166,50 @@ def get_disabled_default_ids() -> List[str]:
     return disabled
 
 
-def restore_default(cid: str) -> bool:
-    """恢复一个被禁用的默认关注点：移除禁用覆盖，回到代码默认配置。"""
-    if cid not in _default_categories():
-        return False
+def get_disabled_category_ids() -> List[str]:
+    """列出所有被停用、因而在列表中隐藏的关注点 ID（内置 + 自定义），供 UI 提供「恢复」入口。
+
+    判定标准与 get_all_categories 的隐藏规则一致：覆盖文件里 enabled 显式为 False。
+    顺序：内置关注点按代码默认顺序在前，自定义关注点按文件顺序在后。
+    """
+    overrides = safe_read_json(WATCH_CATEGORIES_FILE) or {}
+    disabled = {
+        cid for cid, ov in overrides.items()
+        if isinstance(ov, dict) and ov.get("enabled", True) is False
+    }
+    ordered = [cid for cid in _default_categories() if cid in disabled]
+    ordered += [cid for cid in overrides if cid in disabled and cid not in ordered]
+    return ordered
+
+
+def restore_category(cid: str) -> bool:
+    """恢复一个被停用的关注点（内置或自定义）：去掉禁用标记，其余用户编辑保留。
+
+    内置关注点若除禁用标记外没有其它编辑，则整条覆盖移除、回到代码默认。
+    未被停用（或不存在）的 id 无可恢复，返回 False。
+    """
     _ensure_file()
     overrides = _load_overrides()
     if overrides is None:
-        logger.warning("读取 watch_categories.json 失败，放弃恢复默认（防止覆盖）")
+        logger.warning("读取 watch_categories.json 失败，放弃恢复关注点（防止覆盖）")
         return False
-    if cid in overrides:
-        del overrides[cid]
+    override = overrides.get(cid)
+    if not isinstance(override, dict) or override.get("enabled", True) is not False:
+        return False
+    if cid in _default_categories():
+        override.pop("enabled", None)
+        if override:
+            overrides[cid] = override
+        else:
+            del overrides[cid]
+    else:
+        override["enabled"] = True
+        overrides[cid] = override
     return safe_write_json(WATCH_CATEGORIES_FILE, overrides)
+
+
+def restore_default(cid: str) -> bool:
+    """恢复一个被禁用的内置关注点（自定义关注点请用 restore_category）。"""
+    if cid not in _default_categories():
+        return False
+    return restore_category(cid)

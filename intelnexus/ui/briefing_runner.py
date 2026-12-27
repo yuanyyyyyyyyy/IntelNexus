@@ -31,6 +31,27 @@ def _category_options() -> dict:
     return {cid: cfg.get("name", cid) for cid, cfg in get_all_categories().items()}
 
 
+def _sync_selected_cats(key_prefix: str, cat_options: dict) -> list:
+    """确保多选框的 session_state 存在且只含当前可选项，返回已选关注点 id。
+
+    - 首次渲染：以全部关注点作为初始选中；
+    - 关注点刚被停用/删除：剔除已不在选项里的 id。
+
+    两种情况都在控件实例化之前回写其 key，控件随后不再传 default：若把含失效
+    id 的列表作为 default 传回，Streamlit 会抛 StreamlitDefaultNotInOptionsError，
+    整个简报中心中断。
+    """
+    selected = st.session_state.get(f"{key_prefix}_cats")
+    if selected is None:
+        pruned = list(cat_options.keys())
+    else:
+        pruned = [cid for cid in selected if cid in cat_options]
+        if len(pruned) == len(selected):
+            return pruned
+    st.session_state[f"{key_prefix}_cats"] = pruned
+    return pruned
+
+
 def render_briefing_generate_controls(key_prefix: str, model: str = None, compact: bool = False, top: bool = False):
     """
     渲染生成控件与结果统计。
@@ -48,10 +69,7 @@ def render_briefing_generate_controls(key_prefix: str, model: str = None, compac
 
     if top:
         # 置顶主操作：左侧「已选概览 + 选项折叠」，右侧「生成简报」主按钮，单行对齐
-        selected_cats = st.session_state.get(
-            f"{key_prefix}_cats",
-            list(cat_options.keys()),
-        )
+        selected_cats = _sync_selected_cats(key_prefix, cat_options)
         push_enabled = st.session_state.get(f"{key_prefix}_push", True)
         if model is None:
             model_options = get_model_choices()
@@ -70,7 +88,6 @@ def render_briefing_generate_controls(key_prefix: str, model: str = None, compac
                 st.multiselect(
                     get_text("select_categories"),
                     options=list(cat_options.keys()),
-                    default=selected_cats,
                     format_func=lambda c: cat_options[c],
                     key=f"{key_prefix}_cats",
                     label_visibility="collapsed",
@@ -108,10 +125,10 @@ def render_briefing_generate_controls(key_prefix: str, model: str = None, compac
         _briefing_progress_fragment(key_prefix, compact)
         return
 
+    _sync_selected_cats(key_prefix, cat_options)
     selected_cats = st.multiselect(
         get_text("select_categories"),
         options=list(cat_options.keys()),
-        default=list(cat_options.keys()),
         format_func=lambda c: cat_options[c],
         key=f"{key_prefix}_cats",
     )

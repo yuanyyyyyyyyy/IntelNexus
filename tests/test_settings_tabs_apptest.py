@@ -1,0 +1,1545 @@
+"""简报中心「设置」区 5 个分区的 UI 级回归（Streamlit AppTest 驱动真实 ui.py）。
+
+分区：数据源管理 / 订阅管理 / 关注点管理 / 数据分析 / 源健康检查
+（intelnexus/ui/briefing_viewer.py: render_briefing_settings）。
+
+进入路径与真实用户一致：简报中心 → 打开「设置」开关 → 切换分区 radio。
+每个用例独立 AppTest + 独立 tmp 数据目录；所有联网/对外动作（数据源测试、
+SMTP、立即推送、联网探测）一律打桩，测试进程绝不发请求、不发邮件。
+
+本文件首轮走查发现的缺陷（整页崩溃、死按钮、静默保存等）均已修复，对应用例
+转为常规回归断言。服务层用例见 tests/test_settings_stores.py。
+"""
+
+import json
+import os
+import socket
+import tempfile
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+
+# 进程级兜底：在任何 intelnexus 导入之前把数据目录指到临时位置、关闭口令门。
+# 全量跑时其它测试模块可能已先导入，所以真正的隔离靠下面的 env fixture。
+# 用固定目录而不是 mkdtemp：每跑一次 pytest 就多留一个空目录没有意义。
+_PROCESS_DATA_DIR = os.path.join(tempfile.gettempdir(), "intelnexus-settings-ui-data")
+os.makedirs(_PROCESS_DATA_DIR, exist_ok=True)
+os.environ["INTELNEXUS_DATA_DIR"] = _PROCESS_DATA_DIR
+os.environ["INTELNEXUS_ACCESS_PASSWORD"] = ""
+os.environ.setdefault("DISABLE_SENTENCE_TRANSFORMER", "true")
+
+import streamlit as st  # noqa: E402
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+import config  # noqa: E402  # 仓库根目录的 config.py
+import intelnexus.analysis as analysis  # noqa: E402
+from intelnexus.briefing import scheduler_registry  # noqa: E402
+from intelnexus.briefing.config import BRIEFING_SECTIONS  # noqa: E402
+from intelnexus.briefing.config import WATCH_CATEGORIES  # noqa: E402
+from intelnexus.config import briefing_history as bh  # noqa: E402
+from intelnexus.config import email_settings  # noqa: E402
+from intelnexus.config import feedback  # noqa: E402
+from intelnexus.config import history as search_history  # noqa: E402
+from intelnexus.config import paths as config_paths  # noqa: E402
+from intelnexus.config import push_log  # noqa: E402
+from intelnexus.config import sources as src_store  # noqa: E402
+from intelnexus.config import subscriptions as sub_store  # noqa: E402
+from intelnexus.config import watch_categories as cat_store  # noqa: E402
+from intelnexus.core.search import health  # noqa: E402
+from intelnexus.core.search.probe import ProbeOutcome  # noqa: E402
+from intelnexus.core.security import url_guard  # noqa: E402
+from intelnexus.topics import store as topic_store  # noqa: E402
+from intelnexus.ui import _caches  # noqa: E402
+from intelnexus.ui import health_dashboard as hd  # noqa: E402
+from intelnexus.ui import main_tabs  # noqa: E402
+from intelnexus.ui.analytics import _gen_trend_bars  # noqa: E402
+from intelnexus.ui.i18n import get_text  # noqa: E402
+
+T = get_text  # 文案一律取自 i18n，避免硬编码漂移
+
+TAB_LABEL_KEYS = {
+    "sources": "data_source_management",
+    "subs": "subscription_management",
+    "watch": "watch_categories_mgmt",
+    "analytics": "analytics_dashboard",
+    "health": "health_tab",
+}
+TAB_LABELS = {k: T(v) for k, v in TAB_LABEL_KEYS.items()}
+DEFAULT_CAT_IDS = list(WATCH_CATEGORIES.keys())
+OTHER_CAT = DEFAULT_CAT_IDS[-1]  # 「归属关注点」里换选的另一个内置关注点
+HEALTH_NAMES = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+PUBLIC_IP = "93.184.216.34"
+RSS_URL = "https://example.com/feed.xml"
+WORKDAYS = ["mon", "tue", "wed", "thu", "fri"]
+SRC_KEY = "src_alpha"  # _source("Alpha", ...) 的 id；两步删除按钮键为 delbtn_{id}
+OPML = """<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0"><head><title>t</title></head><body>
+  <outline text="g" title="g">
+    <outline type="rss" text="Feed One" xmlUrl="https://one.example.com/rss"/>
+    <outline type="rss" text="Feed Two" xmlUrl="https://two.example.com/rss"/>
+  </outline>
+</body></opml>"""
+
+
+# ---------------------------------------------------------------------------
+# 替身与夹具
+# ---------------------------------------------------------------------------
+
+def _fake_addr(ip):
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 0))]
+
+
+def _fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0, **kwargs):
+    """url_guard 用的 DNS 桩：任何域名都解析到公网 IP（离线且确定）。"""
+    return _fake_addr(PUBLIC_IP)
+
+
+class _StubCallable:
+    """替换 @st.cache_data 包装函数：可直接调用，并保留 .clear()。"""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def clear(self):
+        pass
+
+
+class _StubSource:
+    def __init__(self, name, enabled=True):
+        self.name = name
+        self.enabled = enabled
+
+
+class _StubRegistry:
+    def __init__(self, *sources):
+        self._sources = list(sources)
+
+    def all_sources(self):
+        return list(self._sources)
+
+
+class _StubJob:
+    def __init__(self, next_run_time):
+        self.next_run_time = next_run_time
+
+
+class _StubScheduler:
+    """真实 AIBriefingScheduler 的方法面替身：只记录调用，不做任何真实推送。"""
+
+    def __init__(self, jobs=()):
+        self.scheduler = SimpleNamespace(get_jobs=lambda: list(jobs))
+        self.updates, self.removals, self.triggers = [], [], []
+
+    def update_subscriber_schedule(self, subscriber_id):
+        self.updates.append(subscriber_id)
+
+    def remove_subscriber_schedule(self, subscriber_id):
+        self.removals.append(subscriber_id)
+
+    def trigger_now(self, subscriber_id):
+        self.triggers.append(subscriber_id)
+
+
+def _source(name, url, type_="rss", enabled=True, category="cyber_vuln", sid=None):
+    return {
+        "id": sid or f"src_{name.lower()}", "name": name, "url": url, "type": type_,
+        "category": category, "enabled": enabled,
+        "fetch_type": "rss" if type_ == "rss" else "web_engine",
+        "added_at": datetime.now().isoformat(),
+    }
+
+
+def _subscriber(name="订阅者甲", email="sub@example.com", sid="sub_seed", enabled=True,
+                categories=None):
+    return {
+        "id": sid, "name": name, "email": email,
+        "channels": {"email": {"enabled": True, "address": email}},
+        "schedule": {"time": "08:00", "timezone": "Asia/Shanghai",
+                     "enabled": enabled, "days": list(WORKDAYS)},
+        "categories": DEFAULT_CAT_IDS if categories is None else categories,
+        "created_at": datetime.now().isoformat(), "last_sent": None,
+    }
+
+
+class _Stores:
+    """用例专属数据目录 + 便捷读写/种子方法。"""
+
+    def __init__(self, root):
+        self.root = root
+        self.sources = root / "sources.json"
+        self.subs = root / "subscriptions.json"
+        self.watch = root / "watch_categories.json"
+        self.health = root / "source_health.json"
+
+    def read(self, path, default=None):
+        return json.loads(path.read_text("utf-8")) if path.exists() else default
+
+    def all_sources(self):
+        data = self.read(self.sources) or {}
+        return data.get("subscription_sources", []) + data.get("custom_sources", [])
+
+    def seed_sources(self, *records):
+        data = {"subscription_sources": [], "custom_sources": []}
+        for rec in records:
+            table = "subscription_sources" if rec["type"] == "rss" else "custom_sources"
+            data[table].append(dict(rec))
+        self.sources.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+
+    def seed_subscribers(self, *records):
+        self.subs.write_text(
+            json.dumps({"subscribers": list(records)}, ensure_ascii=False), "utf-8")
+
+    def seed_health(self, *entries):
+        for entry in entries:
+            health.save_health(entry)
+
+
+@pytest.fixture(autouse=True)
+def env(tmp_path, monkeypatch):
+    """隔离一切：存储文件、数据目录、单例、口令门、调度器、网络与重型缓存。
+
+    autouse：本模块任何用例都不得碰开发机 data/（侧边栏会在渲染时把「上次选择的
+    模型」写进 get_data_dir()/ui_settings.json，所以 DATA_DIR 本身也必须重定向）。
+    需要种子数据的用例按名请求本夹具拿 _Stores。
+    """
+    monkeypatch.chdir(REPO)
+    st.cache_data.clear()
+    st.cache_resource.clear()
+
+    stores = _Stores(tmp_path)
+    # ---- 存储：数据目录与各文件常量全部指向 tmp ----
+    monkeypatch.setattr(config_paths, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(src_store, "SOURCES_FILE", str(stores.sources))
+    monkeypatch.setattr(sub_store, "SUBSCRIPTIONS_FILE", str(stores.subs))
+    monkeypatch.setattr(cat_store, "WATCH_CATEGORIES_FILE", str(stores.watch))
+    monkeypatch.setattr(topic_store, "TOPICS_FILE", str(tmp_path / "topics.json"))
+    monkeypatch.setattr(push_log, "PUSH_LOG_FILE", str(tmp_path / "push_log.json"))
+    monkeypatch.setattr(feedback, "FEEDBACK_FILE", str(tmp_path / "feedback.json"))
+    monkeypatch.setattr(feedback, "BEHAVIOR_FILE", str(tmp_path / "user_behavior.json"))
+    monkeypatch.setattr(feedback, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(email_settings, "EMAIL_SETTINGS_FILE", str(tmp_path / "email_settings.json"))
+    monkeypatch.setattr(health, "HEALTH_FILE", str(stores.health))
+    for env_name in email_settings._ENV_MAP.values():
+        monkeypatch.delenv(env_name, raising=False)
+    # 单例（简报历史 / 搜索历史）重建到 tmp
+    monkeypatch.setattr(bh, "_briefing_history_instance",
+                        bh.BriefingHistory(storage_dir=str(tmp_path / "briefings")))
+    monkeypatch.setattr(search_history, "_history_instance",
+                        search_history.SearchHistory(storage_dir=str(tmp_path / "search_history")))
+
+    # ---- 口令门 / 首次引导 ----
+    monkeypatch.setattr(config, "INTELNEXUS_ACCESS_PASSWORD", "")
+
+    # ---- 调度器：默认未运行（--no-scheduler）；用例可用 sched 夹具换入替身 ----
+    monkeypatch.setattr(scheduler_registry, "_scheduler", None)
+    scheduler_registry.set_model_status(None, False, "")
+
+    # ---- 网络 / 重型缓存：全部打桩 ----
+    # DNS 桩只替换 url_guard 模块里的 socket 引用（它用的是全局 socket 模块），
+    # 不动全局 getaddrinfo——否则页面里其它真实 HTTP 调用（urllib3 传 4 个参数）会被打坏。
+    monkeypatch.setattr(url_guard, "socket",
+                        SimpleNamespace(**{**vars(socket), "getaddrinfo": _fake_getaddrinfo}))
+    monkeypatch.setattr(_caches, "warm_ui_caches", lambda: None)
+    monkeypatch.setattr(_caches, "cached_model_choices", _StubCallable(lambda: ["stub-model"]))
+    monkeypatch.setattr(_caches, "cached_tor_state", _StubCallable(lambda: (None, False)))
+    monkeypatch.setattr(_caches, "cached_system_proxy", _StubCallable(lambda: ""))
+    monkeypatch.setattr(_caches, "cached_registry",
+                        _StubCallable(lambda news_api_key=None: _StubRegistry()))
+    # 这两处绕过缓存层直接取模型列表（内含 Ollama HTTP 探测），同样打桩保证不触网
+    import intelnexus.ui.briefing_runner as briefing_runner
+    import intelnexus.ui.model_setup_wizard as model_setup_wizard
+    monkeypatch.setattr(briefing_runner, "get_model_choices", lambda: ["stub-model"])
+    monkeypatch.setattr(model_setup_wizard, "get_model_choices", lambda: ["stub-model"])
+    monkeypatch.setattr(analysis, "warm_up_models", lambda *a, **k: None)
+    return stores
+
+
+@pytest.fixture
+def sched(monkeypatch):
+    """换入调度器替身（方法面与真实 AIBriefingScheduler 一致）。"""
+    def _install(jobs=()):
+        stub = _StubScheduler(jobs)
+        monkeypatch.setattr(scheduler_registry, "_scheduler", stub)
+        return stub
+    return _install
+
+
+@pytest.fixture
+def active_health_names(monkeypatch):
+    """健康分区的注册表白名单：让源名可控，不依赖真实注册表。"""
+    names = list(HEALTH_NAMES)
+    monkeypatch.setattr(hd, "_active_source_names", lambda: list(names))
+    return names
+
+
+# ---------------------------------------------------------------------------
+# AppTest 工具
+# ---------------------------------------------------------------------------
+
+def _exceptions(at):
+    return [f"{e.value}\n{e.stack_trace[-800:] if e.stack_trace else ''}" for e in at.exception]
+
+
+def _has(seq, key):
+    return any(getattr(e, "key", None) == key for e in seq)
+
+
+def _has_expander(at, label):
+    return any(e.label == label for e in at.expander)
+
+
+def _click(at, key):
+    at.button(key=key).click().run()
+    assert not at.exception, _exceptions(at)
+
+
+def _wait_for(pred, timeout=5.0):
+    """后台线程里的调用（立即推送）最终一致：轮询到谓词为真为止。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.02)
+    return pred()
+
+
+def _text(at):
+    parts = []
+    for group in (at.markdown, at.caption, at.text, at.info, at.success, at.warning, at.error):
+        parts.extend(e.value for e in group)
+    return "\n".join(parts)
+
+
+def _alert(at, kind, fragment):
+    return [e.value for e in getattr(at, kind) if fragment in e.value]
+
+
+def _metric(at, label):
+    return next(m for m in at.metric if m.label == label).value
+
+
+def open_app():
+    at = AppTest.from_file(str(REPO / "ui.py"), default_timeout=120)
+    at.session_state["onboarding_completed"] = True  # 跳过首次引导向导，直达主界面
+    at.run()
+    assert not at.exception, _exceptions(at)
+    return at
+
+
+def open_tab(at, key):
+    """简报中心 → 打开「设置」开关 → 选中分区。"""
+    at.radio(key="main_nav_radio").set_value(main_tabs.TAB_BRIEFING).run()
+    if not _has(at.radio, "bf_settings_tab_radio"):
+        at.toggle(key="bf_settings_toggle").set_value(True).run()
+    at.radio(key="bf_settings_tab_radio").set_value(TAB_LABELS[key]).run()
+    assert not at.exception, _exceptions(at)
+    assert at.session_state["bf_active_tab"] == key
+    return at
+
+
+def _open(key, stores=None):
+    return open_tab(open_app(), key)
+
+
+def _ok(url, latency=120, message="RSS 源可用"):
+    return {"success": True, "latency_ms": latency, "message": message}
+
+
+def _fail(url=None, latency=0, message="响应状态码 503"):
+    return {"success": False, "latency_ms": latency, "message": message}
+
+
+# ===========================================================================
+# 导航 / 容器
+# ===========================================================================
+
+class TestNavigation:
+
+    def test_settings_hidden_by_default(self):
+        at = open_app()
+        at.radio(key="main_nav_radio").set_value(main_tabs.TAB_BRIEFING).run()
+        assert not at.exception, _exceptions(at)
+        assert at.toggle(key="bf_settings_toggle").value is False
+        assert not _has(at.radio, "bf_settings_tab_radio")
+        assert T("data_source_management") not in _text(at)
+
+    def test_toggle_shows_five_tabs_in_order_defaulting_to_sources(self):
+        at = open_app()
+        at.radio(key="main_nav_radio").set_value(main_tabs.TAB_BRIEFING).run()
+        at.toggle(key="bf_settings_toggle").set_value(True).run()
+        radio = at.radio(key="bf_settings_tab_radio")
+        assert list(radio.options) == [T(k) for k in TAB_LABEL_KEYS.values()]
+        assert radio.value == TAB_LABELS["sources"]
+        assert at.session_state["bf_active_tab"] == "sources"
+
+    @pytest.mark.parametrize("key", list(TAB_LABELS))
+    def test_each_tab_renders_its_own_title_without_exception(self, key, active_health_names):
+        at = _open(key)
+        titles = "".join(m.value for m in at.markdown if "bf-label__title" in m.value)
+        assert T(TAB_LABEL_KEYS[key]) in titles
+        assert at.session_state["bf_active_tab"] == key
+
+    def test_tab_selection_survives_main_tab_switch(self, active_health_names):
+        at = _open("health")
+        at.radio(key="main_nav_radio").set_value(main_tabs.TAB_HOME).run()
+        at.radio(key="main_nav_radio").set_value(main_tabs.TAB_BRIEFING).run()
+        assert at.radio(key="bf_settings_tab_radio").value == TAB_LABELS["health"]
+        assert at.session_state["bf_active_tab"] == "health"
+
+
+# ===========================================================================
+# ① 数据源管理
+# ===========================================================================
+
+class TestSourcesTab:
+
+    def test_empty_state_hint_and_no_manage_section(self):
+        at = _open("sources")
+        assert T("no_sources") in _text(at)
+        assert not _has(at.text_input, "bf_src_search")
+
+    def test_add_requires_all_fields(self, env):
+        at = _open("sources")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert env.all_sources() == []
+        at.text_input(key="bf_source_name_input").input("只有名字")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert env.all_sources() == []
+
+    def test_add_rejects_unsafe_url(self, env):
+        from intelnexus.core.security.url_guard import validate_external_url
+
+        at = _open("sources")
+        at.text_input(key="bf_source_name_input").input("内网源")
+        at.text_input(key="bf_source_url_input").input("http://127.0.0.1/rss")
+        _click(at, "bf_add_source_btn")
+        _, reason = validate_external_url("http://127.0.0.1/rss")
+        assert _alert(at, "error", T(f"sec_url_{reason}"))
+        assert env.all_sources() == []
+
+    def test_add_rss_source_success_and_persisted(self, env):
+        at = _open("sources")
+        at.text_input(key="bf_source_name_input").input("测试RSS")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _click(at, "bf_add_source_btn")
+        recs = env.read(env.sources)["subscription_sources"]
+        assert len(recs) == 1
+        rec = recs[0]
+        assert rec["name"] == "测试RSS" and rec["url"] == RSS_URL
+        assert rec["fetch_type"] == "rss" and rec["enabled"] is True
+        assert rec["category"] == DEFAULT_CAT_IDS[0]  # 下拉默认第一项
+        # rerun 后列表出现，空态提示消失
+        assert "**测试RSS**" in _text(at)
+        assert T("no_sources") not in _text(at)
+        assert _has(at.text_input, "bf_src_search")
+
+    def test_add_web_source_lands_in_custom_sources(self, env):
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
+        at.text_input(key="bf_source_name_input").input("门户")
+        at.text_input(key="bf_source_url_input").input("https://example.com/")
+        at.selectbox(key="bf_source_category_selector").select(OTHER_CAT)
+        _click(at, "bf_add_source_btn")
+        data = env.read(env.sources)
+        assert data["subscription_sources"] == []
+        rec = data["custom_sources"][0]
+        assert rec["name"] == "门户" and rec["fetch_type"] == "web_engine"
+        assert rec["category"] == OTHER_CAT
+
+    def test_add_duplicate_url_variant_fails(self, env):
+        env.seed_sources(_source("已有", RSS_URL))
+        at = _open("sources")
+        at.text_input(key="bf_source_name_input").input("重复")
+        at.text_input(key="bf_source_url_input").input("https://EXAMPLE.com/feed.xml/")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_add_failed"))
+        assert [s["name"] for s in env.all_sources()] == ["已有"]
+
+    def test_search_filters_by_name_and_url(self, env):
+        env.seed_sources(
+            _source("Alpha", "https://alpha.example.com/rss"),
+            _source("Beta", "https://beta.example.com/rss"),
+        )
+        at = _open("sources")
+        assert "**Alpha**" in _text(at) and "**Beta**" in _text(at)
+        at.text_input(key="bf_src_search").input("alpha").run()
+        assert "**Alpha**" in _text(at) and "**Beta**" not in _text(at)
+        at.text_input(key="bf_src_search").input("BETA.example").run()
+        assert "**Beta**" in _text(at) and "**Alpha**" not in _text(at)
+        at.text_input(key="bf_src_search").input("zzz-无匹配").run()
+        assert "**Alpha**" not in _text(at) and "**Beta**" not in _text(at)
+
+    def test_toggle_enables_and_disables(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        at.toggle(key="bf_toggle_src_alpha").set_value(False).run()
+        assert env.all_sources()[0]["enabled"] is False
+        at.toggle(key="bf_toggle_src_alpha").set_value(True).run()
+        assert env.all_sources()[0]["enabled"] is True
+
+    @pytest.mark.parametrize("result,kind", [
+        (_ok(RSS_URL, 88), "success"), (_fail(RSS_URL, message="响应状态码 503"), "error"),
+    ])
+    def test_single_source_test_button(self, env, monkeypatch, result, kind):
+        seen = []
+
+        def _stub(url, fetch_type="web_engine", timeout=10):
+            seen.append((url, fetch_type))
+            return result
+
+        monkeypatch.setattr(src_store, "test_source", _stub)
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_test_src_alpha")
+        assert seen == [(RSS_URL, "rss")]
+        assert _alert(at, kind, result["message"])
+
+    def test_batch_test_records_rows_and_health_for_whitelisted_names(
+            self, env, monkeypatch):
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(_StubSource("Alpha")))
+        results = {RSS_URL: _ok(RSS_URL, 150), "https://beta.example.com/rss": _fail(
+            "https://beta.example.com/rss", message="连接失败，请检查 URL 或代理配置")}
+
+        def _stub(url, fetch_type="web_engine", timeout=10):
+            return results[url]
+
+        monkeypatch.setattr(src_store, "test_source", _stub)
+        env.seed_sources(_source("Alpha", RSS_URL), _source("Beta", "https://beta.example.com/rss"))
+        at = _open("sources")
+        _click(at, "bf_src_batch_test")
+        rows = at.session_state["bf_src_batch_results"]
+        assert [(r["name"], r["success"], r["latency_ms"]) for r in rows] == [
+            ("Alpha", True, 150), ("Beta", False, 0)]
+        assert at.session_state["bf_src_batch_running"] is False
+        text = _text(at)
+        assert "Alpha — " + T("source_ok") in text
+        assert "Beta — " + T("source_fail") in text
+        # 只有注册表白名单内的源名写入健康表：Alpha 记一次成功，Beta 完全不落盘
+        alpha = health.get_health("Alpha")
+        assert alpha.success_count == 1 and alpha.fail_count == 0 and alpha.status == "healthy"
+        beta = health.get_health("Beta")
+        assert beta.success_count == 0 and beta.fail_count == 0
+
+    def test_edit_source_prefilled_and_saved(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        assert at.text_input(key="bf_edit_name_src_alpha").value == "Alpha"
+        assert at.text_input(key="bf_edit_url_src_alpha").value == RSS_URL
+        at.text_input(key="bf_edit_name_src_alpha").input("Alpha-改名")
+        at.selectbox(key="bf_edit_cat_src_alpha").select(OTHER_CAT)
+        _click(at, "bf_save_src_alpha")
+        rec = env.all_sources()[0]
+        assert rec["name"] == "Alpha-改名" and rec["category"] == OTHER_CAT
+        assert not _has(at.button, "bf_save_src_alpha")  # 表单已关闭
+
+    def test_edit_source_rejects_unsafe_url_and_keeps_form(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        at.text_input(key="bf_edit_name_src_alpha").input("Alpha-改名")
+        at.text_input(key="bf_edit_url_src_alpha").input("http://192.168.1.5/x")
+        _click(at, "bf_save_src_alpha")
+        assert _alert(at, "error", T("sec_url_rejected"))
+        assert env.all_sources()[0]["name"] == "Alpha"
+        assert _has(at.button, "bf_save_src_alpha")  # 表单保留
+
+    def test_edit_source_cancel_leaves_unchanged(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        at.text_input(key="bf_edit_name_src_alpha").input("不该保存")
+        _click(at, "bf_cancel_src_alpha")
+        assert env.all_sources()[0]["name"] == "Alpha"
+        assert not _has(at.button, "bf_save_src_alpha")
+
+    def test_delete_requires_confirmation_and_cancel_keeps(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, f"delbtn_src_{SRC_KEY}")       # 面板在 id 前再加一层 src_ 前缀
+        assert _has(at.button, f"delyes_src_{SRC_KEY}") and _has(at.button, f"delno_src_{SRC_KEY}")
+        _click(at, f"delno_src_{SRC_KEY}")
+        assert [s["name"] for s in env.all_sources()] == ["Alpha"]
+        assert _has(at.button, f"delbtn_src_{SRC_KEY}")
+
+    def test_delete_confirmed_removes_source(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL), _source("Beta", "https://beta.example.com/rss"))
+        at = _open("sources")
+        _click(at, f"delbtn_src_{SRC_KEY}")
+        _click(at, f"delyes_src_{SRC_KEY}")
+        assert [s["name"] for s in env.all_sources()] == ["Beta"]
+        assert "**Alpha**" not in _text(at)
+
+    def test_preset_import_requires_selection(self, env):
+        at = _open("sources")
+        _click(at, "bf_preset_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert env.all_sources() == []
+
+    def test_preset_import_adds_feeds_of_selected_group(self, env):
+        at = _open("sources")
+        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
+        _click(at, "bf_preset_btn")
+        assert _alert(at, "success", T("preset_imported").format(added=4))
+        recs = env.read(env.sources)["subscription_sources"]
+        assert [r["name"] for r in recs] == [
+            "FreeBuf 网络安全行业门户", "安全客", "Exploit-DB Updates", "Dark Reading"]
+        assert all(r["category"] == "cyber_vuln" and r["fetch_type"] == "rss" for r in recs)
+
+    def test_preset_import_second_click_adds_zero(self, env):
+        at = _open("sources")
+        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
+        _click(at, "bf_preset_btn")
+        _click(at, "bf_preset_btn")
+        assert _alert(at, "success", T("preset_imported").format(added=0))
+        assert len(env.all_sources()) == 4
+
+    def test_preset_import_refreshes_list_in_same_run(self, env):
+        at = _open("sources")
+        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
+        _click(at, "bf_preset_btn")
+        assert "**安全客**" in _text(at)
+        assert T("no_sources") not in _text(at)
+
+    def test_opml_upload_reveals_category_and_import_button(self):
+        at = _open("sources")
+        assert not _has(at.selectbox, "bf_opml_category")
+        assert not _has(at.button, "bf_opml_import_btn")
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
+        assert _has(at.selectbox, "bf_opml_category")
+        assert _has(at.button, "bf_opml_import_btn")
+
+    def test_opml_import_success_persists(self, env):
+        at = _open("sources")
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
+        at.selectbox(key="bf_opml_category").select(OTHER_CAT)
+        _click(at, "bf_opml_import_btn")
+        recs = env.read(env.sources)["subscription_sources"]
+        assert [r["name"] for r in recs] == ["Feed One", "Feed Two"]
+        assert all(r["category"] == OTHER_CAT for r in recs)
+
+    def test_opml_import_counts_duplicates(self, env):
+        at = _open("sources")
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
+        _click(at, "bf_opml_import_btn")
+        _click(at, "bf_opml_import_btn")
+        assert _alert(at, "success", T("opml_import_result").format(ok=0, dup=2))
+        assert len(env.all_sources()) == 2
+
+    def test_opml_invalid_xml_shows_parse_error(self, env):
+        at = _open("sources")
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("bad.opml", b"<<< not xml", "text/xml")).run()
+        _click(at, "bf_opml_import_btn")
+        assert _alert(at, "error", T("opml_parse_failed"))
+        assert env.all_sources() == []
+
+    def test_page_survives_when_all_categories_are_disabled(self, env):
+        """全部关注点都停用：选项为空但页面不得崩溃（真正会崩的是 W4 的单个停用场景）。"""
+        env.watch.write_text(json.dumps({cid: {"enabled": False} for cid in DEFAULT_CAT_IDS}),
+                             "utf-8")
+        at = _open("sources")
+        assert T("no_sources") in _text(at)
+        open_tab(at, "watch")
+        assert _has(at.button, "bf_restore_cat_" + DEFAULT_CAT_IDS[0])
+
+    def test_add_source_shows_success_feedback(self, env):
+        """成功提示必须撑过紧随其后的重绘（flash），且只显示一次。"""
+        at = _open("sources")
+        at.text_input(key="bf_source_name_input").input("测试RSS")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "success", T("source_added"))
+        assert "**测试RSS**" in _text(at)          # 列表已刷新
+        at.button(key="bf_preset_btn").click().run()  # 下一次交互后提示消失
+        assert not _alert(at, "success", T("source_added"))
+
+    def test_edit_source_with_empty_fields_shows_feedback(self, env):
+        env.seed_sources(_source("甲", RSS_URL, sid="src_a"))
+        at = _open("sources")
+        _click(at, "bf_edit_src_a")
+        at.text_input(key="bf_edit_name_src_a").input("  ")
+        _click(at, "bf_save_src_a")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert env.all_sources()[0]["name"] == "甲"
+        assert _has(at.button, "bf_save_src_a")    # 编辑表单保留
+
+
+# ===========================================================================
+# ② 订阅管理
+# ===========================================================================
+
+def _banner(at):
+    return {
+        "info": _alert(at, "info", T("sched_off")),
+        "no_jobs": _alert(at, "warning", T("sched_no_jobs")),
+        "on": [s for s in at.success if s.value.startswith(T("sched_on").split("{")[0])],
+        "llm_degraded": _alert(at, "warning", T("sched_llm_degraded")),
+        "smtp_missing": _alert(at, "warning", T("sched_smtp_missing")),
+    }
+
+
+def _jobs():
+    return [_StubJob(datetime(2030, 1, 2, 8, 0)), _StubJob(datetime(2030, 1, 2, 18, 30))]
+
+
+class TestSubscriptionsTab:
+
+    def test_banner_says_scheduler_not_running(self):
+        at = _open("subs")
+        banner = _banner(at)
+        assert banner["info"] and not banner["on"]
+
+    def test_banner_warns_when_scheduler_has_no_jobs(self, sched):
+        sched(jobs=())
+        banner = _banner(_open("subs"))
+        assert banner["no_jobs"] and not banner["on"]
+
+    def test_banner_shows_next_run_and_ready_model(self, sched, env):
+        sched(jobs=_jobs())
+        scheduler_registry.set_model_status("qwen2.5:7b", degraded=False)
+        email_settings.save_email_settings({"smtp_server": "smtp.example.com", "username": "u"})
+        at = _open("subs")
+        expected = T("sched_on").format(n="01-02 08:00", count=2)
+        assert _alert(at, "success", expected)
+        assert any(T("sched_llm_ok").format(model="qwen2.5:7b") in c.value for c in at.caption)
+        assert not _banner(at)["smtp_missing"]  # SMTP 已配置 → 无警告
+        assert not _banner(at)["llm_degraded"]
+
+    def test_banner_warns_on_degraded_model_and_missing_smtp(self, sched):
+        sched(jobs=_jobs())
+        scheduler_registry.set_model_status(None, degraded=True, reason="Ollama 不可达")
+        at = _open("subs")
+        banner = _banner(at)
+        assert banner["llm_degraded"] and "Ollama 不可达" in banner["llm_degraded"][0]
+        assert banner["smtp_missing"]
+
+    def test_empty_state_hint(self):
+        at = _open("subs")
+        assert T("no_subscribers") in _text(at)
+        assert not _has(at.text_input, "bf_sub_search")
+
+    def test_email_settings_prefilled_and_saved(self, env):
+        email_settings.save_email_settings({"smtp_server": "smtp.old.com", "username": "u@example.com"})
+        at = _open("subs")
+        assert at.text_input(key="bf_smtp_server_input").value == "smtp.old.com"
+        assert at.text_input(key="bf_smtp_username_input").value == "u@example.com"
+        assert at.number_input(key="bf_smtp_port_input").value == 587
+        assert at.checkbox(key="bf_smtp_use_tls_input").value is True
+        at.text_input(key="bf_smtp_server_input").input("smtp.new.com")
+        at.number_input(key="bf_smtp_port_input").set_value(465)
+        at.checkbox(key="bf_smtp_use_tls_input").set_value(False)
+        _click(at, "bf_save_email_btn")
+        assert _alert(at, "success", T("email_settings_saved"))
+        stored = email_settings.get_email_settings()
+        assert stored["smtp_server"] == "smtp.new.com" and stored["username"] == "u@example.com"
+        assert stored["smtp_port"] == 465 and stored["use_tls"] is False
+
+    def test_email_save_failure_shows_error(self, monkeypatch):
+        monkeypatch.setattr(email_settings, "save_email_settings", lambda cfg: False)
+        at = _open("subs")
+        _click(at, "bf_save_email_btn")
+        assert _alert(at, "error", T("save_failed"))
+
+    def test_send_test_email_requires_all_fields(self, env, monkeypatch):
+        calls = []
+        monkeypatch.setattr(email_settings, "test_email_settings", lambda to: calls.append(to) or True)
+        at = _open("subs")
+        _click(at, "bf_send_test_email_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        at.text_input(key="bf_test_email_to").input("me@example.com")
+        _click(at, "bf_send_test_email_btn")
+        assert _alert(at, "warning", T("fill_fields"))  # SMTP 字段仍为空
+        assert calls == []
+
+    @pytest.mark.parametrize("sent,kind,text_key", [
+        (True, "success", "test_email_sent_ok"), (False, "error", "test_email_failed"),
+    ])
+    def test_send_test_email_saves_config_then_sends(self, env, monkeypatch, sent, kind, text_key):
+        calls = []
+        monkeypatch.setattr(email_settings, "test_email_settings",
+                            lambda to: calls.append(to) or sent)
+        at = _open("subs")
+        at.text_input(key="bf_smtp_server_input").input("smtp.example.com")
+        at.text_input(key="bf_smtp_username_input").input("u@example.com")
+        at.text_input(key="bf_smtp_password_input").input("secret")
+        at.text_input(key="bf_test_email_to").input("me@example.com")
+        _click(at, "bf_send_test_email_btn")
+        assert calls == ["me@example.com"]
+        assert _alert(at, kind, T(text_key))
+        assert email_settings.get_email_settings()["smtp_server"] == "smtp.example.com"
+
+    def test_add_subscriber_requires_fields(self, env):
+        at = _open("subs")
+        _click(at, "bf_add_sub_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        at.text_input(key="bf_sub_name_input").input("张三")
+        _click(at, "bf_add_sub_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert sub_store.get_all_subscribers() == []
+
+    def test_add_subscriber_rejects_bad_email(self, env):
+        at = _open("subs")
+        at.text_input(key="bf_sub_name_input").input("张三")
+        at.text_input(key="bf_sub_email_input").input("not-an-email")
+        _click(at, "bf_add_sub_btn")
+        assert _alert(at, "warning", T("invalid_email"))
+        assert sub_store.get_all_subscribers() == []
+
+    def test_add_subscriber_persists_defaults_and_hot_reloads_scheduler(self, env, sched):
+        stub = sched(jobs=_jobs())
+        at = _open("subs")
+        at.text_input(key="bf_sub_name_input").input("张三")
+        at.text_input(key="bf_sub_email_input").input("zhang@example.com")
+        _click(at, "bf_add_sub_btn")
+        subs = sub_store.get_all_subscribers()
+        assert len(subs) == 1
+        rec = subs[0]
+        assert rec["name"] == "张三" and rec["email"] == "zhang@example.com"
+        assert rec["channels"]["email"] == {"enabled": True, "address": "zhang@example.com"}
+        assert rec["channels"]["wecom"]["enabled"] is False
+        assert rec["channels"]["dingtalk"]["enabled"] is False
+        assert rec["schedule"] == {"time": "08:00", "timezone": "Asia/Shanghai",
+                                   "enabled": True, "days": WORKDAYS}
+        assert rec["categories"] == DEFAULT_CAT_IDS
+        assert stub.updates == [rec["id"]]
+        assert "**张三**" in _text(at)
+        assert _alert(at, "success", T("subscriber_added"))   # 提示撑过重绘
+
+    def test_channel_checkboxes_reveal_webhook_inputs(self):
+        at = _open("subs")
+        assert not _has(at.text_input, "bf_wecom_webhook_input")
+        assert not _has(at.text_input, "bf_dingtalk_webhook_input")
+        at.checkbox(key="bf_wecom_enabled").set_value(True).run()
+        assert _has(at.text_input, "bf_wecom_webhook_input")
+        assert not _has(at.text_input, "bf_dingtalk_webhook_input")
+        at.checkbox(key="bf_dingtalk_enabled").set_value(True).run()
+        assert _has(at.text_input, "bf_dingtalk_webhook_input")
+        assert _has(at.text_input, "bf_dingtalk_secret_input")
+
+    def test_webhook_channels_are_persisted(self, env):
+        at = _open("subs")
+        at.text_input(key="bf_sub_name_input").input("张三")
+        at.text_input(key="bf_sub_email_input").input("zhang@example.com")
+        at.checkbox(key="bf_wecom_enabled").set_value(True)
+        at.checkbox(key="bf_dingtalk_enabled").set_value(True)
+        at.run()
+        at.text_input(key="bf_wecom_webhook_input").input("https://qyapi.example.com/hook")
+        at.text_input(key="bf_dingtalk_webhook_input").input("https://oapi.example.com/hook")
+        at.text_input(key="bf_dingtalk_secret_input").input("sec")
+        _click(at, "bf_add_sub_btn")
+        channels = sub_store.get_all_subscribers()[0]["channels"]
+        assert channels["wecom"] == {"enabled": True, "webhook": "https://qyapi.example.com/hook"}
+        assert channels["dingtalk"] == {"enabled": True, "webhook": "https://oapi.example.com/hook",
+                                        "secret": "sec"}
+
+    def test_subscriber_list_search_by_name_and_email(self, env):
+        env.seed_subscribers(
+            _subscriber("张三", "zhang@example.com", sid="sub_a"),
+            _subscriber("李四", "li@example.com", sid="sub_b"),
+        )
+        at = _open("subs")
+        assert "**张三**" in _text(at) and "**李四**" in _text(at)
+        at.text_input(key="bf_sub_search").input("李").run()
+        assert "**李四**" in _text(at) and "**张三**" not in _text(at)
+        at.text_input(key="bf_sub_search").input("ZHANG@").run()
+        assert "**张三**" in _text(at) and "**李四**" not in _text(at)
+
+    def test_subscriber_details_show_channels_schedule_and_categories(self, env):
+        env.seed_subscribers(_subscriber(
+            categories=[DEFAULT_CAT_IDS[4], DEFAULT_CAT_IDS[3]], enabled=False))
+        at = _open("subs")
+        text = _text(at)
+        assert f"{T('push_channels')}: email" in text
+        assert f"{T('schedule_settings')}: 08:00 (Asia/Shanghai)" in text
+        cyber_name = WATCH_CATEGORIES["cyber_vuln"]["name"]
+        assert f"{T('watch_categories')}: {cyber_name}, " in text
+        assert "status-dot error" in text  # schedule.enabled=False → 红/灰点
+
+    @pytest.fixture
+    def one_sub(self, env):
+        env.seed_subscribers(_subscriber("张三", "zhang@example.com", sid="sub_a"))
+        return "sub_a"
+
+    def test_edit_subscriber_prefilled_and_saved(self, env, sched, one_sub):
+        stub = sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        assert at.text_input(key=f"bf_edit_sub_name_{one_sub}").value == "张三"
+        assert at.text_input(key=f"bf_edit_sub_email_{one_sub}").value == "zhang@example.com"
+        assert at.time_input(key=f"bf_etime_{one_sub}").value.strftime("%H:%M") == "08:00"
+        assert at.multiselect(key=f"bf_edays_{one_sub}").value == WORKDAYS
+        assert at.toggle(key=f"bf_een_{one_sub}").value is True
+        at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("张三丰")
+        at.time_input(key=f"bf_etime_{one_sub}").set_value(datetime(2026, 1, 1, 9, 30))
+        at.checkbox(key=f"bf_edit_sub_cat_{one_sub}_{OTHER_CAT}").set_value(False)
+        at.toggle(key=f"bf_een_{one_sub}").set_value(False)
+        _click(at, f"bf_save_sub_{one_sub}")
+        rec = sub_store.get_subscriber(one_sub)
+        assert rec["name"] == "张三丰"
+        assert rec["schedule"] == {"time": "09:30", "timezone": "Asia/Shanghai",
+                                   "days": WORKDAYS, "enabled": False}
+        assert OTHER_CAT not in rec["categories"]
+        assert len(rec["categories"]) == len(DEFAULT_CAT_IDS) - 1
+        assert stub.updates == [one_sub]
+        assert not _has(at.button, f"bf_save_sub_{one_sub}")
+
+    def test_edit_subscriber_with_empty_days_leaves_record_untouched(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("不该保存")
+        at.multiselect(key=f"bf_edays_{one_sub}").set_value([])
+        _click(at, f"bf_save_sub_{one_sub}")
+        assert sub_store.get_subscriber(one_sub)["name"] == "张三"
+        assert _has(at.button, f"bf_save_sub_{one_sub}")
+
+    def test_edit_subscriber_with_empty_days_shows_feedback(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.multiselect(key=f"bf_edays_{one_sub}").set_value([])
+        _click(at, f"bf_save_sub_{one_sub}")
+        assert _alert(at, "warning", T("fill_fields"))
+
+    def test_edit_subscriber_with_blank_name_shows_feedback(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("   ")
+        _click(at, f"bf_save_sub_{one_sub}")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert sub_store.get_subscriber(one_sub)["name"] == "张三"
+
+    def test_edit_subscriber_rejects_invalid_email(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.text_input(key=f"bf_edit_sub_email_{one_sub}").input("not-an-email")
+        _click(at, f"bf_save_sub_{one_sub}")
+        assert _alert(at, "warning", T("invalid_email"))
+        assert sub_store.get_subscriber(one_sub)["email"] == "zhang@example.com"
+        assert _has(at.button, f"bf_save_sub_{one_sub}")   # 表单保留，继续修改
+
+    def test_edit_subscriber_cancel(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("不该保存")
+        _click(at, f"bf_cancel_sub_{one_sub}")
+        assert sub_store.get_subscriber(one_sub)["name"] == "张三"
+        assert not _has(at.button, f"bf_save_sub_{one_sub}")
+
+    def test_manual_push_without_scheduler_warns(self, env, one_sub):
+        at = _open("subs")
+        _click(at, f"bf_push_{one_sub}")
+        assert _alert(at, "warning", T("sched_off"))
+
+    def test_manual_push_works_with_real_scheduler_surface(self, env, sched, one_sub):
+        """与真实 AIBriefingScheduler 相同的方法面：有 trigger_now、无 _send_to_subscriber。
+
+        推送在后台线程执行，所以界面上只承诺「已触发」，调度器调用最终一致。
+        """
+        stub = sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, f"bf_push_{one_sub}")
+        assert _alert(at, "success", T("manual_push_triggered"))
+        assert not _alert(at, "success", T("manual_push_success"))
+        assert _wait_for(lambda: stub.triggers == [one_sub]), stub.triggers
+        assert not at.exception
+
+    def test_manual_push_start_failure_is_reported(self, env, sched, monkeypatch, one_sub):
+        """后台线程都起不来时必须给出可见的失败提示，而不是静默。"""
+        import intelnexus.ui.briefing_viewer as bv
+
+        class _BrokenThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(bv, "threading", SimpleNamespace(Thread=_BrokenThread))
+        sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, f"bf_push_{one_sub}")
+        assert _alert(at, "error", T("manual_push_failed"))
+
+    def test_delete_subscriber_two_step(self, env, sched, one_sub):
+        stub = sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, f"delbtn_sub_{one_sub}")
+        _click(at, f"delno_sub_{one_sub}")
+        assert sub_store.get_subscriber(one_sub) is not None
+        _click(at, f"delbtn_sub_{one_sub}")
+        _click(at, f"delyes_sub_{one_sub}")
+        assert sub_store.get_all_subscribers() == []
+        assert stub.removals == [one_sub]
+        assert T("no_subscribers") in _text(at)
+
+
+# ===========================================================================
+# ③ 关注点管理
+# ===========================================================================
+
+class TestWatchTab:
+
+    def test_lists_builtin_categories_with_query_counts(self):
+        at = _open("watch")
+        for cid in DEFAULT_CAT_IDS:
+            assert _has(at.toggle, f"bf_toggle_cat_{cid}")
+            name = WATCH_CATEGORIES[cid]["name"]
+            assert f"{cid} · {len(WATCH_CATEGORIES[cid]['search_queries'])} 条查询" in _text(at)
+            assert f"● **{name}**" in _text(at)
+        assert not _has(at.button, "bf_restore_cat_cyber_vuln")
+
+    def test_add_requires_all_fields(self, env):
+        at = _open("watch")
+        _click(at, "bf_cat_add_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        at.text_input(key="bf_cat_new_id").input("cloud_sec")
+        _click(at, "bf_cat_add_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert "cloud_sec" not in cat_store.get_all_categories()
+
+    @pytest.mark.parametrize("bad_id", ["Bad-ID", "中文", "with-dash", "with space"])
+    def test_add_rejects_invalid_id(self, env, bad_id):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_id").input(bad_id)
+        at.text_input(key="bf_cat_new_name").input("X")
+        at.text_area(key="bf_cat_new_queries").input("q")
+        _click(at, "bf_cat_add_btn")
+        assert _alert(at, "warning", T("category_id_invalid"))
+        assert bad_id not in cat_store.get_all_categories()
+
+    def test_add_rejects_existing_id(self, env):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_id").input("cyber_vuln")
+        at.text_input(key="bf_cat_new_name").input("X")
+        at.text_area(key="bf_cat_new_queries").input("q")
+        _click(at, "bf_cat_add_btn")
+        assert _alert(at, "error", T("category_id_exists"))
+        assert env.read(env.watch) == {}
+
+    def test_section_selectbox_offers_none_plus_sections(self):
+        at = _open("watch")
+        select = at.selectbox(key="bf_cat_new_section")
+        assert select.options[0] == T("category_section_none")
+        assert list(select.options[1:]) == list(BRIEFING_SECTIONS)
+        assert select.value == ""
+
+    def test_add_success_persists_and_lists(self, env):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_id").input("cloud_sec")
+        at.text_input(key="bf_cat_new_name").input("云安全")
+        at.selectbox(key="bf_cat_new_section").select(BRIEFING_SECTIONS[1])
+        at.text_area(key="bf_cat_new_queries").input("cloud security\n\n零信任  ")
+        _click(at, "bf_cat_add_btn")
+        stored = env.read(env.watch)
+        assert stored["cloud_sec"] == {
+            "name": "云安全", "name_en": "云安全", "description": "", "icon": "info",
+            "section": BRIEFING_SECTIONS[1], "search_queries": ["cloud security", "零信任"],
+            "enabled": True,
+        }
+        assert "● **云安全**" in _text(at)
+        assert "cloud_sec · 2 条查询" in _text(at)
+
+    def test_new_category_feeds_other_tabs(self, env):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_id").input("cloud_sec")
+        at.text_input(key="bf_cat_new_name").input("云安全")
+        at.text_area(key="bf_cat_new_queries").input("cloud")
+        _click(at, "bf_cat_add_btn")
+        open_tab(at, "sources")
+        assert "云安全" in at.selectbox(key="bf_source_category_selector").options
+        open_tab(at, "subs")
+        assert _has(at.checkbox, "bf_cat_cloud_sec")
+
+    def test_disabled_builtin_is_hidden_and_can_be_restored(self, env):
+        """刷新后的稳态：已停用的内置关注点不出现，并在恢复区可一键恢复。"""
+        env.watch.write_text(json.dumps({"cyber_vuln": {"enabled": False}}), "utf-8")
+        at = _open("watch")
+        assert not _has(at.toggle, "bf_toggle_cat_cyber_vuln")
+        assert _has(at.button, "bf_restore_cat_cyber_vuln")
+        _click(at, "bf_restore_cat_cyber_vuln")
+        assert env.read(env.watch) == {}
+        assert _has(at.toggle, "bf_toggle_cat_cyber_vuln")
+        assert not _has(at.button, "bf_restore_cat_cyber_vuln")
+        assert _alert(at, "success", T("watch_category_restored"))
+
+    def test_toggle_off_keeps_page_alive_and_offers_restore(self, env):
+        at = _open("watch")
+        at.toggle(key="bf_toggle_cat_cyber_vuln").set_value(False).run()
+        assert not at.exception, _exceptions(at)
+        assert env.read(env.watch) == {"cyber_vuln": {"enabled": False}}
+        assert _has(at.button, "bf_restore_cat_cyber_vuln")
+        # 生成区已选概览同步收敛（曾显示「已选 6/5 个关注点」并整页中断）
+        assert _has_expander(at, T("generate_summary").format(n=5, total=5))
+
+    def test_disable_button_keeps_page_alive(self, env):
+        at = _open("watch")
+        _click(at, "bf_del_cat_cyber_vuln")
+        assert not at.exception, _exceptions(at)
+        assert env.read(env.watch) == {"cyber_vuln": {"enabled": False}}
+        assert not _has(at.toggle, "bf_toggle_cat_cyber_vuln")
+        assert _has(at.button, "bf_restore_cat_cyber_vuln")
+        assert _alert(at, "success", T("watch_category_disabled"))
+
+    def test_delete_custom_category_keeps_page_alive(self, env):
+        cat_store.add_category("cloud_sec", {"name": "云安全", "search_queries": ["cloud"]})
+        at = _open("watch")
+        _click(at, "delbtn_cat_cloud_sec")
+        _click(at, "delyes_cat_cloud_sec")
+        assert not at.exception, _exceptions(at)
+        assert env.read(env.watch) == {}
+        assert not _has(at.button, "bf_edit_cat_cloud_sec")
+        assert _alert(at, "success", T("watch_category_deleted"))
+        assert _has_expander(at, T("generate_summary").format(n=6, total=6))
+
+    def test_delete_custom_cancel_keeps_category(self, env):
+        cat_store.add_category("cloud_sec", {"name": "云安全", "search_queries": ["cloud"]})
+        at = _open("watch")
+        _click(at, "delbtn_cat_cloud_sec")
+        assert _has(at.button, "delyes_cat_cloud_sec") and _has(at.button, "delno_cat_cloud_sec")
+        _click(at, "delno_cat_cloud_sec")
+        assert "cloud_sec" in cat_store.get_all_categories()
+        assert _has(at.button, "delbtn_cat_cloud_sec")
+
+    def test_deleted_custom_category_stays_deleted_after_reload(self, env):
+        """两步删除落盘可靠：当轮页面正常，刷新（新会话）后该关注点同样不存在。"""
+        cat_store.add_category("cloud_sec", {"name": "云安全", "search_queries": ["cloud"]})
+        at = _open("watch")
+        _click(at, "delbtn_cat_cloud_sec")       # 进入确认态
+        at.button(key="delyes_cat_cloud_sec").click().run()  # 确认删除
+        assert "cloud_sec" not in cat_store.get_all_categories()
+        assert env.read(env.watch) == {}
+        at = open_tab(open_app(), "watch")       # 新会话 == 用户刷新
+        assert "● **云安全**" not in _text(at)
+        assert not _has(at.button, "bf_edit_cat_cloud_sec")
+
+    def test_disable_builtin_after_editing_really_disables_it(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("漏洞情报")
+        _click(at, "bf_save_cat_cyber_vuln")
+        assert cat_store.get_category("cyber_vuln")["name"] == "漏洞情报"
+        _click(at, "bf_del_cat_cyber_vuln")
+        assert "cyber_vuln" not in cat_store.get_all_categories()
+        assert _has(at.button, "bf_restore_cat_cyber_vuln")
+        # 恢复后回到用户编辑后的状态，而不是被打回代码默认
+        _click(at, "bf_restore_cat_cyber_vuln")
+        assert cat_store.get_category("cyber_vuln")["name"] == "漏洞情报"
+
+    def test_edit_builtin_saves_name_and_queries_keeping_other_fields(self, env):
+        at = _open("watch")
+        before = cat_store.get_category("cyber_vuln")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        assert at.text_input(key="bf_edit_cat_name_cyber_vuln").value == before["name"]
+        assert at.text_area(key="bf_edit_cat_queries_cyber_vuln").value == \
+            "\n".join(before["search_queries"])
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("漏洞情报")
+        at.text_area(key="bf_edit_cat_queries_cyber_vuln").input("cve\nexploit")
+        _click(at, "bf_save_cat_cyber_vuln")
+        after = cat_store.get_category("cyber_vuln")
+        assert after["name"] == "漏洞情报" and after["search_queries"] == ["cve", "exploit"]
+        assert after["section"] == before["section"]  # 未编辑的默认字段保留
+        assert "● **漏洞情报**" in _text(at)
+        assert "cyber_vuln · 2 条查询" in _text(at)
+
+    def test_edit_with_empty_name_leaves_record_untouched(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("")
+        at.text_area(key="bf_edit_cat_queries_cyber_vuln").input("新查询")
+        _click(at, "bf_save_cat_cyber_vuln")
+        assert cat_store.get_category("cyber_vuln") == WATCH_CATEGORIES["cyber_vuln"]
+        assert _has(at.button, "bf_save_cat_cyber_vuln")
+
+    def test_edit_with_whitespace_queries_leaves_record_untouched(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        before = cat_store.get_category("cyber_vuln")["search_queries"]
+        at.text_area(key="bf_edit_cat_queries_cyber_vuln").input("   \n\t\n")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("新名字")
+        _click(at, "bf_save_cat_cyber_vuln")
+        assert cat_store.get_category("cyber_vuln")["search_queries"] == before
+        assert cat_store.get_category("cyber_vuln")["name"] != "新名字"   # 整次保存被拦下
+        assert _alert(at, "warning", T("fill_fields"))
+        assert _has(at.button, "bf_save_cat_cyber_vuln")
+
+    def test_edit_with_empty_name_shows_feedback(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("")
+        _click(at, "bf_save_cat_cyber_vuln")
+        assert _alert(at, "warning", T("fill_fields"))
+
+    def test_edit_strips_name_and_blank_lines(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("  漏洞情报  ")
+        at.text_area(key="bf_edit_cat_queries_cyber_vuln").input("cve\n\n  exploit  \n")
+        _click(at, "bf_save_cat_cyber_vuln")
+        after = cat_store.get_category("cyber_vuln")
+        assert after["name"] == "漏洞情报"
+        assert after["search_queries"] == ["cve", "exploit"]
+
+    def test_edit_cancel(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("不该保存")
+        _click(at, "bf_cancel_cat_cyber_vuln")
+        assert cat_store.get_category("cyber_vuln") == WATCH_CATEGORIES["cyber_vuln"]
+        assert not _has(at.button, "bf_save_cat_cyber_vuln")
+
+    def test_search_filters_by_name_or_id(self, env):
+        at = _open("watch")
+        target = DEFAULT_CAT_IDS[0]
+        at.text_input(key="bf_cat_search").input(WATCH_CATEGORIES[target]["name"]).run()
+        assert _has(at.toggle, f"bf_toggle_cat_{target}")
+        for cid in DEFAULT_CAT_IDS[1:]:
+            assert not _has(at.toggle, f"bf_toggle_cat_{cid}")
+        at.text_input(key="bf_cat_search").input(DEFAULT_CAT_IDS[1]).run()
+        assert _has(at.toggle, f"bf_toggle_cat_{DEFAULT_CAT_IDS[1]}")
+        assert not _has(at.toggle, f"bf_toggle_cat_{target}")
+
+    def test_disabled_custom_category_can_be_restored_from_ui(self, env):
+        cat_store.add_category("cloud_sec", {"name": "云安全", "search_queries": ["cloud"]})
+        at = _open("watch")
+        at.toggle(key="bf_toggle_cat_cloud_sec").set_value(False).run()
+        assert not _has(at.toggle, "bf_toggle_cat_cloud_sec")
+        assert _has(at.button, "bf_restore_cat_cloud_sec")
+        assert _has_expander(at, T("restore_defaults"))
+        _click(at, "bf_restore_cat_cloud_sec")
+        assert _has(at.toggle, "bf_toggle_cat_cloud_sec")
+        assert not _has(at.button, "bf_restore_cat_cloud_sec")
+        # 恢复后可以正常再删除，自定义关注点不再成为界面上的「孤儿」
+        _click(at, "delbtn_cat_cloud_sec")
+        _click(at, "delyes_cat_cloud_sec")
+        assert env.read(env.watch) == {}
+
+    def test_add_category_with_whitespace_queries_is_rejected(self, env):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_id").input("cloud_sec")
+        at.text_input(key="bf_cat_new_name").input("云安全")
+        at.text_area(key="bf_cat_new_queries").input("  \n\n")
+        _click(at, "bf_cat_add_btn")
+        assert _alert(at, "warning", T("fill_fields"))
+        assert env.read(env.watch) == {}   # 渲染时 _ensure_file 会建出空文件；不得有新条目
+
+
+# ===========================================================================
+# ④ 数据分析
+# ===========================================================================
+
+def _push(days_ago=0, **channels):
+    ts = (datetime.now() - timedelta(days=days_ago)).isoformat()
+    return {"briefing_id": "b", "subscriber_id": "sub_x", "channels": channels,
+            "timestamp": ts}
+
+
+def _write_push(env, entries):
+    (env.root / "push_log.json").write_text(json.dumps({"entries": entries}), "utf-8")
+
+
+def _analytics(env):
+    at = _open("analytics")
+    assert not _has(at.button, "bf_add_source_btn")
+    return at
+
+
+class TestAnalyticsTab:
+
+    def test_empty_state_messages_and_neutral_ratio(self, env):
+        at = _analytics(env)
+        text = _text(at)
+        assert T("no_push_data") in text
+        assert T("gen_trend_empty") in text
+        assert text.count(T("no_feedback")) == 2  # 最受欢迎分类 + 最近反馈
+        assert _metric(at, T("total_feedback")) == "0"
+        assert _metric(at, T("up_ratio")) == "50%"
+        assert _metric(at, T("active_participants")) == "0"
+        assert _metric(at, T("thumbsup")) == "0"
+
+    def test_period_radio_switch_changes_push_window(self, env):
+        _write_push(env, [_push(days_ago=10, email=True)])
+        at = _analytics(env)
+        radio = at.radio(key="bf_analytics_days")
+        day_label = T("analytics_period_days")
+        assert radio.value == 7
+        assert list(radio.options) == [day_label.format(n=7), day_label.format(n=30)]
+        assert T("no_push_data") in _text(at)
+        radio.set_value(30).run()
+        assert _metric(at, "1/1") == "100%"
+        assert T("no_push_data") not in _text(at)
+        assert _alert(at, "success", T("no_channel_failures"))
+
+    def test_feedback_metrics_match_store(self, env):
+        feedback.save_briefing_feedback("a", "u1", "up", "s1")
+        feedback.save_briefing_feedback("b", "u2", "down", "s1")
+        feedback.save_briefing_feedback("c", "u3", "down", "s2")
+        feedback.track_click("u1", "briefing", "s1")
+        feedback.track_feedback("u2", "up", "search", "s2")
+        feedback.track_click("u9", "search", "anonymous")  # anonymous 不计入参与人数
+        at = _analytics(env)
+        assert _metric(at, T("total_feedback")) == "1"  # 行为表里的反馈事件数（track_feedback）
+        assert _metric(at, T("up_ratio")) == "33%"  # 1 赞 / 3 票
+        assert _metric(at, T("active_participants")) == "2"
+        assert _metric(at, T("thumbsup")) == "1"
+
+    def test_push_success_rate_failures_and_recent_failure_expander(self, env):
+        _write_push(env, [
+            _push(email=True, wecom=True),
+            _push(email=True, wecom=False),
+            _push(email=False, wecom=False),
+        ])
+        at = _analytics(env)
+        assert _metric(at, "2/3") == "67%"
+        text = _text(at)
+        # 渠道失败按「渠道 × 次数」计：全失败那条同样贡献 email 失败
+        assert f"{T('channel_failures')}: wecom: 2 · email: 1" in text
+        # 折叠区标题属于 expander 标签而非正文；失败明细是折叠区里的 caption
+        assert T("recent_push_failures") in [e.label for e in at.expander]
+        assert "sub_x" in text and "email, wecom" in text
+
+    def test_top_categories_and_recent_feedback_render(self, env):
+        sid = sub_store.add_subscriber("张三", "z@example.com", {}, {"enabled": False}, [])
+        liked, disliked = DEFAULT_CAT_IDS[4], DEFAULT_CAT_IDS[3]
+        feedback.save_briefing_feedback(liked, "https://x/1", "up", sid)
+        feedback.save_briefing_feedback(disliked, "https://x/2", "down", "sub_unknown")
+        at = _analytics(env)
+        text = _text(at)
+        assert WATCH_CATEGORIES[liked]["name"] in text
+        assert WATCH_CATEGORIES[disliked]["name"] in text
+        assert "[https://x/1...] - 张三" in text
+        assert "[https://x/2...] - 匿名" in text
+
+    def test_generation_trend_renders_todays_briefing(self, env):
+        bh.get_briefing_history().save_briefing(markdown_content="# 简报", organization_name="o")
+        at = _analytics(env)
+        today = datetime.now().date().isoformat()
+        assert any(c.value.startswith(f"`{today}` ") for c in at.caption)
+
+    @pytest.mark.parametrize("days", [7, 30])
+    def test_gen_trend_bars_window_boundary(self, days):
+        today = datetime.now().date().isoformat()
+        inside = (datetime.now() - timedelta(days=days - 1)).date().isoformat()
+        outside = (datetime.now() - timedelta(days=days + 1)).date().isoformat()
+        history = [{"created_at": f"{today}T08:00:00"}, {"created_at": f"{today}T09:00:00"},
+                   {"created_at": f"{inside}T08:00:00"}, {"created_at": f"{outside}T08:00:00"},
+                   {"created_at": ""}, {}]
+        bars = _gen_trend_bars(history, days)
+        assert bars == {inside: 1, today: 2}
+        assert list(bars) == sorted(bars)  # 日期升序
+
+
+# ===========================================================================
+# ⑤ 源健康检查
+# ===========================================================================
+
+def _healthy(name, latency=200):
+    entry = health.SourceHealth(source_name=name)
+    entry.record_success(latency)
+    return entry
+
+
+def _degraded(name, failures=3):
+    entry = health.SourceHealth(source_name=name)
+    for _ in range(failures):
+        entry.record_failure(f"{name} 超时")
+    return entry
+
+
+def _down(name, failures=6):
+    return _degraded(name, failures)
+
+
+def _stale(name, hours=30):
+    entry = _degraded(name)
+    old = (datetime.now() - timedelta(hours=hours)).isoformat()
+    entry.last_attempt = old
+    entry.last_success = old
+    return entry
+
+
+def _row_buttons(at):
+    return sorted(b.key for b in at.button if b.key.startswith("hc_"))
+
+
+class TestHealthTab:
+
+    def test_empty_state_hint_and_zero_cards(self, env, active_health_names):
+        at = _open("health")
+        for label_key in ("health_card_healthy", "health_card_degraded",
+                          "health_card_stale", "health_card_down"):
+            assert _metric(at, T(label_key)) == "0"
+        assert T("health_empty") in _text(at)
+        # 无明细表：列头 caption 不出现（「数据源」是常用词，不能拿它做整页包含判断）
+        header = f"**{T('health_col_source')}**"
+        assert header not in [c.value for c in at.caption]
+        assert _row_buttons(at) == ["hc_probe", "hc_reload"]
+
+    def test_cards_and_row_order_follow_severity(self, env, active_health_names):
+        env.seed_health(_healthy("Gamma"), _degraded("Beta"), _down("Alpha"),
+                        _stale("Epsilon"), _healthy("Delta"))
+        at = _open("health")
+        assert _metric(at, T("health_card_down")) == "1"
+        assert _metric(at, T("health_card_degraded")) == "1"
+        assert _metric(at, T("health_card_stale")) == "1"
+        assert _metric(at, T("health_card_healthy")) == "2"
+        # 主面板的行以 **名字** 结尾；侧边栏紧凑版的行后面还跟着「 · 状态」，据此区分
+        order = [m.value for m in at.markdown
+                 if "status-dot" in m.value and m.value.rstrip().endswith("**")]
+        names = [next(n for n in HEALTH_NAMES if n in row) for row in order]
+        assert names == ["Alpha", "Beta", "Epsilon", "Delta", "Gamma"]
+
+    def test_rows_show_rate_error_and_action_buttons_by_state(self, env, active_health_names):
+        env.seed_health(_down("Alpha"), _degraded("Beta"), _healthy("Gamma", 320))
+        at = _open("health")
+        text = _text(at)
+        assert T("health_last_error").format(err="Beta 超时") in text
+        assert "100%" in text and "320ms" in text  # Gamma：成功率 100% · 平均延迟
+        assert _row_buttons(at) == ["hc_clear_Beta", "hc_probe", "hc_reload", "hc_retry_Alpha"]
+
+    def test_rate_shows_dash_without_samples(self, env, active_health_names):
+        env.seed_health(health.SourceHealth(source_name="Gamma"))
+        at = _open("health")
+        rate_caption = [c.value for c in at.caption if c.value in ("—", "100%")]
+        assert "—" in rate_caption and "100%" not in rate_caption
+
+    def test_reload_purges_orphans_without_network(self, env, active_health_names, monkeypatch):
+        env.seed_health(_healthy("Alpha"), _healthy("Orphan"))
+        # 首帧的会话级清理已经把孤儿条目清掉
+        at = _open("health")
+        assert health.get_health("Orphan").success_count == 0  # 不存在 → 新建空条目
+        assert health.get_health("Alpha").success_count == 1
+        env.seed_health(_healthy("LateOrphan"))
+        assert health.get_health("LateOrphan").success_count == 1
+
+        def _no_probe(*args, **kwargs):
+            raise AssertionError("「重新读取」不应发起联网探测")
+
+        monkeypatch.setattr("intelnexus.core.search.probe.probe_registry", _no_probe)
+        _click(at, "hc_reload")
+        assert health.get_health("LateOrphan").success_count == 0
+        assert "**Alpha**" in _text(at)
+        assert "LateOrphan" not in _text(at)
+
+    def test_retry_button_clears_cooldown_of_down_source(self, env, active_health_names):
+        entry = _down("Alpha")
+        entry.last_attempt = (datetime.now() - timedelta(minutes=5)).isoformat()
+        env.seed_health(entry, _healthy("Beta"))
+        at = _open("health")
+        assert health.view_status(health.get_health("Alpha")) == "down"
+        _click(at, "hc_retry_Alpha")
+        assert health.get_health("Alpha").last_attempt is None
+        assert not _has(at.button, "hc_retry_Alpha")
+
+    def test_clear_flag_resets_degraded_source(self, env, active_health_names):
+        env.seed_health(_degraded("Beta"), _healthy("Gamma"))
+        at = _open("health")
+        _click(at, "hc_clear_Beta")
+        cleared = health.get_health("Beta")
+        assert cleared.status == "healthy"
+        assert cleared.fail_count == 0 and cleared.consecutive_failures == 0
+        assert not _has(at.button, "hc_clear_Beta")
+        assert _metric(at, T("health_card_healthy")) == "2"
+
+    def _probe(self, monkeypatch, outcomes, enabled=True):
+        names = sorted({o.source_name for o in outcomes})
+        monkeypatch.setattr(hd, "_probe_registry", lambda: _StubRegistry(
+            *[_StubSource(n, enabled=enabled) for n in names]))
+        monkeypatch.setattr("intelnexus.core.search.probe.probe_registry",
+                            lambda registry, on_result=None, **kw: list(outcomes))
+
+    def test_online_probe_renders_summary_and_failing_rows(
+            self, env, active_health_names, monkeypatch):
+        outcomes = [
+            ProbeOutcome("Alpha", "ok", 820, 5), ProbeOutcome("Beta", "empty", 0, 0),
+            ProbeOutcome("Gamma", "ok", 300, 2), ProbeOutcome("Delta", "ok", 150, 9),
+            ProbeOutcome("Epsilon", "fail", 0, 0, "HTTP 503"),
+            ProbeOutcome("Zeta", "timeout", 0, 0, "超时"),
+            ProbeOutcome("Eta", "skip_no_proxy"),
+            ProbeOutcome("Theta", "skip_disabled"),
+        ]
+        self._probe(monkeypatch, outcomes)
+        at = _open("health")
+        _click(at, "hc_probe")
+        results = at.session_state["hc_probe_results"]
+        assert len(results) == 8 and at.session_state["hc_probe_ts"]
+        expected = T("health_probe_last_summary").format(
+            ts=at.session_state["hc_probe_ts"], ok=4, bad=2, total=8)
+        assert expected in [c.value for c in at.caption]
+        text = _text(at)
+        assert "Epsilon" in text and "Zeta" in text and "HTTP 503" in text
+        assert "Theta" not in text  # 非连通行不列
+        # 重绘后仍在，直到下次检测覆盖
+        at.radio(key="main_nav_radio").set_value(main_tabs.TAB_HOME).run()
+        open_tab(at, "health")
+        assert expected in [c.value for c in at.caption]
+
+    def test_online_probe_caps_failing_rows_at_six_with_overflow(self, env, active_health_names, monkeypatch):
+        names = [f"Bad{i}" for i in range(8)]
+        self._probe(monkeypatch, [ProbeOutcome(n, "fail", 0, 0, "x") for n in names])
+        at = _open("health")
+        _click(at, "hc_probe")
+        text = _text(at)
+        assert "Bad5" in text
+        assert "Bad6" not in text and "Bad7" not in text
+        assert "+2" in [c.value for c in at.caption]
+
+    def test_online_probe_without_enabled_sources_warns(self, env, active_health_names, monkeypatch):
+        self._probe(monkeypatch, [], enabled=False)
+        at = _open("health")
+        _click(at, "hc_probe")
+        assert _alert(at, "warning", T("health_probe_no_sources"))
+
+    def test_online_probe_registry_failure_shows_error(self, env, active_health_names, monkeypatch):
+        def _boom():
+            raise RuntimeError("注册表炸了")
+
+        monkeypatch.setattr(hd, "_probe_registry", _boom)
+        at = _open("health")
+        _click(at, "hc_probe")
+        assert _alert(at, "error", T("health_probe_registry_failed").format(err="注册表炸了"))
+
+
+# ===========================================================================
+# 跨分区联动
+# ===========================================================================
+
+class TestCrossTab:
+
+    def test_batch_test_result_shows_up_in_health_tab(self, env, active_health_names, monkeypatch):
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(_StubSource("Alpha")))
+        monkeypatch.setattr(src_store, "test_source", lambda url, fetch_type="web_engine",
+                            timeout=10: _fail(url, message="连接失败，请检查 URL 或代理配置"))
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_src_batch_test")
+        open_tab(at, "health")
+        assert _metric(at, T("health_card_degraded")) == "1"
+        assert "**Alpha**" in _text(at)
+        assert _has(at.button, "hc_clear_Alpha")
+
+    def test_disabled_builtin_category_disappears_everywhere(self, env):
+        """直接预置停用态（绕开 W4 的当轮报错），验证关注点在各分区的联动。"""
+        env.watch.write_text(json.dumps({"cyber_vuln": {"enabled": False}}), "utf-8")
+        at = _open("watch")
+        assert not _has(at.toggle, "bf_toggle_cat_cyber_vuln")
+        open_tab(at, "sources")
+        assert WATCH_CATEGORIES["cyber_vuln"]["name"] not in \
+            at.selectbox(key="bf_source_category_selector").options
+        open_tab(at, "subs")
+        assert not _has(at.checkbox, "bf_cat_cyber_vuln")

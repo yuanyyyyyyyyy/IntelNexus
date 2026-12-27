@@ -88,9 +88,14 @@ def get_push_stats(days: int = 7) -> Dict:
         }
     """
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    # 结构防御：跳过非 dict / 缺时间戳 / channels 不是 dict 的脏条目（与 get_push_entries
+    # 同口径）。否则一条坏记录就能让 get_push_stats 抛异常，整个「数据分析」分区随之崩溃。
+    raw_entries = _load().get("entries")
     entries = [
-        e for e in _load()["entries"]
-        if e.get("timestamp", "") >= cutoff
+        e for e in (raw_entries if isinstance(raw_entries, list) else [])
+        if isinstance(e, dict)
+        and str(e.get("timestamp") or "") >= cutoff
+        and isinstance(e.get("channels"), dict)
     ]
 
     total = len(entries)

@@ -5,8 +5,13 @@
 - pipeline.run_briefing_pipeline 的采集合并、统计返回、推送隔离
 """
 
+import json
 from unittest.mock import patch
 from datetime import datetime, timedelta
+
+import pytest
+
+from intelnexus.config import push_log
 
 # 模拟采集结果（覆盖 AI 动态 / 网络安全 / CVE 三个板块的类目）
 # 日期必须动态生成：analyzer 有 max_days 时间窗过滤，硬编码日期会随
@@ -72,7 +77,20 @@ class TestBriefingAnalyzer:
 class TestBriefingPipeline:
     """pipeline.run_briefing_pipeline 的单元行为（外部依赖全 mock）。"""
 
-    @patch("intelnexus.config.subscriptions.get_active_subscribers", return_value=[])
+    @pytest.fixture(autouse=True)
+    def isolated_push_log(self, tmp_path, monkeypatch):
+        """推送日志指到 tmp。
+
+        流水线每次推送后都会落盘结果；不重定向的话，本机每跑一次全量测试，
+        真实 data/push_log.json 就会多一条「推送成功」的假记录。
+        """
+        log_file = tmp_path / "push_log.json"
+        monkeypatch.setattr(push_log, "PUSH_LOG_FILE", str(log_file))
+        return log_file
+
+    # 流水线的推送分支读的是 get_all_subscribers（手动生成推送给全部订阅者），
+    # 必须 mock 这个函数：否则用例会依赖开发机 data/ 里的真实订阅者。
+    @patch("intelnexus.config.subscriptions.get_all_subscribers", return_value=[])
     @patch("intelnexus.config.briefing_history.get_briefing_history")
     @patch("intelnexus.core.llm.core.get_llm", return_value=None)
     @patch("intelnexus.briefing.pipeline.AIBriefingCollector")
@@ -102,14 +120,14 @@ class TestBriefingPipeline:
         assert events[-1][0] == "push_skipped"
 
     @patch("intelnexus.briefing.pipeline.AIBriefingNotifier")
-    @patch("intelnexus.config.subscriptions.get_active_subscribers",
-           return_value=[{"name": "sub1", "email": "a@b.c"}])
+    @patch("intelnexus.config.subscriptions.get_all_subscribers",
+           return_value=[{"id": "sub1", "name": "sub1", "email": "a@b.c"}])
     @patch("intelnexus.config.briefing_history.get_briefing_history")
     @patch("intelnexus.core.llm.core.get_llm", return_value=None)
     @patch("intelnexus.briefing.pipeline.AIBriefingCollector")
     def test_pipeline_push_count(self, mock_collector, mock_get_llm,
-                                 mock_history, mock_subs, mock_notifier):
-        """开启推送且有一个订阅者时，pushed 应计为 1。"""
+                                 mock_history, mock_subs, mock_notifier, isolated_push_log):
+        """开启推送且有一个订阅者时，pushed 应计为 1，并把结果落盘到推送日志。"""
         mock_collector.return_value.collect_all_categories.return_value = MOCK_COLLECTED
         mock_history.return_value.save_briefing.return_value = None
         mock_notifier.return_value.notify.return_value = {"email": True}
@@ -121,15 +139,17 @@ class TestBriefingPipeline:
         )
         assert result["pushed"] == 1
         mock_notifier.return_value.notify.assert_called_once()
+        entries = json.loads(isolated_push_log.read_text("utf-8"))["entries"]
+        assert [(e["subscriber_id"], e["channels"]) for e in entries] == [("sub1", {"email": True})]
 
     @patch("intelnexus.briefing.pipeline.AIBriefingNotifier")
-    @patch("intelnexus.config.subscriptions.get_active_subscribers",
-           return_value=[{"name": "sub1", "email": "a@b.c"}])
+    @patch("intelnexus.config.subscriptions.get_all_subscribers",
+           return_value=[{"id": "sub1", "name": "sub1", "email": "a@b.c"}])
     @patch("intelnexus.config.briefing_history.get_briefing_history")
     @patch("intelnexus.core.llm.core.get_llm", return_value=None)
     @patch("intelnexus.briefing.pipeline.AIBriefingCollector")
     def test_pipeline_push_isolation(self, mock_collector, mock_get_llm,
-                                     mock_history, mock_subs, mock_notifier):
+                                     mock_history, mock_subs, mock_notifier, isolated_push_log):
         """单个订阅者推送异常不应中断流水线，pushed 仍为 0。"""
         mock_collector.return_value.collect_all_categories.return_value = MOCK_COLLECTED
         mock_history.return_value.save_briefing.return_value = None

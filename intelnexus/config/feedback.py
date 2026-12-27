@@ -42,14 +42,30 @@ def _save_json(filepath: str, data: dict) -> bool:
 
 
 def _cleanup_old_data(data: dict, days: int = RETENTION_DAYS) -> dict:
-    """清理过期数据（滚动窗口）"""
+    """清理过期数据（滚动窗口）。
+
+    user_behavior.json 的真实结构是 ``{用户: {"clicks": [...], "feedback": [...]}}``，
+    带时间戳的条目在第二层；顶层直接是列表的旧结构也一并支持。
+    """
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+
+    def _fresh(entries: list) -> list:
+        return [
+            e for e in entries
+            if isinstance(e, dict) and str(e.get("timestamp") or "") >= cutoff
+        ]
+
     cleaned = {}
-    for key, entries in data.items():
-        if isinstance(entries, list):
-            cleaned[key] = [e for e in entries if e.get("timestamp", "") >= cutoff]
+    for key, value in data.items():
+        if isinstance(value, dict):
+            cleaned[key] = {
+                k: _fresh(v) if isinstance(v, list) else v
+                for k, v in value.items()
+            }
+        elif isinstance(value, list):
+            cleaned[key] = _fresh(value)
         else:
-            cleaned[key] = entries
+            cleaned[key] = value
     return cleaned
 
 

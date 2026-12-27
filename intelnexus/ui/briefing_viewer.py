@@ -10,14 +10,25 @@ Design: Intelligence Workbench (cold-gray industrial)
 """
 
 import html
+import re
 
 import os
+import threading
 import streamlit as st
 from datetime import datetime
 from intelnexus.config.briefing_history import get_briefing_history
+from intelnexus.core.logger import get_logger
 from intelnexus.ui.i18n import get_text
 from intelnexus.ui.icons import icon
 from intelnexus.ui import main_tabs
+
+logger = get_logger(__name__)
+
+# 订阅者邮箱校验：新增与编辑表单共用，避免两处规则不一致
+_EMAIL_PATTERN = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+
+# 「操作成功 → 重绘」之间传递提示的 session_state key（见 _flash_then_rerun）
+_FLASH_KEY = "bf_flash_message"
 
 
 def _watch_category_options() -> dict:
@@ -88,6 +99,23 @@ def _render_scheduler_status_banner() -> None:
             st.warning(get_text("sched_smtp_missing"))
     except Exception:
         pass
+
+
+def _flash_then_rerun(message: str) -> None:
+    """记下一条成功提示后重绘。
+
+    直接 ``st.success(...)`` 再 ``st.rerun()``，提示会随上一轮的元素一起被清掉，
+    用户什么都看不到。提示放进 session_state，由重绘后的 _render_flash 显示一次。
+    """
+    st.session_state[_FLASH_KEY] = message
+    st.rerun()
+
+
+def _render_flash() -> None:
+    """显示上一次「成功后重绘」留下的提示（只显示一次）。"""
+    message = st.session_state.pop(_FLASH_KEY, None)
+    if message:
+        st.success(message)
 
 
 def _delete_with_confirm(key: str, label: str = None, help: str = None,
@@ -760,6 +788,7 @@ def render_data_sources_panel():
         )
 
         if st.button(get_text("add_source"), key="bf_add_source_btn"):
+            source_name, source_url = source_name.strip(), source_url.strip()
             if source_name and source_url:
                 # 入库前 URL 安全校验；校验器不可用时放行原流程（库层 add_source 内仍有兜底校验）
                 try:
@@ -772,8 +801,7 @@ def render_data_sources_panel():
                 else:
                     type_val = "rss" if source_type == get_text("source_type_rss") else "web"
                     if add_source(type_val, source_name, source_url, source_category):
-                        st.success(get_text("source_added"))
-                        st.rerun()
+                        _flash_then_rerun(get_text("source_added"))
                     else:
                         st.error(get_text("source_add_failed"))
             else:
@@ -828,7 +856,8 @@ def render_data_sources_panel():
                     ok = add_source("rss", outline.get("text", "feed"), xml_url,
                                     cat_for_feed, fetch_type="rss")
                     added += 1 if ok else 0
-                st.success(get_text("preset_imported").format(added=added))
+                # 重绘让下方的数据源列表立即显示新导入的源；提示经 flash 带到重绘之后
+                _flash_then_rerun(get_text("preset_imported").format(added=added))
 
     # OPML 批量导入 RSS
     with st.expander(get_text("import_opml")):
@@ -851,10 +880,11 @@ def render_data_sources_panel():
                 if r.get("invalid") == -1:
                     st.error(get_text("opml_parse_failed"))
                 else:
-                    st.success(get_text("opml_import_result").format(
-                        ok=r["imported"], dup=r["duplicates"]))
+                    message = get_text("opml_import_result").format(
+                        ok=r["imported"], dup=r["duplicates"])
                     if r["imported"]:
-                        st.rerun()
+                        _flash_then_rerun(message)
+                    st.success(message)
         elif opml_file is not None and not _cats_now:
             st.info(get_text("no_watch_categories"))
 
@@ -1006,13 +1036,16 @@ def render_data_sources_panel():
                         ecol1, ecol2 = st.columns(2)
                         with ecol1:
                             if st.button(get_text("save"), key=f"bf_save_{source['id']}"):
-                                if edit_name and edit_url:
-                                    # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
-                                    if update_source(source['id'], {"name": edit_name, "url": edit_url, "category": edit_cat}):
-                                        st.session_state[f"editing_source_{source['id']}"] = False
-                                        st.rerun()
-                                    else:
-                                        st.error(get_text("sec_url_rejected"))
+                                # 先归一化再判空：只输入空格的名称/URL 不是有效输入
+                                name, url = edit_name.strip(), edit_url.strip()
+                                if not name or not url:
+                                    st.warning(get_text("fill_fields"))
+                                # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
+                                elif update_source(source['id'], {"name": name, "url": url, "category": edit_cat}):
+                                    st.session_state[f"editing_source_{source['id']}"] = False
+                                    st.rerun()
+                                else:
+                                    st.error(get_text("sec_url_rejected"))
                         with ecol2:
                             if st.button(get_text("cancel"), key=f"bf_cancel_{source['id']}"):
                                 st.session_state[f"editing_source_{source['id']}"] = False
@@ -1024,6 +1057,29 @@ def render_data_sources_panel():
         )
 
     st.markdown('</div>', unsafe_allow_html=True)
+
+
+def _trigger_manual_push(subscriber_id: str) -> None:
+    """「立即推送」：交给调度器在后台为该订阅者生成并推送（与定时任务同一条链路）。
+
+    采集 → 生成 → 推送耗时可达数分钟，不能在脚本线程里同步执行（页面会一直
+    显示运行中），所以放到后台线程；调度器自身对同一订阅者有重入保护。推送
+    结果由调度器写入推送日志，可在「数据分析」查看。
+    """
+    try:
+        from intelnexus.briefing.scheduler_registry import get_scheduler
+        sched_obj = get_scheduler()
+        if not callable(getattr(sched_obj, "trigger_now", None)):
+            st.warning(get_text("sched_off"))
+            return
+        threading.Thread(
+            target=sched_obj.trigger_now, args=(subscriber_id,),
+            name="briefing-manual-push", daemon=True,
+        ).start()
+        st.success(get_text("manual_push_triggered"))
+    except Exception as e:
+        logger.error("Manual push trigger failed for %s: %s", subscriber_id, e)
+        st.error(get_text("manual_push_failed"))
 
 
 def render_subscriptions_panel():
@@ -1168,11 +1224,9 @@ def render_subscriptions_panel():
                 selected_categories.append(cat_id)
 
         if st.button(get_text("add_subscriber_btn"), key="bf_add_sub_btn"):
-            import re
-            email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
             if not sub_name or not sub_email:
                 st.warning(get_text("fill_fields"))
-            elif not re.match(email_pattern, sub_email):
+            elif not re.match(_EMAIL_PATTERN, sub_email):
                 st.warning(get_text("invalid_email"))
             else:
                 channels = {
@@ -1188,10 +1242,9 @@ def render_subscriptions_panel():
                 }
                 new_sub_id = add_subscriber(sub_name, sub_email, channels, schedule, selected_categories)
                 if new_sub_id:
-                    st.success(get_text("subscriber_added"))
                     from intelnexus.briefing.scheduler_registry import on_subscriber_changed
                     on_subscriber_changed(new_sub_id, "add")
-                    st.rerun()
+                    _flash_then_rerun(get_text("subscriber_added"))
                 else:
                     st.error(get_text("subscriber_add_failed"))
 
@@ -1226,16 +1279,7 @@ def render_subscriptions_panel():
                     with act_cols[0]:
                         if st.button(get_text("manual_push_now"), key=f"bf_push_{sub['id']}",
                                      help=get_text("manual_push")):
-                            try:
-                                from intelnexus.briefing.scheduler_registry import get_scheduler
-                                sched_obj = get_scheduler()
-                                if sched_obj and hasattr(sched_obj, '_send_to_subscriber'):
-                                    sched_obj._send_to_subscriber(sub)
-                                    st.success(get_text("manual_push_success"))
-                                else:
-                                    st.warning("调度器不可用")
-                            except Exception:
-                                st.error(get_text("manual_push_failed"))
+                            _trigger_manual_push(sub["id"])
                     with act_cols[1]:
                         if st.button(get_text("edit"), key=f"bf_edit_sub_{sub['id']}",
                                      help=get_text("edit_subscriber_help")):
@@ -1343,28 +1387,36 @@ def render_subscriptions_panel():
                         ecol1, ecol2 = st.columns(2)
                         with ecol1:
                             if st.button(get_text("save"), key=f"bf_save_sub_{sub['id']}"):
-                                if edit_name and edit_email and edit_days:
-                                    update_subscriber(sub['id'], {
-                                        "name": edit_name,
-                                        "email": edit_email,
-                                        "categories": edit_cats,
-                                        "channels": {
-                                            "email": {"enabled": edit_email_on, "address": edit_email},
-                                            "wecom": {"enabled": edit_wecom_on, "webhook": edit_wecom_webhook},
-                                            "dingtalk": {"enabled": edit_ding_on, "webhook": edit_ding_webhook,
-                                                         "secret": edit_ding_secret}
-                                        },
-                                        "schedule": {
-                                            "time": edit_push_time.strftime("%H:%M"),
-                                            "timezone": edit_tz,
-                                            "days": edit_days,
-                                            "enabled": edit_enabled
-                                        }
-                                    })
+                                # 与新增表单同一套校验：必填齐全 + 邮箱格式
+                                name = edit_name.strip()
+                                email = edit_email.strip()
+                                if not name or not email or not edit_days:
+                                    st.warning(get_text("fill_fields"))
+                                elif not re.match(_EMAIL_PATTERN, email):
+                                    st.warning(get_text("invalid_email"))
+                                elif update_subscriber(sub['id'], {
+                                    "name": name,
+                                    "email": email,
+                                    "categories": edit_cats,
+                                    "channels": {
+                                        "email": {"enabled": edit_email_on, "address": email},
+                                        "wecom": {"enabled": edit_wecom_on, "webhook": edit_wecom_webhook},
+                                        "dingtalk": {"enabled": edit_ding_on, "webhook": edit_ding_webhook,
+                                                     "secret": edit_ding_secret}
+                                    },
+                                    "schedule": {
+                                        "time": edit_push_time.strftime("%H:%M"),
+                                        "timezone": edit_tz,
+                                        "days": edit_days,
+                                        "enabled": edit_enabled
+                                    }
+                                }):
                                     from intelnexus.briefing.scheduler_registry import on_subscriber_changed
                                     on_subscriber_changed(sub['id'], "update")
                                     st.session_state[f"editing_sub_{sub['id']}"] = False
                                     st.rerun()
+                                else:
+                                    st.error(get_text("save_failed"))
                         with ecol2:
                             if st.button(get_text("cancel"), key=f"bf_cancel_sub_{sub['id']}"):
                                 st.session_state[f"editing_sub_{sub['id']}"] = False
@@ -1391,7 +1443,7 @@ def render_watch_categories_panel():
     try:
         from intelnexus.config.watch_categories import (
             get_all_categories, add_category, remove_category, update_category,
-            get_disabled_default_ids, restore_default,
+            get_disabled_category_ids, restore_category,
         )
         CAT_AVAILABLE = True
     except ImportError:
@@ -1425,30 +1477,29 @@ def render_watch_categories_panel():
             key="bf_cat_new_queries"
         )
         if st.button(get_text("add_watch_category_btn"), key="bf_cat_add_btn"):
-            import re
             nid = new_id.strip()
-            if new_id and new_name and new_queries:
-                if not re.match(r"^[a-z0-9_]+$", nid):
-                    st.warning(get_text("category_id_invalid"))
-                elif nid in cats:
-                    st.error(get_text("category_id_exists"))
-                else:
-                    cfg = {
-                        "name": new_name,
-                        "name_en": new_name,
-                        "description": "",
-                        "icon": "info",
-                        "section": new_section,
-                        "search_queries": [q.strip() for q in new_queries.splitlines() if q.strip()],
-                        "enabled": True,
-                    }
-                    if add_category(nid, cfg):
-                        st.success(get_text("watch_category_added"))
-                        st.rerun()
-                    else:
-                        st.error(get_text("watch_category_failed"))
-            else:
+            queries = [q.strip() for q in new_queries.splitlines() if q.strip()]
+            # 先归一化再判空：只输入空白的「查询」不是有效输入，不能建出没有采集条件的关注点
+            if not nid or not new_name.strip() or not queries:
                 st.warning(get_text("fill_fields"))
+            elif not re.match(r"^[a-z0-9_]+$", nid):
+                st.warning(get_text("category_id_invalid"))
+            elif nid in cats:
+                st.error(get_text("category_id_exists"))
+            else:
+                cfg = {
+                    "name": new_name.strip(),
+                    "name_en": new_name.strip(),
+                    "description": "",
+                    "icon": "info",
+                    "section": new_section,
+                    "search_queries": queries,
+                    "enabled": True,
+                }
+                if add_category(nid, cfg):
+                    _flash_then_rerun(get_text("watch_category_added"))
+                else:
+                    st.error(get_text("watch_category_failed"))
 
     if cats:
         from intelnexus.briefing.config import WATCH_CATEGORIES as _default_cats
@@ -1500,13 +1551,11 @@ def render_watch_categories_panel():
                         if is_default_cat:
                             if st.button(del_label, key=f"bf_del_cat_{cid}", help=del_help):
                                 if remove_category(cid):
-                                    st.success(get_text("watch_category_disabled"))
-                                    st.rerun()
+                                    _flash_then_rerun(get_text("watch_category_disabled"))
                         else:
                             if _delete_with_confirm(f"cat_{cid}", label=del_label, help=del_help):
                                 if remove_category(cid):
-                                    st.success(get_text("watch_category_deleted"))
-                                    st.rerun()
+                                    _flash_then_rerun(get_text("watch_category_deleted"))
 
                 if st.session_state.get(f"editing_cat_{cid}"):
                     with st.container():
@@ -1520,13 +1569,13 @@ def render_watch_categories_panel():
                         ecol1, ecol2 = st.columns(2)
                         with ecol1:
                             if st.button(get_text("save"), key=f"bf_save_cat_{cid}"):
-                                if edit_name and edit_queries:
-                                    updates = {
-                                        "name": edit_name,
-                                        "name_en": edit_name,
-                                        "search_queries": [q.strip() for q in edit_queries.splitlines() if q.strip()]
-                                    }
-                                    update_category(cid, updates)
+                                # 先归一化再判空：空白行不算查询，否则会把采集条件静默清空
+                                name = edit_name.strip()
+                                queries = [q.strip() for q in edit_queries.splitlines() if q.strip()]
+                                if not name or not queries:
+                                    st.warning(get_text("fill_fields"))
+                                else:
+                                    update_category(cid, {"name": name, "name_en": name, "search_queries": queries})
                                     st.session_state[f"editing_cat_{cid}"] = False
                                     st.rerun()
                         with ecol2:
@@ -1534,18 +1583,19 @@ def render_watch_categories_panel():
                                 st.session_state[f"editing_cat_{cid}"] = False
                                 st.rerun()
 
-    disabled_defaults = get_disabled_default_ids()
-    if disabled_defaults:
+    # 恢复区同时覆盖内置与自定义关注点：自定义关注点被停用后同样会从上面的列表消失，
+    # 不在这里给出入口的话，它既恢复不了也删不掉。
+    disabled_cats = get_disabled_category_ids()
+    if disabled_cats:
         with st.expander(get_text("restore_defaults")):
-            for did in disabled_defaults:
+            for did in disabled_cats:
                 r_info, r_act = st.columns([4, 1])
                 with r_info:
                     st.caption(f"`{did}`")
                 with r_act:
                     if st.button(get_text("restore_btn"), key=f"bf_restore_cat_{did}"):
-                        if restore_default(did):
-                            st.success(get_text("watch_category_restored"))
-                            st.rerun()
+                        if restore_category(did):
+                            _flash_then_rerun(get_text("watch_category_restored"))
 
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -1588,6 +1638,8 @@ def render_briefing_settings():
         return
 
     with st.container():
+        _render_flash()
+
         tab_labels = [
             get_text("data_source_management"),
             get_text("subscription_management"),
@@ -1602,6 +1654,12 @@ def render_briefing_settings():
 
         # 用 radio 替代 st.tabs。不传 index：带 key 的 radio 由自身维护选中状态，
         # 若传 index 会在每次 rerun 强制重置选中项，导致要点两下才生效。
+        # 切到别的主 Tab 期间本 radio 不渲染，其 widget 状态会被清理；回来时按上次
+        # 停留的分区（bf_active_tab）在实例化前回写 key，否则会落回第一个分区。
+        last_active = st.session_state.get("bf_active_tab")
+        if "bf_settings_tab_radio" not in st.session_state and last_active in tab_keys:
+            st.session_state["bf_settings_tab_radio"] = tab_labels[tab_keys.index(last_active)]
+
         selected_label = st.radio(
             get_text("settings_tabs_label"),
             tab_labels,
