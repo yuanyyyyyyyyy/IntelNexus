@@ -2,11 +2,11 @@
 Evidence Tracing Module
 证据链追溯 
 ======================
-STREAM: Source Traceability & Evidence-Aware Mapping
+STREAM: 源跟踪与证据感知映射
 
-Maps each claim in an LLM-generated report back to its original source
-evidence using semantic similarity, providing provenance tracking and
-coverage analysis.
+将 LLM 生成的报告中的每个声明映射回其原始来源证据，使用语义相似度，
+提供可靠性跟踪和覆盖率分析。
+
 """
 
 import re

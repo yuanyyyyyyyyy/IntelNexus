@@ -1,11 +1,11 @@
 """
-Credibility Assessment Module
+来源可信度评估模块
 ============================
-M-SCORE: Multi-Source Credibility Oriented Ranking & Evaluation
-CIDAR: Cross-source Inconsistency Detection with Adaptive Reasoning
+M-SCORE：多来源可信度排序与评估
+CIDAR：跨来源不一致性检测与自适应推理
 
-Provides source credibility scoring, cross-source consistency analysis,
-and conflict detection for multi-source intelligence analysis.
+提供来源可信度评分、跨来源一致性分析、冲突检测等功能，
+用于多来源情报分析。
 """
 
 import re
@@ -361,6 +361,8 @@ class ConsistencyAnalyzer:
     跨源一致性
     句向量两两余弦相似度矩阵，均值 <0.3 判离群源，无信号兜底 0.5
     Computes cross-source consistency matrix and identifies outlier sources.
+    剔除短文本（<50 字）→ 有效源 <2 直接返回 1.0 → 优先复用 embed_cache 预编码（:411-419）→
+    两两余弦矩阵（:428-432）→ 平均相似度（:434-437）→ <0.3 判离群（:439）。
     """
 
     def __init__(self):
