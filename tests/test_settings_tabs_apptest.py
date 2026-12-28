@@ -522,6 +522,40 @@ class TestSourcesTab:
         assert _alert(at, "error", T("source_add_failed"))
         assert [s["name"] for s in env.all_sources()] == ["已有"]
 
+    def test_add_site_scoped_domain_source(self, env):
+        """用户填「显示名 + 域名」即可加站内检索源：自动归一域名、只用于检索。"""
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_site_scoped"))
+        at.text_input(key="bf_source_name_input").input("知乎")
+        at.text_input(key="bf_source_url_input").input("https://www.zhihu.com/question/1")
+        _click(at, "bf_add_source_btn")
+        assert not at.exception, _exceptions(at)
+        rec = env.read(env.sources)["custom_sources"][0]
+        assert rec["name"] == "知乎"
+        assert rec["url"] == "https://zhihu.com"
+        assert rec["fetch_type"] == "site_scoped"
+        assert rec["site_domain"] == "zhihu.com"
+        assert rec["purposes"] == ["search"]
+        # 列表出现新源并标出类型，用途勾选框隐藏（固定检索）
+        assert "**知乎**" in _text(at)
+        assert T("source_type_site_scoped") in _text(at)
+        assert not _has(at.checkbox, "bf_source_purpose_briefing")
+        # 重复域名（不同写法）被拒
+        at.text_input(key="bf_source_name_input").input("知乎二号")
+        at.text_input(key="bf_source_url_input").input("www.zhihu.com")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_domain_add_failed"))
+        assert len(env.all_sources()) == 1
+
+    def test_add_site_scoped_rejects_invalid_domain(self, env):
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_site_scoped"))
+        at.text_input(key="bf_source_name_input").input("坏域名")
+        at.text_input(key="bf_source_url_input").input("不是域名")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_domain_invalid"))
+        assert env.all_sources() == []
+
     def test_search_filters_by_name_and_url(self, env):
         env.seed_sources(
             _source("Alpha", "https://alpha.example.com/rss"),

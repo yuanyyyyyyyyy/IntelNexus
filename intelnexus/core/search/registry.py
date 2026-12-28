@@ -150,9 +150,32 @@ class SearchSourceRegistry:
             return
         for cfg in data.get("custom_sources", []):
             try:
-                self._user_sources.append(UserSource(cfg))
+                self._user_sources.append(self._build_user_source(cfg))
             except Exception as e:
-                logger.warning(f"构造 UserSource 失败 {cfg.get('name')}: {e}")
+                logger.warning(f"构造用户源失败 {cfg.get('name')}: {e}")
+
+    @staticmethod
+    def _build_user_source(cfg: Dict):
+        """构造一条用户源。
+
+        ``fetch_type == "site_scoped"`` 的域名源（用户在数据源管理里填「显示名 +
+        域名」自助添加）复用 ``SiteScopedSource``：经全局站内检索后端做 site:
+        定向，并按主机白名单与相关性规则收口；其余仍走 ``UserSource``。
+        """
+        if cfg.get("fetch_type") == "site_scoped":
+            from urllib.parse import urlparse
+            from intelnexus.core.search.sources.site_scoped_source import SiteScopedSource
+            name = str(cfg.get("name") or "SiteScoped")
+            domain = str(cfg.get("site_domain") or "").strip().lower()
+            if not domain:
+                domain = (urlparse(str(cfg.get("url") or "")).hostname or "").lower()
+            if not domain:
+                raise ValueError("site_scoped 源缺少域名")
+            return SiteScopedSource(
+                name=name, domains=(domain,), allowed_hosts=(domain,),
+                display_source=name, enabled=bool(cfg.get("enabled", True)),
+                max_results=int(cfg.get("max_results") or 10))
+        return UserSource(cfg)
 
     def add_user_source(self, source_type: str, name: str, url: str,
                         category: str, fetch_type: str = "rss",

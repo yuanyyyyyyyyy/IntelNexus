@@ -905,18 +905,10 @@ def render_data_sources_panel():
 
     with st.expander(get_text("add_data_source")):
         source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
-        # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
-        # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
-        _pcol1, _pcol2 = st.columns(2)
-        with _pcol1:
-            _p_search = st.checkbox(get_text("purpose_search"), value=True,
-                                    key="bf_source_purpose_search")
-        with _pcol2:
-            _p_brief = st.checkbox(get_text("purpose_briefing"), value=False,
-                                   key="bf_source_purpose_briefing")
         _type_labels = [
             get_text("source_type_rss"),
             get_text("source_type_web"),
+            get_text("source_type_site_scoped"),
             get_text("source_type_onion"),
         ]
         source_type = st.selectbox(
@@ -924,13 +916,38 @@ def render_data_sources_panel():
             _type_labels,
             key="bf_source_type_selector"
         )
+        _is_onion = source_type == get_text("source_type_onion")
+        _is_site_scoped = source_type == get_text("source_type_site_scoped")
+        if _is_site_scoped:
+            # 站内检索域名源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
+            _p_search, _p_brief = True, False
+            st.caption(get_text("source_site_scoped_purpose_note"))
+            try:
+                from intelnexus.config.search_settings import get_site_search_config
+                from intelnexus.core.search.sitesearch import available_providers
+                if not available_providers(get_site_search_config()):
+                    st.caption(get_text("builtin_row_needs_site_search"))
+            except Exception:
+                pass
+        else:
+            # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
+            # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
+            _pcol1, _pcol2 = st.columns(2)
+            with _pcol1:
+                _p_search = st.checkbox(get_text("purpose_search"), value=True,
+                                        key="bf_source_purpose_search")
+            with _pcol2:
+                _p_brief = st.checkbox(get_text("purpose_briefing"), value=False,
+                                       key="bf_source_purpose_briefing")
         _url_ph = {
             get_text("source_type_rss"): get_text("source_url_ph_rss"),
             get_text("source_type_web"): get_text("source_url_ph_web"),
+            get_text("source_type_site_scoped"): get_text("source_domain_ph"),
             get_text("source_type_onion"): get_text("source_url_ph_onion"),
         }.get(source_type, "")
-        source_url = st.text_input(get_text("source_url"), key="bf_source_url_input",
-                                   placeholder=_url_ph)
+        source_url = st.text_input(
+            get_text("source_domain") if _is_site_scoped else get_text("source_url"),
+            key="bf_source_url_input", placeholder=_url_ph)
 
         # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
         categories = _watch_category_options()
@@ -949,7 +966,6 @@ def render_data_sources_panel():
             # 仅检索的源不归属关注点（搜索侧按源类别 custom 参与，不看关注点）
             source_category = "custom"
 
-        _is_onion = source_type == get_text("source_type_onion")
         _requires_proxy, _auth = None, None
         if _is_onion:
             with st.expander(get_text("source_advanced")):
@@ -1003,6 +1019,25 @@ def render_data_sources_panel():
                 st.warning(get_text("purpose_required"))
             elif _p_brief and not source_category:
                 st.error(get_text("source_category_required"))
+            elif _is_site_scoped:
+                # 站内检索域名源：用户只填「显示名 + 域名」，后端与 Key 走全局搜索服务设置
+                from intelnexus.config.sources import normalize_site_domain, add_domain_source
+                _host = normalize_site_domain(source_url)
+                if not _host:
+                    st.error(get_text("source_domain_invalid"))
+                else:
+                    try:
+                        from intelnexus.core.security.url_guard import validate_external_url
+                        _url_ok, _url_reason = validate_external_url(f"https://{_host}")
+                    except Exception:
+                        _url_ok, _url_reason = True, ""
+                    if not _url_ok:
+                        st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif add_domain_source(source_name, _host):
+                        _invalidate_source_caches()
+                        _flash_then_rerun(get_text("source_added"))
+                    else:
+                        st.error(get_text("source_domain_add_failed"))
             else:
                 _ft = (
                     "rss" if source_type == get_text("source_type_rss")
@@ -1293,6 +1328,7 @@ def render_data_sources_panel():
                     _type_label = {
                         "rss": "RSS",
                         "onion": get_text("source_type_onion"),
+                        "site_scoped": get_text("source_type_site_scoped"),
                     }.get(_ft_now, get_text("source_type_web"))
                     _cat_label = categories.get(source.get("category", ""), source.get("category", "—"))
                     st.caption(f"[{_type_label}] {_cat_label} · {source['url'][:60]}...")
@@ -1319,6 +1355,21 @@ def render_data_sources_panel():
                                 )
                             except Exception:
                                 pass
+                            if fetch_type == "site_scoped":
+                                # 域名源的测试就是站内检索自检：同步写入源健康表
+                                try:
+                                    from intelnexus.core.search.health import record_probe_result
+                                    record_probe_result(
+                                        source.get("name", ""),
+                                        bool(_test_result.get("success")),
+                                        float(_test_result.get("latency_ms") or 0),
+                                        error=None if _test_result.get("success")
+                                        else _test_result.get("message"),
+                                    )
+                                    from intelnexus.ui.status_metrics import invalidate_status_metrics
+                                    invalidate_status_metrics()
+                                except Exception:
+                                    pass
                     with act_cols[1]:
                         if st.button(get_text("edit"), key=f"bf_edit_{source['id']}",
                                      help=get_text("edit_source_help")):
@@ -1344,18 +1395,27 @@ def render_data_sources_panel():
                     with st.container():
                         st.caption(get_text("edit_label"))
                         edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
-                        edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
-                        _ec1, _ec2 = st.columns(2)
-                        with _ec1:
-                            edit_search = st.checkbox(
-                                get_text("purpose_search"),
-                                value=PURPOSE_SEARCH in _ps,
-                                key=f"bf_edit_search_{source['id']}")
-                        with _ec2:
-                            edit_brief = st.checkbox(
-                                get_text("purpose_briefing"),
-                                value=PURPOSE_BRIEFING in _ps,
-                                key=f"bf_edit_brief_{source['id']}")
+                        _edit_scoped = source.get("fetch_type") == "site_scoped"
+                        if _edit_scoped:
+                            edit_url = st.text_input(
+                                get_text("source_domain"),
+                                value=source.get("site_domain") or source['url'],
+                                key=f"bf_edit_url_{source['id']}")
+                            edit_search, edit_brief = True, False
+                            st.caption(get_text("source_site_scoped_purpose_note"))
+                        else:
+                            edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
+                            _ec1, _ec2 = st.columns(2)
+                            with _ec1:
+                                edit_search = st.checkbox(
+                                    get_text("purpose_search"),
+                                    value=PURPOSE_SEARCH in _ps,
+                                    key=f"bf_edit_search_{source['id']}")
+                            with _ec2:
+                                edit_brief = st.checkbox(
+                                    get_text("purpose_briefing"),
+                                    value=PURPOSE_BRIEFING in _ps,
+                                    key=f"bf_edit_brief_{source['id']}")
                         # 关注点随「用于简报订阅」显隐：纯检索源不显示、保存时不改归属
                         # （此前无论用途都显示且保存时无条件写入，给纯检索源改个名字
                         # 会被静默改成第一个关注点）；勾了简报则必选（预填原归属）
@@ -1392,6 +1452,21 @@ def render_data_sources_panel():
                                       and PURPOSE_SEARCH in _new_purposes
                                       and "{query}" not in url):
                                     _save_err = ("error", get_text("source_query_required"))
+                                elif _edit_scoped:
+                                    # 站内检索域名源：域名归一 + 用途固定为检索
+                                    from intelnexus.config.sources import normalize_site_domain
+                                    _dom = normalize_site_domain(url)
+                                    if not _dom:
+                                        _save_err = ("error", get_text("source_domain_invalid"))
+                                    elif update_source(source['id'], {
+                                            "name": name, "url": f"https://{_dom}",
+                                            "site_domain": _dom, "category": "custom",
+                                            "purposes": [PURPOSE_SEARCH]}):
+                                        _invalidate_source_caches()
+                                        st.session_state[f"editing_source_{source['id']}"] = False
+                                        st.rerun()
+                                    else:
+                                        _save_err = ("error", get_text("source_domain_add_failed"))
                                 # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
                                 elif update_source(source['id'], {
                                         "name": name, "url": url,

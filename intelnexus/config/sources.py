@@ -5,9 +5,11 @@
 """
 
 import os
+import re
 from typing import Dict, List, Optional
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlparse
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.net import http_get  # 批次F4：统一 HTTP 出口层
@@ -29,6 +31,52 @@ _ALL_PURPOSES = (PURPOSE_SEARCH, PURPOSE_BRIEFING)
 
 #: 网页搜索模板必须带 {query} 占位符（UserSource._fetch_web_engine 依赖它拼查询）
 _QUERY_PLACEHOLDER = "{query}"
+
+#: 站内检索域名源的抓取方式（经全局站内检索后端做 site: 限定）
+SITE_SCOPED_FETCH_TYPE = "site_scoped"
+
+#: 域名合法性：至少两级标签；各标签字母/数字/连字符，首尾不为连字符；TLD 至少两个字母
+_DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DOMAIN_RE = re.compile(
+    rf"^(?=.{{3,253}}$)(?:{_DOMAIN_LABEL_RE}\.)+[a-z]{{2,63}}$")
+
+
+def normalize_site_domain(raw: str) -> str:
+    """把用户输入的域名规范为裸主机名；无法识别返回空串。
+
+    容忍粘贴整段 URL（``https://www.zhihu.com/question/1``）或带路径/查询串，
+    统一取 hostname、转小写并去掉前导 ``www.``（站内检索白名单按后缀匹配子域，
+    去掉 www 才能同时命中 zhuanlan.zhihu.com 之类子域）。拒绝 IP 字面量与
+    带用户名/端口/空格的输入。
+    """
+    text = str(raw or "").strip().lower()
+    if not text or any(ch.isspace() for ch in text):
+        return ""
+    if "://" in text:
+        parsed = urlparse(text)
+    else:
+        parsed = urlparse("http://" + text.split("/", 1)[0])
+    if parsed.username or parsed.password:
+        return ""
+    try:
+        host = (parsed.hostname or "").strip().lower()
+        has_port = parsed.port is not None
+    except ValueError:
+        return ""
+    if not host or has_port:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    # IP 字面量（含 IPv6 的方括号）不是域名源的合法目标
+    try:
+        import ipaddress
+        ipaddress.ip_address(host)
+        return ""
+    except ValueError:
+        pass
+    if not _DOMAIN_RE.match(host):
+        return ""
+    return host
 
 
 def _clean_purposes(purposes) -> Optional[List[str]]:
@@ -229,6 +277,67 @@ def add_source(source_type: str, name: str, url: str, category: str,
     return safe_write_json(SOURCES_FILE, data)
 
 
+def add_domain_source(name: str, domain: str) -> bool:
+    """添加站内检索域名源（经已配置的站内检索服务做 site: 定向检索）。
+
+    用户只需给「显示名 + 域名」（如 知乎 / zhihu.com）；检索后端与凭证走全局
+    「搜索服务设置」，不随源保存。仅用于情报搜索（不支持简报订阅）。
+    域名经规范化与 SSRF 安全校验，并按域名去重；写盘失败不覆盖已有数据。
+    """
+    _ensure_sources_file()
+    clean_name = str(name or "").strip()
+    host = normalize_site_domain(domain)
+    if not clean_name or not host:
+        return False
+
+    # SSRF 防护：与 add_source 同一校验器；校验器不可用时回退本地基础校验
+    try:
+        from intelnexus.core.security.url_guard import validate_external_url
+        guard_ok, guard_reason = validate_external_url(f"https://{host}")
+        if not guard_ok:
+            logger.warning(f"站内检索域名被安全校验拒绝 ({guard_reason}): {host}")
+            return False
+    except Exception as e:
+        logger.warning(f"URL 校验器不可用，回退本地基础校验: {e}")
+        blocked_prefixes = ("127.", "10.", "192.168.", "169.254.", "0.")
+        if host in ("localhost", "0.0.0.0") or host.startswith(blocked_prefixes):
+            logger.warning(f"禁止添加内网地址: {host}")
+            return False
+
+    data = read_for_update(SOURCES_FILE)
+    if data is None:
+        logger.warning("读取 sources.json 失败，放弃添加站内检索源（防止已有源被覆盖）")
+        return False
+    if not data:
+        data = {"subscription_sources": [], "custom_sources": []}
+
+    # 按域名去重：同一站点不重复添加（含历史遗留的 site_scoped 记录）
+    for bucket in ("custom_sources", "subscription_sources"):
+        for existing in data.get(bucket, []):
+            if existing.get("fetch_type") != SITE_SCOPED_FETCH_TYPE:
+                continue
+            prev_host = normalize_site_domain(
+                existing.get("site_domain") or existing.get("url", ""))
+            if prev_host == host:
+                logger.warning(f"重复的站内检索域名源，取消添加: {host}")
+                return False
+
+    new_source = {
+        "id": f"src_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
+        "name": clean_name,
+        "url": f"https://{host}",
+        "type": "web",
+        "category": "custom",
+        "enabled": True,
+        "fetch_type": SITE_SCOPED_FETCH_TYPE,
+        "site_domain": host,
+        "purposes": [PURPOSE_SEARCH],
+        "added_at": datetime.now().isoformat(),
+    }
+    data.setdefault("custom_sources", []).append(new_source)
+    return safe_write_json(SOURCES_FILE, data)
+
+
 def remove_source(source_id: str) -> bool:
     """
     删除数据源
@@ -418,6 +527,26 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
     blocked_prefixes = ("127.", "10.", "192.168.", "169.254.", "0.")
     if hostname in ("localhost", "0.0.0.0") or any(hostname.startswith(p) for p in blocked_prefixes):
         return {"success": False, "latency_ms": 0, "message": "禁止访问内网地址"}
+
+    if fetch_type == SITE_SCOPED_FETCH_TYPE:
+        # 域名源的真实可用性取决于站内检索后端（不是站点首页能否打开）
+        try:
+            from intelnexus.config.search_settings import get_site_search_config
+            from intelnexus.core.search.sitesearch import probe_site_search, provider_label
+            res = probe_site_search(get_site_search_config(), domain=hostname)
+        except Exception as e:
+            return {"success": False, "latency_ms": 0,
+                    "message": f"站内检索自检失败: {type(e).__name__}"}
+        latency = int(round(float(res.get("latency_ms") or 0)))
+        if res.get("ok"):
+            prov = provider_label(str(res.get("provider") or ""))
+            return {"success": True, "latency_ms": latency,
+                    "message": f"站内检索可用（{prov}，{latency}ms）"}
+        if not res.get("configured"):
+            return {"success": False, "latency_ms": 0,
+                    "message": "未配置站内检索服务（在侧边栏「搜索服务设置」填写 Key）"}
+        return {"success": False, "latency_ms": latency,
+                "message": f"站内检索不可用: {res.get('message') or res.get('kind') or '未知错误'}"}
 
     # 与采集器同款代理策略（未配置代理时为 None，行为同直连）
     try:
