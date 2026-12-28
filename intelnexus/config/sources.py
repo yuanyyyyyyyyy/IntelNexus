@@ -11,6 +11,7 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
 
+from intelnexus.core.html_list import extract_css_items
 from intelnexus.core.logger import get_logger
 from intelnexus.core.net import http_get  # 批次F4：统一 HTTP 出口层
 from intelnexus.core.settings.file_lock import (
@@ -37,6 +38,9 @@ SITE_SCOPED_FETCH_TYPE = "site_scoped"
 
 #: 开放 JSON 接口源的抓取方式（URL 模板 + 结果数组路径 + 字段路径）
 JSON_API_FETCH_TYPE = "json_api"
+
+#: 网页列表页源的抓取方式（CSS 选择器抽取条目；URL 可含 {query} 也可为静态页）
+CSS_LIST_FETCH_TYPE = "css_list"
 
 #: 域名合法性：至少两级标签；各标签字母/数字/连字符，首尾不为连字符；TLD 至少两个字母
 _DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -380,6 +384,31 @@ def add_json_source(name: str, url: str, items: str = "", title: str = "title",
                       purposes=[PURPOSE_SEARCH], extra_fields=extra)
 
 
+def add_css_source(name: str, url: str, item: str, title: str = "",
+                   link: str = "", summary: str = "", date: str = "") -> bool:
+    """添加网页列表 CSS 选择器源（列表项 / 标题 / 链接 / 摘要 / 时间选择器）。
+
+    用户只需填「显示名 + 页面地址 + 列表项选择器」，其余字段选择器可选（留空
+    按链接文本与条目内首个链接兜底）。URL 可含 ``{query}`` 也可为静态列表页；
+    固定仅用于情报搜索，安全校验 / 去重 / 写盘复用 ``add_source``。
+    """
+    clean_name = str(name or "").strip()
+    clean_url = str(url or "").strip()
+    clean_item = str(item or "").strip()
+    if not clean_name or not clean_url or not clean_item:
+        return False
+    extra = {
+        "css_item": clean_item,
+        "css_title": str(title or "").strip(),
+        "css_link": str(link or "").strip(),
+        "css_summary": str(summary or "").strip(),
+        "css_date": str(date or "").strip(),
+    }
+    return add_source("web", clean_name, clean_url, "custom",
+                      fetch_type=CSS_LIST_FETCH_TYPE,
+                      purposes=[PURPOSE_SEARCH], extra_fields=extra)
+
+
 def remove_source(source_id: str) -> bool:
     """
     删除数据源
@@ -541,7 +570,8 @@ def _proxy_reachable(proxy_url: str, timeout: float = 1.2) -> bool:
 
 
 def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 10,
-                json_cfg: Optional[Dict] = None) -> Dict:
+                json_cfg: Optional[Dict] = None,
+                css_cfg: Optional[Dict] = None) -> Dict:
     """
     测试数据源是否可用（与采集链路同款网络策略）
 
@@ -553,6 +583,7 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
         fetch_type: 抓取方式 (rss / web_engine / json_api / site_scoped)
         timeout: 超时时间(秒)
         json_cfg: json_api 源的字段映射（json_items 等），用于验证结果数组可解析
+        css_cfg: css_list 源的字段映射（css_item 等），用于验证选择器能命中条目
 
     Returns:
         dict: {"success": bool, "latency_ms": int, "message": str}
@@ -662,6 +693,28 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
                                 "message": (f"JSON 结果数组路径未匹配到数组: {_ip}"
                                             if _ip else "响应 JSON 不是数组，请填写结果数组路径")}
                     msg = f"JSON 接口可用（{len(items)} 条，{elapsed}ms）"
+                    if proxy_note:
+                        msg += f"；{proxy_note}，本次直连"
+                    return {"success": True, "latency_ms": elapsed, "message": msg}
+            elif fetch_type == CSS_LIST_FETCH_TYPE:
+                if resp.status_code == 200:
+                    cfg = css_cfg if isinstance(css_cfg, dict) else {}
+                    item_sel = str(cfg.get("css_item") or "").strip()
+                    if not item_sel:
+                        return {"success": False, "latency_ms": elapsed,
+                                "message": "未填写列表项选择器"}
+                    got = extract_css_items(
+                        getattr(resp, "text", "") or "", probe_url,
+                        item=item_sel,
+                        title=str(cfg.get("css_title") or ""),
+                        link=str(cfg.get("css_link") or ""),
+                        summary=str(cfg.get("css_summary") or ""),
+                        date=str(cfg.get("css_date") or ""),
+                        max_items=5)
+                    if not got:
+                        return {"success": False, "latency_ms": elapsed,
+                                "message": f"CSS 选择器未命中任何条目: {item_sel}"}
+                    msg = f"网页列表可用（{len(got)} 条，{elapsed}ms）"
                     if proxy_note:
                         msg += f"；{proxy_note}，本次直连"
                     return {"success": True, "latency_ms": elapsed, "message": msg}

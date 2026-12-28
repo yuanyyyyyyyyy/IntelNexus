@@ -797,6 +797,24 @@ def _invalidate_source_caches() -> None:
         pass
 
 
+def _preview_user_source(cfg: dict, query: str = "") -> dict:
+    """试抓预览包装（薄封装，便于测试打桩）。"""
+    try:
+        from intelnexus.config.source_preview import preview_source
+        return preview_source(cfg, query=query, max_items=3)
+    except Exception as e:
+        return {"success": False, "message": f"试抓失败: {type(e).__name__}", "items": []}
+
+
+def _detect_css_selectors(url: str, query: str = "") -> dict:
+    """CSS 列表选择器自动探测包装（薄封装，便于测试打桩）。"""
+    try:
+        from intelnexus.config.source_preview import detect_css_candidates
+        return detect_css_candidates(url, query=query)
+    except Exception as e:
+        return {"success": False, "message": f"探测失败: {type(e).__name__}", "candidates": []}
+
+
 def _purpose_badge(purposes) -> str:
     """用途徽章文案：检索+简报 / 仅检索 / 仅简报。"""
     has_search = "search" in purposes
@@ -909,6 +927,7 @@ def render_data_sources_panel():
             get_text("source_type_rss"),
             get_text("source_type_web"),
             get_text("source_type_json_api"),
+            get_text("source_type_css_list"),
             get_text("source_type_site_scoped"),
             get_text("source_type_onion"),
         ]
@@ -920,11 +939,15 @@ def render_data_sources_panel():
         _is_onion = source_type == get_text("source_type_onion")
         _is_site_scoped = source_type == get_text("source_type_site_scoped")
         _is_json_api = source_type == get_text("source_type_json_api")
-        if _is_site_scoped or _is_json_api:
-            # 站内检索 / JSON 接口源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
+        _is_css_list = source_type == get_text("source_type_css_list")
+        _is_rss = source_type == get_text("source_type_rss")
+        if _is_site_scoped or _is_json_api or _is_css_list:
+            # 站内检索 / JSON 接口 / 网页列表源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
             _p_search, _p_brief = True, False
-            st.caption(get_text("source_json_purpose_note") if _is_json_api
-                       else get_text("source_site_scoped_purpose_note"))
+            st.caption(
+                get_text("source_json_purpose_note") if _is_json_api
+                else (get_text("source_css_purpose_note") if _is_css_list
+                      else get_text("source_site_scoped_purpose_note")))
             if _is_site_scoped:
                 try:
                     from intelnexus.config.search_settings import get_site_search_config
@@ -947,6 +970,7 @@ def render_data_sources_panel():
             get_text("source_type_rss"): get_text("source_url_ph_rss"),
             get_text("source_type_web"): get_text("source_url_ph_web"),
             get_text("source_type_json_api"): get_text("source_json_url_ph"),
+            get_text("source_type_css_list"): get_text("source_css_url_ph"),
             get_text("source_type_site_scoped"): get_text("source_domain_ph"),
             get_text("source_type_onion"): get_text("source_url_ph_onion"),
         }.get(source_type, "")
@@ -955,8 +979,17 @@ def render_data_sources_panel():
             _url_label = get_text("source_domain")
         elif _is_json_api:
             _url_label = get_text("source_json_url_template")
+        elif _is_css_list:
+            _url_label = get_text("source_css_url_label")
         source_url = st.text_input(
             _url_label, key="bf_source_url_input", placeholder=_url_ph)
+
+        # 试抓关键词：URL 模板里的 {query} 用它替换（站内域名源 / onion 不试抓）
+        _preview_query = get_text("source_preview_query_default")
+        if not (_is_site_scoped or _is_onion):
+            _preview_query = st.text_input(
+                get_text("source_preview_query"), value=_preview_query,
+                key="bf_source_preview_query") or get_text("source_preview_query_default")
 
         # JSON 接口字段映射：结果数组路径 + 每条结果的字段路径（点号嵌套）
         _json_items = _json_title = _json_url_field = ""
@@ -985,6 +1018,56 @@ def render_data_sources_panel():
                 get_text("source_json_token"), type="password",
                 key="bf_source_json_token",
                 placeholder=get_text("source_json_token_ph"))
+
+        # 网页列表 CSS 选择器：先自动探测（可选），再手填/使用候选
+        _css_item = _css_title = _css_link = _css_summary = _css_date = ""
+        _css_use_cand = False
+        if _is_css_list:
+            st.caption(get_text("source_css_hint"))
+            if st.button(get_text("source_css_detect_btn"), key="bf_detect_css_btn"):
+                if not source_url.strip():
+                    st.warning(get_text("fill_fields"))
+                else:
+                    st.session_state["bf_src_css_detect"] = _detect_css_selectors(
+                        source_url.strip(), _preview_query)
+            _css_det = st.session_state.get("bf_src_css_detect")
+            if isinstance(_css_det, dict) and not _css_det.get("success"):
+                st.error(str(_css_det.get("message") or ""))
+            _css_cands = (list(_css_det.get("candidates") or [])
+                          if isinstance(_css_det, dict) and _css_det.get("success") else [])
+            if _css_cands:
+                st.success(str(_css_det.get("message") or ""))
+                _css_ci = st.selectbox(
+                    get_text("source_css_candidate"),
+                    options=list(range(len(_css_cands))),
+                    format_func=lambda i: get_text("source_css_candidate_label").format(
+                        selector=_css_cands[i].get("selector", ""),
+                        count=_css_cands[i].get("count", 0)),
+                    key="bf_source_css_candidate")
+                _css_use_cand = st.checkbox(
+                    get_text("source_css_use_candidate"), value=True,
+                    key="bf_source_css_use_candidate")
+                if _css_use_cand:
+                    _cand = _css_cands[_css_ci]
+                    _css_item = str(_cand.get("selector") or "")
+                    _css_title = str(_cand.get("title_selector") or "")
+                    _css_link = str(_cand.get("link_selector") or "")
+            if not _css_use_cand:
+                _css_item = st.text_input(
+                    get_text("source_css_item"), key="bf_source_css_item",
+                    placeholder=get_text("source_css_item_ph"))
+                _css_c1, _css_c2 = st.columns(2)
+                with _css_c1:
+                    _css_title = st.text_input(
+                        get_text("source_css_title"), key="bf_source_css_title")
+                    _css_summary = st.text_input(
+                        get_text("source_css_summary"), key="bf_source_css_summary")
+                with _css_c2:
+                    _css_link = st.text_input(
+                        get_text("source_css_link"), key="bf_source_css_link",
+                        placeholder=get_text("source_css_link_ph"))
+                    _css_date = st.text_input(
+                        get_text("source_css_date"), key="bf_source_css_date")
 
         # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
         categories = _watch_category_options()
@@ -1043,6 +1126,55 @@ def render_data_sources_panel():
                     if _cookies:
                         _auth = {"type": "cookie", "cookies": _cookies}
 
+        # 试抓预览：可试抓类型先预览 3 条，成功且表单未改才允许保存（防填错白忙）
+        _preview_enabled = not (_is_site_scoped or _is_onion)
+        _pv_fp = repr((
+            source_type, source_url.strip(), _preview_query,
+            _json_items.strip(), _json_title.strip(), _json_url_field.strip(),
+            _json_summary.strip(), _json_date.strip(), _json_token.strip(),
+            _css_item.strip(), _css_title.strip(), _css_link.strip(),
+            _css_summary.strip(), _css_date.strip(),
+        ))
+        if _preview_enabled:
+            if st.button(get_text("source_preview_btn"), key="bf_preview_source_btn"):
+                _pv_cfg = {
+                    "name": source_name.strip() or "preview",
+                    "url": source_url.strip(),
+                    "fetch_type": ("rss" if _is_rss else
+                                   ("json_api" if _is_json_api else
+                                    ("css_list" if _is_css_list else "web_engine"))),
+                    "json_items": _json_items.strip(),
+                    "json_title": _json_title.strip(),
+                    "json_url": _json_url_field.strip(),
+                    "json_summary": _json_summary.strip(),
+                    "json_date": _json_date.strip(),
+                    "css_item": _css_item.strip(),
+                    "css_title": _css_title.strip(),
+                    "css_link": _css_link.strip(),
+                    "css_summary": _css_summary.strip(),
+                    "css_date": _css_date.strip(),
+                }
+                if _is_json_api and _json_token.strip():
+                    _pv_cfg["json_token"] = _json_token.strip()
+                _pv_res = _preview_user_source(_pv_cfg, _preview_query)
+                st.session_state["bf_src_preview"] = {**_pv_res, "fp": _pv_fp}
+            _saved_pv = st.session_state.get("bf_src_preview")
+            if isinstance(_saved_pv, dict) and _saved_pv.get("fp") == _pv_fp:
+                if _saved_pv.get("success"):
+                    _pv_items = _saved_pv.get("items") or []
+                    st.success(get_text("source_preview_ok").format(count=len(_pv_items)))
+                    for _idx, _it in enumerate(_pv_items, 1):
+                        st.markdown(
+                            f"{_idx}. **{html.escape(str(_it.get('title', '')))}**  \n"
+                            f"   {html.escape(str(_it.get('url', '')))}")
+                else:
+                    st.error(str(_saved_pv.get("message") or get_text("source_preview_failed")))
+
+        def _preview_passed() -> bool:
+            _pv = st.session_state.get("bf_src_preview")
+            return (isinstance(_pv, dict) and _pv.get("fp") == _pv_fp
+                    and bool(_pv.get("success")))
+
         if st.button(get_text("add_source"), key="bf_add_source_btn"):
             source_name, source_url = source_name.strip(), source_url.strip()
             _purposes = []
@@ -1090,6 +1222,8 @@ def render_data_sources_panel():
                         _url_ok, _url_reason = True, ""
                     if not _url_ok:
                         st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif not _preview_passed():
+                        st.error(get_text("source_preview_required"))
                     elif add_json_source(
                             source_name, source_url, items=_json_items,
                             title=_json_title, url_field=_json_url_field,
@@ -1099,6 +1233,29 @@ def render_data_sources_panel():
                         _flash_then_rerun(get_text("source_added"))
                     else:
                         st.error(get_text("source_json_add_failed"))
+            elif _is_css_list:
+                # 网页列表源：页面地址 + 列表项选择器（其余字段选择器可选）
+                from intelnexus.config.sources import add_css_source
+                if not _css_item.strip():
+                    st.error(get_text("source_css_invalid"))
+                else:
+                    try:
+                        from intelnexus.core.security.url_guard import validate_external_url
+                        _url_ok, _url_reason = validate_external_url(source_url)
+                    except Exception:
+                        _url_ok, _url_reason = True, ""
+                    if not _url_ok:
+                        st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif not _preview_passed():
+                        st.error(get_text("source_preview_required"))
+                    elif add_css_source(
+                            source_name, source_url, item=_css_item,
+                            title=_css_title, link=_css_link,
+                            summary=_css_summary, date=_css_date):
+                        _invalidate_source_caches()
+                        _flash_then_rerun(get_text("source_added"))
+                    else:
+                        st.error(get_text("source_css_add_failed"))
             else:
                 _ft = (
                     "rss" if source_type == get_text("source_type_rss")
@@ -1118,6 +1275,8 @@ def render_data_sources_panel():
                         _url_ok, _url_reason = True, ""
                     if not _url_ok:
                         st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif _preview_enabled and not _preview_passed():
+                        st.error(get_text("source_preview_required"))
                     elif add_source(_stype, source_name, source_url,
                                     source_category or "custom", fetch_type=_ft,
                                     purposes=_purposes, requires_proxy=_requires_proxy,
@@ -1163,6 +1322,62 @@ def render_data_sources_panel():
                     st.success(message)
         elif opml_file is not None and not _cats_now:
             st.info(get_text("no_watch_categories"))
+
+    # 分享码与模板库：模板一键加源、自定义源生成/粘贴分享码（凭证不入码）
+    with st.expander(get_text("source_share_title")):
+        st.caption(get_text("source_share_hint"))
+        try:
+            from intelnexus.config import source_share as _share
+        except Exception:
+            _share = None
+        _tpls = _share.list_templates() if _share is not None else []
+        if _tpls:
+            _tpl_i = st.selectbox(
+                get_text("source_share_pick_template"),
+                options=list(range(len(_tpls))),
+                format_func=lambda i: _tpls[i]["label"],
+                key="bf_share_template_pick")
+            if _tpls[_tpl_i].get("note"):
+                st.caption(_tpls[_tpl_i]["note"])
+            if st.button(get_text("source_share_add_template_btn"),
+                         key="bf_share_template_add"):
+                if _share.add_shared_source(_tpls[_tpl_i]["payload"]):
+                    _invalidate_source_caches()
+                    _flash_then_rerun(get_text("source_added"))
+                else:
+                    st.error(get_text("source_share_template_failed"))
+        _custom_sources = [s for s, _ in _entries]
+        if _custom_sources and _share is not None:
+            _sh_i = st.selectbox(
+                get_text("source_share_pick_source"),
+                options=list(range(len(_custom_sources))),
+                format_func=lambda i: str(_custom_sources[i].get("name", "")),
+                key="bf_share_src_pick")
+            if st.button(get_text("source_share_generate_btn"),
+                         key="bf_share_generate_btn"):
+                try:
+                    st.session_state["bf_share_generated"] = _share.encode_source_share(
+                        _custom_sources[_sh_i])
+                except Exception:
+                    st.session_state["bf_share_generated"] = ""
+            _gen_code = st.session_state.get("bf_share_generated")
+            if _gen_code:
+                st.caption(get_text("source_share_code_label"))
+                st.code(_gen_code, language=None)
+        _share_in = st.text_area(
+            get_text("source_share_import_label"), key="bf_share_import_code",
+            placeholder=get_text("source_share_code_ph"), height=68)
+        if st.button(get_text("source_share_import_btn"), key="bf_share_import_btn"):
+            if _share is None or not str(_share_in or "").strip():
+                st.warning(get_text("fill_fields"))
+            else:
+                _imp_ok, _imp_msg = _share.import_share_code(_share_in)
+                if _imp_ok:
+                    _invalidate_source_caches()
+                    _flash_then_rerun(
+                        get_text("source_share_imported").format(name=_imp_msg))
+                else:
+                    st.error(get_text("source_share_import_failed").format(reason=_imp_msg))
 
     # 内置检索通道（代码注册）与自定义源并入同一张列表：用户视角的「数据源」就是
     # 自己加的 + 系统自带的检索通道；拆成两处会出现「筛参与检索 0 行、侧边栏却 12 行」
@@ -1251,7 +1466,12 @@ def render_data_sources_panel():
                     with st.spinner(get_text("testing")):
                         for _bs in _filtered_src:
                             _ft = _bs.get("fetch_type", "web_engine")
-                            _br = test_source(_bs["url"], _ft, timeout=8)
+                            if _ft == "json_api":
+                                _br = test_source(_bs["url"], _ft, timeout=8, json_cfg=_bs)
+                            elif _ft == "css_list":
+                                _br = test_source(_bs["url"], _ft, timeout=8, css_cfg=_bs)
+                            else:
+                                _br = test_source(_bs["url"], _ft, timeout=8)
                             _rows.append({
                                 "name": _bs.get("name", ""),
                                 "success": bool(_br.get("success")),
@@ -1390,6 +1610,7 @@ def render_data_sources_panel():
                         "rss": "RSS",
                         "onion": get_text("source_type_onion"),
                         "json_api": get_text("source_type_json_api"),
+                        "css_list": get_text("source_type_css_list"),
                         "site_scoped": get_text("source_type_site_scoped"),
                     }.get(_ft_now, get_text("source_type_web"))
                     _cat_label = categories.get(source.get("category", ""), source.get("category", "—"))
@@ -1411,6 +1632,9 @@ def render_data_sources_panel():
                             if fetch_type == "json_api":
                                 _test_result = test_source(
                                     source['url'], fetch_type, json_cfg=source)
+                            elif fetch_type == "css_list":
+                                _test_result = test_source(
+                                    source['url'], fetch_type, css_cfg=source)
                             else:
                                 _test_result = test_source(source['url'], fetch_type)
                             try:
@@ -1463,8 +1687,10 @@ def render_data_sources_panel():
                         edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
                         _edit_scoped = source.get("fetch_type") == "site_scoped"
                         _edit_json = source.get("fetch_type") == "json_api"
+                        _edit_css = source.get("fetch_type") == "css_list"
                         _je_items = _je_title = _je_url_field = ""
                         _je_summary = _je_date = _je_token = ""
+                        _ce_item = _ce_title = _ce_link = _ce_summary = _ce_date = ""
                         if _edit_scoped:
                             edit_url = st.text_input(
                                 get_text("source_domain"),
@@ -1511,6 +1737,38 @@ def render_data_sources_panel():
                                 placeholder=get_text("source_json_token_keep"))
                             edit_search, edit_brief = True, False
                             st.caption(get_text("source_json_purpose_note"))
+                        elif _edit_css:
+                            edit_url = st.text_input(
+                                get_text("source_css_url_label"),
+                                value=source['url'],
+                                key=f"bf_edit_url_{source['id']}")
+                            st.caption(get_text("source_css_hint"))
+                            _ce_item = st.text_input(
+                                get_text("source_css_item"),
+                                value=source.get("css_item", ""),
+                                key=f"bf_edit_css_item_{source['id']}",
+                                placeholder=get_text("source_css_item_ph"))
+                            _ce_c1, _ce_c2 = st.columns(2)
+                            with _ce_c1:
+                                _ce_title = st.text_input(
+                                    get_text("source_css_title"),
+                                    value=source.get("css_title", ""),
+                                    key=f"bf_edit_css_title_{source['id']}")
+                                _ce_summary = st.text_input(
+                                    get_text("source_css_summary"),
+                                    value=source.get("css_summary", ""),
+                                    key=f"bf_edit_css_summary_{source['id']}")
+                            with _ce_c2:
+                                _ce_link = st.text_input(
+                                    get_text("source_css_link"),
+                                    value=source.get("css_link", ""),
+                                    key=f"bf_edit_css_link_{source['id']}")
+                                _ce_date = st.text_input(
+                                    get_text("source_css_date"),
+                                    value=source.get("css_date", ""),
+                                    key=f"bf_edit_css_date_{source['id']}")
+                            edit_search, edit_brief = True, False
+                            st.caption(get_text("source_css_purpose_note"))
                         else:
                             edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
                             _ec1, _ec2 = st.columns(2)
@@ -1564,6 +1822,8 @@ def render_data_sources_panel():
                                     _save_err = ("error", get_text("source_json_query_required"))
                                 elif _edit_json and not _je_url_field.strip():
                                     _save_err = ("error", get_text("source_json_invalid"))
+                                elif _edit_css and not _ce_item.strip():
+                                    _save_err = ("error", get_text("source_css_invalid"))
                                 elif _edit_scoped:
                                     # 站内检索域名源：域名归一 + 用途固定为检索
                                     from intelnexus.config.sources import normalize_site_domain
@@ -1599,6 +1859,24 @@ def render_data_sources_panel():
                                         st.rerun()
                                     else:
                                         _save_err = ("error", get_text("source_json_add_failed"))
+                                elif _edit_css:
+                                    # 网页列表源：选择器随编辑更新，用途固定为检索
+                                    _cupd = {
+                                        "name": name, "url": url,
+                                        "category": "custom",
+                                        "purposes": [PURPOSE_SEARCH],
+                                        "css_item": _ce_item.strip(),
+                                        "css_title": _ce_title.strip(),
+                                        "css_link": _ce_link.strip(),
+                                        "css_summary": _ce_summary.strip(),
+                                        "css_date": _ce_date.strip(),
+                                    }
+                                    if update_source(source['id'], _cupd):
+                                        _invalidate_source_caches()
+                                        st.session_state[f"editing_source_{source['id']}"] = False
+                                        st.rerun()
+                                    else:
+                                        _save_err = ("error", get_text("source_css_add_failed"))
                                 # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
                                 elif update_source(source['id'], {
                                         "name": name, "url": url,

@@ -2,10 +2,11 @@
 用户自定义搜索源
 ================
 由 data/sources.json（custom_sources 段，由 intel-briefing/src/config/sources.py 管理）
-驱动的统一搜索源。支持四种抓取方式：
+驱动的统一搜索源。支持五种抓取方式：
   - rss        : RSS/Atom feed（支持 {query} 模板）
   - web_engine : 通用网页搜索 URL 模板（含 {query}）
   - json_api   : 开放 JSON 接口（URL 模板 + 结果数组路径 + 字段路径）
+  - css_list   : 网页列表页（CSS 选择器抽取条目，URL 可含 {query} 也可为静态页）
   - onion      : .onion 站点搜索（走 Tor 代理，支持 basic/cookie 认证）
 
 设计：UserSource 不负责持久化读写，registry 从 sources.py 读配置后构造实例，
@@ -19,6 +20,7 @@ from urllib.parse import quote, urljoin
 
 from bs4 import BeautifulSoup
 
+from intelnexus.core.html_list import extract_css_items
 from intelnexus.core.json_path import extract_json_items, resolve_json_path
 from intelnexus.core.logger import get_logger
 from intelnexus.core.net import make_session  # 批次F3：统一 HTTP 出口层
@@ -73,6 +75,8 @@ class UserSource(BaseSearchSource):
                 raw = self._fetch_web_engine(query, max_results)
             elif self.fetch_type == "json_api":
                 raw = self._fetch_json_api(query, max_results)
+            elif self.fetch_type == "css_list":
+                raw = self._fetch_css_list(query, max_results)
             elif self.fetch_type == "onion":
                 raw = self._fetch_onion(query, max_results)
             else:
@@ -231,6 +235,94 @@ class UserSource(BaseSearchSource):
             if len(results) >= max_results:
                 break
         return results
+
+    # ------------------------------------------------------------------
+    # 网页列表（CSS 选择器抽取条目）
+    # ------------------------------------------------------------------
+    def _build_css_extract_kwargs(self) -> Dict:
+        return {
+            "item": str(self.config.get("css_item") or "").strip(),
+            "title": str(self.config.get("css_title") or "").strip(),
+            "link": str(self.config.get("css_link") or "").strip(),
+            "summary": str(self.config.get("css_summary") or "").strip(),
+            "date": str(self.config.get("css_date") or "").strip(),
+        }
+
+    def _fetch_css_list(self, query, max_results: int) -> List[Dict]:
+        template = str(self.url or "")
+        kw = self._build_css_extract_kwargs()
+        if not kw["item"]:
+            self.last_error = "css_list: 未填写列表项选择器"
+            return []
+        if "{query}" in template:
+            url = template.replace("{query}", quote(str(query), safe=""))
+        else:
+            # 静态列表页：每次检索抓同一页，由外层黑名单 + 相关性过滤收口
+            url = template
+        headers = {"User-Agent": random.choice(USER_AGENTS)}
+        resp = get_session(self.get_proxies()).get(url, headers=headers, timeout=JSON_API_TIMEOUT)
+        if resp.status_code != 200:
+            self.last_error = f"css_list: HTTP {resp.status_code}"
+            return []
+        items = extract_css_items(
+            getattr(resp, "text", "") or "", url, max_items=max(1, max_results) * 2, **kw)
+        for it in items:
+            it.setdefault("source", self.name)
+        return items
+
+    # ------------------------------------------------------------------
+    # 试抓预览（向导用）：不过滤，直接返回前几条原始抓取结果
+    # ------------------------------------------------------------------
+    def preview(self, query: str = "", max_items: int = 3) -> Dict:
+        """试抓预览：不经过黑名单 / 相关性过滤，供「添加数据源」向导确认配置有效。
+
+        Returns:
+            ``{"success": bool, "message": str,
+            "items": [{"title", "url", "description"}]}``
+        """
+        if not self.url:
+            return {"success": False, "message": "缺少 URL", "items": []}
+        q = str(query or "").strip() or "test"
+        limit = max(1, int(max_items or 3))
+        self.last_error = None
+        if self.fetch_type in ("site_scoped", "onion"):
+            return {"success": False, "message": f"{self.fetch_type} 源不支持试抓", "items": []}
+        try:
+            if self.fetch_type == "rss":
+                raw = self._fetch_rss(q, limit)
+            elif self.fetch_type == "web_engine":
+                if "{query}" not in self.url:
+                    return {"success": False,
+                            "message": "URL 模板缺少 {query} 占位符", "items": []}
+                raw = self._fetch_web_engine(q, limit)
+            elif self.fetch_type == "json_api":
+                raw = self._fetch_json_api(q, limit)
+            elif self.fetch_type == "css_list":
+                raw = self._fetch_css_list(q, limit)
+            else:
+                return {"success": False, "message": f"未知抓取类型: {self.fetch_type}", "items": []}
+        except Exception as e:
+            return {"success": False, "message": f"抓取失败: {type(e).__name__}: {e}"[:200],
+                    "items": []}
+
+        if not raw and self.last_error:
+            return {"success": False, "message": self.last_error[:200], "items": []}
+        items = []
+        for r in raw:
+            link = str(r.get("url") or r.get("link") or "").strip()
+            if not link:
+                continue
+            items.append({
+                "title": str(r.get("title") or link)[:150],
+                "url": link,
+                "description": str(r.get("description") or "")[:120],
+            })
+            if len(items) >= limit:
+                break
+        if not items:
+            return {"success": False,
+                    "message": "抓到 0 条结果：请检查 URL、字段路径或列表项选择器", "items": []}
+        return {"success": True, "message": f"抓取成功（{len(items)} 条）", "items": items}
 
     # ------------------------------------------------------------------
     # .onion 站点（走 Tor 代理 + 可选 basic/cookie 认证）

@@ -263,6 +263,23 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(briefing_runner, "get_model_choices", lambda: ["stub-model"])
     monkeypatch.setattr(model_setup_wizard, "get_model_choices", lambda: ["stub-model"])
     monkeypatch.setattr(analysis, "warm_up_models", lambda *a, **k: None)
+    # 试抓预览 / CSS 自动探测：默认桩成功（测试进程不发任何网络请求）
+    import intelnexus.ui.briefing_viewer as bv
+    monkeypatch.setattr(
+        bv, "_preview_user_source",
+        lambda cfg, query="": {
+            "success": True, "message": "抓取成功（3 条）",
+            "items": [{"title": f"样例 {i}", "url": f"https://example.com/{i}",
+                       "description": ""} for i in (1, 2, 3)],
+        })
+    monkeypatch.setattr(
+        bv, "_detect_css_selectors",
+        lambda url, query="": {
+            "success": True, "message": "探测到 1 个候选选择器",
+            "candidates": [{"selector": "article.item", "title_selector": "a",
+                            "link_selector": "a", "count": 4,
+                            "samples": [{"title": "样例", "url": "https://example.com/1"}]}],
+        })
     return stores
 
 
@@ -309,6 +326,11 @@ def _submit(at, key):
     """点击 st.form 内的 form_submit_button；提交值随本次点击一次性打包。"""
     at.form_submit_button(key=key).click().run()
     assert not at.exception, _exceptions(at)
+
+
+def _preview(at):
+    """点「试抓 3 条预览」（env 夹具已桩成功），满足保存前的试抓门禁。"""
+    _click(at, "bf_preview_source_btn")
 
 
 def _wait_for(pred, timeout=5.0):
@@ -444,6 +466,7 @@ class TestSourcesTab:
         at = _open("sources")
         at.text_input(key="bf_source_name_input").input("测试RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _preview(at)
         _click(at, "bf_add_source_btn")
         data = env.read(env.sources)
         # 表单默认只勾「参与情报搜索」→ 落 custom_sources（registry 只读这段），不归属关注点
@@ -467,6 +490,7 @@ class TestSourcesTab:
         at.selectbox(key="bf_source_category_selector").select(OTHER_CAT).run()
         at.text_input(key="bf_source_name_input").input("仅简报RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _preview(at)
         _click(at, "bf_add_source_btn")
         data = env.read(env.sources)
         assert data["custom_sources"] == []
@@ -486,6 +510,7 @@ class TestSourcesTab:
         assert _alert(at, "error", T("source_category_required"))
         assert env.all_sources() == []
         at.selectbox(key="bf_source_category_selector").select(OTHER_CAT).run()
+        _preview(at)
         _click(at, "bf_add_source_btn")
         rec = env.read(env.sources)["custom_sources"][0]
         assert rec["category"] == OTHER_CAT
@@ -505,6 +530,7 @@ class TestSourcesTab:
         at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
         at.text_input(key="bf_source_name_input").input("门户")
         at.text_input(key="bf_source_url_input").input("https://example.com/search?q={query}")
+        _preview(at)
         _click(at, "bf_add_source_btn")
         data = env.read(env.sources)
         assert data["subscription_sources"] == []
@@ -518,6 +544,7 @@ class TestSourcesTab:
         at = _open("sources")
         at.text_input(key="bf_source_name_input").input("重复")
         at.text_input(key="bf_source_url_input").input("https://EXAMPLE.com/feed.xml/")
+        _preview(at)
         _click(at, "bf_add_source_btn")
         assert _alert(at, "error", T("source_add_failed"))
         assert [s["name"] for s in env.all_sources()] == ["已有"]
@@ -570,6 +597,7 @@ class TestSourcesTab:
         at.text_input(key="bf_source_json_url_field").input("link")
         at.text_input(key="bf_source_json_summary").input("summary")
         at.text_input(key="bf_source_json_date").input("published_at")
+        _preview(at)
         _click(at, "bf_add_source_btn")
         assert not at.exception, _exceptions(at)
         rec = env.read(env.sources)["custom_sources"][0]
@@ -598,6 +626,59 @@ class TestSourcesTab:
         _click(at, "bf_add_source_btn")
         assert _alert(at, "error", T("source_json_query_required"))
         assert env.all_sources() == []
+
+    def test_add_requires_preview_before_save(self, env):
+        """必过试抓才保存：只填表单不点预览，保存被拒。"""
+        at = _open("sources")
+        at.text_input(key="bf_source_name_input").input("未预览")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_preview_required"))
+        assert env.all_sources() == []
+
+    def test_add_css_list_source_with_detect_and_preview(self, env):
+        """CSS 列表源：自动探测 → 使用候选 → 试抓预览 → 保存落库。"""
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_css_list")).run()
+        at.text_input(key="bf_source_name_input").input("新闻列表")
+        at.text_input(key="bf_source_url_input").input("https://example.com/list")
+        _click(at, "bf_detect_css_btn")
+        assert _has(at.checkbox, "bf_source_css_use_candidate")
+        _preview(at)
+        _click(at, "bf_add_source_btn")
+        rec = env.read(env.sources)["custom_sources"][0]
+        assert rec["name"] == "新闻列表"
+        assert rec["fetch_type"] == "css_list"
+        assert rec["css_item"] == "article.item"
+        assert rec["purposes"] == ["search"]
+        assert T("source_type_css_list") in _text(at)
+        assert not _has(at.checkbox, "bf_source_purpose_briefing")
+
+    def test_share_template_add(self, env):
+        """模板库一键加源：选模板 → 添加 → 落库并刷新列表。"""
+        at = _open("sources")
+        at.selectbox(key="bf_share_template_pick").select(2).run()   # GitHub 仓库搜索
+        _click(at, "bf_share_template_add")
+        recs = env.read(env.sources)["custom_sources"]
+        assert len(recs) == 1
+        assert recs[0]["fetch_type"] == "json_api"
+        assert recs[0]["json_items"] == "items"
+        assert "**GitHub 仓库**" in _text(at)
+
+    def test_share_code_import(self, env):
+        """粘贴分享码导入：新源立刻出现在列表。"""
+        from intelnexus.config.source_share import encode_source_share
+        code = encode_source_share({
+            "name": "导入列表", "fetch_type": "css_list",
+            "url": "https://example.com/list", "css_item": "article.item"})
+        at = _open("sources")
+        at.text_area(key="bf_share_import_code").input(code)
+        _click(at, "bf_share_import_btn")
+        recs = env.read(env.sources)["custom_sources"]
+        assert len(recs) == 1
+        assert recs[0]["name"] == "导入列表"
+        assert recs[0]["fetch_type"] == "css_list"
+        assert "**导入列表**" in _text(at)
 
     def test_search_filters_by_name_and_url(self, env):
         env.seed_sources(
@@ -791,6 +872,7 @@ class TestSourcesTab:
         at = _open("sources")
         at.text_input(key="bf_source_name_input").input("测试RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _preview(at)
         _click(at, "bf_add_source_btn")
         assert _alert(at, "success", T("source_added"))
         assert "**测试RSS**" in _text(at)          # 列表已刷新

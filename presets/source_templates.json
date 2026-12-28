@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "templates": [
+    {
+      "key": "google_news_rss",
+      "label": "Google 新闻（RSS 搜索）",
+      "note": "按关键词搜 Google 新闻的 RSS 源；需能访问 news.google.com",
+      "source": {
+        "name": "Google 新闻",
+        "fetch_type": "rss",
+        "url": "https://news.google.com/rss/search?q={query}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+      }
+    },
+    {
+      "key": "hackernews_algolia",
+      "label": "Hacker News（Algolia 接口）",
+      "note": "开放 JSON 接口，无需 Key；返回帖子标题、链接与发布时间",
+      "source": {
+        "name": "Hacker News",
+        "fetch_type": "json_api",
+        "url": "https://hn.algolia.com/api/v1/search?query={query}",
+        "json_items": "hits",
+        "json_title": "title",
+        "json_url": "url",
+        "json_summary": "story_text",
+        "json_date": "created_at"
+      }
+    },
+    {
+      "key": "github_repos",
+      "label": "GitHub 仓库搜索（JSON 接口）",
+      "note": "检索 GitHub 仓库；未登录有较严的调用频率限制",
+      "source": {
+        "name": "GitHub 仓库",
+        "fetch_type": "json_api",
+        "url": "https://api.github.com/search/repositories?q={query}",
+        "json_items": "items",
+        "json_title": "full_name",
+        "json_url": "html_url",
+        "json_summary": "description",
+        "json_date": "updated_at"
+      }
+    },
+    {
+      "key": "zhihu_site",
+      "label": "知乎（站内检索）",
+      "note": "经已配置的站内检索服务限定在 zhihu.com 内搜索；需先在「搜索服务设置」填好 Key",
+      "source": {
+        "name": "知乎",
+        "fetch_type": "site_scoped",
+        "site_domain": "zhihu.com"
+      }
+    }
+  ]
+}
