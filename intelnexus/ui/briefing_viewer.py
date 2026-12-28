@@ -49,7 +49,8 @@ def _render_scheduler_status_banner() -> None:
 
     状态判定（按优先级）：
     - 调度器未运行（--no-scheduler 或 CLI 模式）→ info 提示
-    - 运行中但无任务（无启用的订阅者）→ warning
+    - 运行中但无任务，且有订阅者全部停用定时 → warning 点名「已停用」及启用指引
+    - 运行中但无任务，且没有任何订阅者 → warning 引导添加订阅者
     - 运行中且有任务 → success + 下次推送时间；SMTP 未配置时附加警告
     """
     try:
@@ -69,7 +70,19 @@ def _render_scheduler_status_banner() -> None:
         pass
 
     if not jobs:
-        st.warning(get_text("sched_no_jobs"))
+        # 无任务分两种：根本没订阅者 vs 有订阅者但定时推送被停用。
+        # 后者必须点名原因与恢复入口，否则用户看着卡片以为任务在跑（审计 2026-12-28）。
+        try:
+            from intelnexus.config.subscriptions import get_all_subscribers
+            subs = get_all_subscribers() or []
+        except Exception:
+            subs = []
+        enabled_count = sum(
+            1 for s in subs if (s.get("schedule") or {}).get("enabled"))
+        if subs and enabled_count == 0:
+            st.warning(get_text("sched_all_disabled").format(count=len(subs)))
+        else:
+            st.warning(get_text("sched_no_jobs"))
         return
 
     next_runs = sorted(j.next_run_time for j in jobs)
@@ -922,6 +935,58 @@ def render_data_sources_panel():
         return
 
     with st.expander(get_text("add_data_source")):
+        # 从示例填充（可选）：只预填下面的表单字段，不直接入库——仍须走试抓预览 → 保存
+        try:
+            from intelnexus.config.source_templates import list_templates as _list_tpls
+            _tpls = _list_tpls()
+        except Exception:
+            _tpls = []
+        if _tpls:
+            def _apply_template_pick():
+                try:
+                    _idx = int(st.session_state.get("bf_source_template_pick") or 0)
+                except (TypeError, ValueError):
+                    _idx = 0
+                if _idx <= 0 or _idx > len(_tpls):
+                    return
+                _pl = _tpls[_idx - 1]["payload"]
+                _ft = _pl.get("fetch_type", "web_engine")
+                _type_by_ft = {
+                    "rss": get_text("source_type_rss"),
+                    "web_engine": get_text("source_type_web"),
+                    "json_api": get_text("source_type_json_api"),
+                    "css_list": get_text("source_type_css_list"),
+                    "site_scoped": get_text("source_type_site_scoped"),
+                }
+                st.session_state["bf_source_name_input"] = _pl.get("name", "")
+                st.session_state["bf_source_type_selector"] = _type_by_ft.get(
+                    _ft, get_text("source_type_web"))
+                st.session_state["bf_source_url_input"] = (
+                    _pl.get("site_domain", "") if _ft == "site_scoped"
+                    else _pl.get("url", ""))
+                st.session_state["bf_source_json_items"] = _pl.get("json_items", "")
+                st.session_state["bf_source_json_title"] = _pl.get("json_title", "title")
+                st.session_state["bf_source_json_url_field"] = _pl.get("json_url", "url")
+                st.session_state["bf_source_json_summary"] = _pl.get("json_summary", "")
+                st.session_state["bf_source_json_date"] = _pl.get("json_date", "")
+                for _fk in ("css_item", "css_title", "css_link", "css_summary", "css_date"):
+                    st.session_state[f"bf_source_{_fk}"] = _pl.get(_fk, "")
+                # 预填内容变了，上一份试抓 / CSS 探测结果作废
+                st.session_state.pop("bf_src_preview", None)
+                st.session_state.pop("bf_src_css_detect", None)
+
+            st.selectbox(
+                get_text("source_template_pick"),
+                options=list(range(len(_tpls) + 1)),
+                format_func=lambda i: (get_text("source_template_placeholder")
+                                       if i == 0 else _tpls[i - 1]["label"]),
+                key="bf_source_template_pick",
+                on_change=_apply_template_pick,
+            )
+            _tp_i = st.session_state.get("bf_source_template_pick") or 0
+            if (isinstance(_tp_i, int) and 0 < _tp_i <= len(_tpls)
+                    and _tpls[_tp_i - 1].get("note")):
+                st.caption(_tpls[_tp_i - 1]["note"])
         source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
         _type_labels = [
             get_text("source_type_rss"),
@@ -1322,62 +1387,6 @@ def render_data_sources_panel():
                     st.success(message)
         elif opml_file is not None and not _cats_now:
             st.info(get_text("no_watch_categories"))
-
-    # 分享码与模板库：模板一键加源、自定义源生成/粘贴分享码（凭证不入码）
-    with st.expander(get_text("source_share_title")):
-        st.caption(get_text("source_share_hint"))
-        try:
-            from intelnexus.config import source_share as _share
-        except Exception:
-            _share = None
-        _tpls = _share.list_templates() if _share is not None else []
-        if _tpls:
-            _tpl_i = st.selectbox(
-                get_text("source_share_pick_template"),
-                options=list(range(len(_tpls))),
-                format_func=lambda i: _tpls[i]["label"],
-                key="bf_share_template_pick")
-            if _tpls[_tpl_i].get("note"):
-                st.caption(_tpls[_tpl_i]["note"])
-            if st.button(get_text("source_share_add_template_btn"),
-                         key="bf_share_template_add"):
-                if _share.add_shared_source(_tpls[_tpl_i]["payload"]):
-                    _invalidate_source_caches()
-                    _flash_then_rerun(get_text("source_added"))
-                else:
-                    st.error(get_text("source_share_template_failed"))
-        _custom_sources = [s for s, _ in _entries]
-        if _custom_sources and _share is not None:
-            _sh_i = st.selectbox(
-                get_text("source_share_pick_source"),
-                options=list(range(len(_custom_sources))),
-                format_func=lambda i: str(_custom_sources[i].get("name", "")),
-                key="bf_share_src_pick")
-            if st.button(get_text("source_share_generate_btn"),
-                         key="bf_share_generate_btn"):
-                try:
-                    st.session_state["bf_share_generated"] = _share.encode_source_share(
-                        _custom_sources[_sh_i])
-                except Exception:
-                    st.session_state["bf_share_generated"] = ""
-            _gen_code = st.session_state.get("bf_share_generated")
-            if _gen_code:
-                st.caption(get_text("source_share_code_label"))
-                st.code(_gen_code, language=None)
-        _share_in = st.text_area(
-            get_text("source_share_import_label"), key="bf_share_import_code",
-            placeholder=get_text("source_share_code_ph"), height=68)
-        if st.button(get_text("source_share_import_btn"), key="bf_share_import_btn"):
-            if _share is None or not str(_share_in or "").strip():
-                st.warning(get_text("fill_fields"))
-            else:
-                _imp_ok, _imp_msg = _share.import_share_code(_share_in)
-                if _imp_ok:
-                    _invalidate_source_caches()
-                    _flash_then_rerun(
-                        get_text("source_share_imported").format(name=_imp_msg))
-                else:
-                    st.error(get_text("source_share_import_failed").format(reason=_imp_msg))
 
     # 内置检索通道（代码注册）与自定义源并入同一张列表：用户视角的「数据源」就是
     # 自己加的 + 系统自带的检索通道；拆成两处会出现「筛参与检索 0 行、侧边栏却 12 行」
@@ -2150,11 +2159,23 @@ def render_subscriptions_panel():
                 with st.container(key=f"bf_sub_card_{_sid}"):
                     _info_col, _act_col = st.columns([5, 4], vertical_alignment="center")
                     with _info_col:
-                        _dot_cls = ("active" if sub.get("schedule", {}).get("enabled")
-                                    else "error")
+                        _sub_enabled = bool((sub.get("schedule") or {}).get("enabled"))
+                        _dot_cls = "active" if _sub_enabled else "error"
+                        _status_txt = get_text(
+                            "sub_sched_enabled" if _sub_enabled else "sub_sched_disabled")
+                        # 红点必须带文字：无图例的红点会被当成装饰/告警，
+                        # 用户看不出「定时推送已停用」（审计 2026-12-28）
+                        _dot_html = (
+                            f"<span class='status-dot {_dot_cls}' title='{_status_txt}'></span>"
+                        )
+                        _off_html = (
+                            "" if _sub_enabled else
+                            f"<span class='bf-sub-off' style='color: var(--accent-red);"
+                            f" font-size: 0.85em;'>{_status_txt}</span>"
+                        )
                         st.markdown(
                             f"**{html.escape(str(sub.get('name', '')))}**　"
-                            f"<span class='status-dot {_dot_cls}'></span>",
+                            f"{_dot_html} {_off_html}",
                             unsafe_allow_html=True,
                         )
                         st.caption(get_primary_email(sub))
@@ -2204,6 +2225,7 @@ def render_subscriptions_panel():
                     with st.expander(get_text("view_details"), expanded=False,
                                      key=f"bf_sub_details_{_sid}"):
                         st.markdown(
+                            f"- {get_text('sub_sched_status')}: {_status_txt}\n"
                             f"- {get_text('push_channels')}: {', '.join(_active_channels) or '—'}\n"
                             f"- {get_text('schedule_settings')}: {_schedule.get('time', '—')} ({_schedule.get('timezone', '—')})\n"
                             f"- {get_text('watch_categories')}: {', '.join(_cat_names.get(c, c) for c in _cats) if _cats else '—'}"

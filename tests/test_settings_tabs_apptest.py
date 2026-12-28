@@ -654,31 +654,29 @@ class TestSourcesTab:
         assert T("source_type_css_list") in _text(at)
         assert not _has(at.checkbox, "bf_source_purpose_briefing")
 
-    def test_share_template_add(self, env):
-        """模板库一键加源：选模板 → 添加 → 落库并刷新列表。"""
+    def test_template_prefills_form_then_preview_and_save(self, env):
+        """示例模板只预填表单字段：不直接落库，仍要走试抓预览 → 添加。"""
         at = _open("sources")
-        at.selectbox(key="bf_share_template_pick").select(2).run()   # GitHub 仓库搜索
-        _click(at, "bf_share_template_add")
+        assert env.read(env.sources)["custom_sources"] == []
+        at.selectbox(key="bf_source_template_pick").select(3).run()   # GitHub 仓库搜索
+        assert not at.exception, _exceptions(at)
+        assert env.read(env.sources)["custom_sources"] == []
+        assert at.text_input(key="bf_source_name_input").value == "GitHub 仓库"
+        assert at.text_input(key="bf_source_url_input").value.startswith(
+            "https://api.github.com/search/repositories?q={query}")
+        assert at.selectbox(key="bf_source_type_selector").value == T("source_type_json_api")
+        assert at.text_input(key="bf_source_json_items").value == "items"
+        assert at.text_input(key="bf_source_json_url_field").value == "html_url"
+        # 未试抓直接保存 → 被门禁拦下，不落库
+        _click(at, "bf_add_source_btn")
+        assert env.read(env.sources)["custom_sources"] == []
+        _preview(at)
+        _click(at, "bf_add_source_btn")
         recs = env.read(env.sources)["custom_sources"]
         assert len(recs) == 1
         assert recs[0]["fetch_type"] == "json_api"
-        assert recs[0]["json_items"] == "items"
+        assert recs[0]["json_items"] == "items" and recs[0]["json_url"] == "html_url"
         assert "**GitHub 仓库**" in _text(at)
-
-    def test_share_code_import(self, env):
-        """粘贴分享码导入：新源立刻出现在列表。"""
-        from intelnexus.config.source_share import encode_source_share
-        code = encode_source_share({
-            "name": "导入列表", "fetch_type": "css_list",
-            "url": "https://example.com/list", "css_item": "article.item"})
-        at = _open("sources")
-        at.text_area(key="bf_share_import_code").input(code)
-        _click(at, "bf_share_import_btn")
-        recs = env.read(env.sources)["custom_sources"]
-        assert len(recs) == 1
-        assert recs[0]["name"] == "导入列表"
-        assert recs[0]["fetch_type"] == "css_list"
-        assert "**导入列表**" in _text(at)
 
     def test_search_filters_by_name_and_url(self, env):
         env.seed_sources(
@@ -948,6 +946,8 @@ def _banner(at):
     return {
         "info": _alert(at, "info", T("sched_off")),
         "no_jobs": _alert(at, "warning", T("sched_no_jobs")),
+        "all_disabled": [e.value for e in at.warning
+                         if e.value.startswith(T("sched_all_disabled").split("{")[0])],
         "on": [s for s in at.success if s.value.startswith(T("sched_on").split("{")[0])],
         "llm_degraded": _alert(at, "warning", T("sched_llm_degraded")),
         "smtp_missing": _alert(at, "warning", T("sched_smtp_missing")),
@@ -969,6 +969,20 @@ class TestSubscriptionsTab:
         sched(jobs=())
         banner = _banner(_open("subs"))
         assert banner["no_jobs"] and not banner["on"]
+
+    def test_banner_names_disabled_subscribers_instead_of_generic_no_jobs(self, sched, env):
+        """有订阅者但定时全部停用：横幅点名「已停用」并给恢复入口，不再只说无任务。"""
+        env.seed_subscribers(_subscriber("墨", "m@example.com", sid="sub_a", enabled=False))
+        sched(jobs=())
+        banner = _banner(_open("subs"))
+        assert banner["all_disabled"]
+        assert T("sched_all_disabled").format(count=1) in banner["all_disabled"][0]
+        assert not banner["no_jobs"]
+
+    def test_banner_keeps_add_hint_when_no_subscribers(self, sched):
+        sched(jobs=())
+        banner = _banner(_open("subs"))
+        assert banner["no_jobs"] and not banner["all_disabled"]
 
     def test_banner_shows_next_run_and_ready_model(self, sched, env):
         sched(jobs=_jobs())
@@ -1144,6 +1158,15 @@ class TestSubscriptionsTab:
         cyber_name = WATCH_CATEGORIES["cyber_vuln"]["name"]
         assert f"{T('watch_categories')}: {cyber_name}, " in text
         assert "status-dot error" in text  # schedule.enabled=False → 红/灰点
+        # 红点必须带文字 + 详情列出启用状态，避免「已停用」被误看成运行中
+        assert f"{T('sub_sched_status')}: {T('sub_sched_disabled')}" in text
+        assert "bf-sub-off" in text
+
+    def test_subscriber_card_marks_enabled_status_in_details(self, env):
+        env.seed_subscribers(_subscriber("张三", "zhang@example.com", sid="sub_on", enabled=True))
+        text = _text(_open("subs"))
+        assert f"{T('sub_sched_status')}: {T('sub_sched_enabled')}" in text
+        assert "bf-sub-off" not in text
 
     @pytest.fixture
     def one_sub(self, env):
