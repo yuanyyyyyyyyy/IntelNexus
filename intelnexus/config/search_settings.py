@@ -12,6 +12,7 @@ import os
 from typing import Dict
 
 from intelnexus.core.logger import get_logger
+from intelnexus.core.search.spec import discover_provider_specs
 from intelnexus.core.settings.file_lock import (
     read_for_update, safe_read_json, safe_write_json,
 )
@@ -24,27 +25,27 @@ SEARCH_SETTINGS_FILE = os.path.join(
     get_data_dir(), "search_settings.json"
 )
 
+#: 站内检索后端的凭证字段（从 providers/*.py 的 spec 推导，新增后端无需改这里）
+_PROVIDER_CRED_FIELDS = tuple(
+    field for spec in discover_provider_specs() for field in spec.fields
+)
+
 _DEFAULTS: Dict = {
     "news_api_key": "",
     # 站内定向检索后端（供小红书等 SiteScopedSource 使用）：
-    #   site_search_provider: auto（按 博查 > Brave > Google CSE 择一）
-    #                         | bocha | brave | google_cse
+    #   site_search_provider: auto（按 spec.priority 择一）| <provider id>
     "site_search_provider": "auto",
-    "bocha_api_key": "",
-    "google_cse_api_key": "",
-    "google_cse_id": "",
-    "brave_api_key": "",
 }
-
 # 环境变量 → 字段映射（兼容原 config.py 的 NEWS_API_KEY 命名）
 _ENV_MAP = {
     "news_api_key": "NEWS_API_KEY",
     "site_search_provider": "SITE_SEARCH_PROVIDER",
-    "bocha_api_key": "BOCHA_API_KEY",
-    "google_cse_api_key": "GOOGLE_CSE_API_KEY",
-    "google_cse_id": "GOOGLE_CSE_ID",
-    "brave_api_key": "BRAVE_API_KEY",
 }
+for _field in _PROVIDER_CRED_FIELDS:
+    _DEFAULTS[_field.key] = ""
+    if _field.env:
+        _ENV_MAP[_field.key] = _field.env
+del _field
 
 
 def get_search_settings() -> Dict:
@@ -114,17 +115,16 @@ def get_news_api_key() -> str:
 def get_site_search_config() -> Dict:
     """站内检索后端配置（供 ``core.search.sitesearch`` 工厂与 UI 使用）。
 
-    字段沿用设置文件的原始命名：``site_search_provider`` / ``bocha_api_key`` /
-    ``google_cse_api_key`` / ``google_cse_id`` / ``brave_api_key``。
+    字段由各 provider spec 的 ``CredField.key`` 推导：新增后端/字段自动出现，
+    无需回改本函数。
     """
     cfg = get_search_settings()
-    return {
+    out: Dict = {
         "site_search_provider": cfg.get("site_search_provider", "auto") or "auto",
-        "bocha_api_key": cfg.get("bocha_api_key", ""),
-        "google_cse_api_key": cfg.get("google_cse_api_key", ""),
-        "google_cse_id": cfg.get("google_cse_id", ""),
-        "brave_api_key": cfg.get("brave_api_key", ""),
     }
+    for field in _PROVIDER_CRED_FIELDS:
+        out[field.key] = cfg.get(field.key, "")
+    return out
 
 
 # ============================================================================
