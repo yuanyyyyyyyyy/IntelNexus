@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.news import get_news_results, LAST_NEWS_ERRORS, _LAST_NEWS_ERRORS_LOCK
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_NEWS
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 
 logger = get_logger(__name__)
 
@@ -40,3 +41,13 @@ class NewsSearchSource(BaseSearchSource):
                 summary = "; ".join(LAST_NEWS_ERRORS)
             self.last_error = summary[:200] if summary else None
         return self.normalize_results(raw)
+
+
+SOURCE = SourceSpec(
+    name="News",
+    label=LocalizedText("新闻(News/RSS)", "News/RSS"),
+    category=CATEGORY_NEWS,
+    order=20,
+    weight=1.0,
+    factory=lambda ctx: NewsSearchSource(api_key=ctx.news_api_key),
+)

@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_NEWS
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -110,3 +111,17 @@ class ArxivSource(BaseSearchSource):
             if keyword in query_lower:
                 return cat
         return "cs.AI"  # 默认 AI 分类
+
+
+SOURCE = SourceSpec(
+    name="arXiv",
+    label=LocalizedText("arXiv", "arXiv"),
+    category=CATEGORY_NEWS,
+    order=100,
+    weight=1.0,
+    toggle_key="ENABLE_ARXIV",
+    default_enabled=False,
+    en_only=True,
+    role="Community",
+    factory=lambda ctx: ArxivSource(),
+)

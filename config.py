@@ -59,7 +59,11 @@ NEWS_API_KEY = _get_secret("NEWS_API_KEY", "")
 if NEWS_API_KEY and NEWS_API_KEY.startswith("your_"):
     NEWS_API_KEY = ""
 
-# ========== 功能开关 ==========
+# ========== 功能开关（ENABLE_* 为兼容别名，已 deprecated） ==========
+# 权威开关状态在 intelnexus.config.search_settings.get_source_toggles()：
+# 默认值来自各数据源 core/search/sources/*.py 的 SOURCE spec，环境变量兜底，
+# data/search_settings.json 的 source_toggles 最优先。新代码请读 get_source_toggles()
+# 或 spec，不要再读这里的模块常量（保留仅为兼容尚未改造的调用方与旧测试）。
 ENABLE_DARKWEB = os.getenv("ENABLE_DARKWEB", "false").lower() == "true"
 TOR_PROXY_PORT = int(os.getenv("TOR_PROXY_PORT", "9150"))
 ENABLE_CREDIBILITY = os.getenv("ENABLE_CREDIBILITY", "true").lower() == "true"
@@ -95,12 +99,13 @@ ENABLE_HUGGINGFACE = os.getenv("ENABLE_HUGGINGFACE", "false").lower() == "true"
 # 抓取时用 trafilatura 提取正文主内容（去导航/广告/侧栏），失败自动降级整页文本
 ENABLE_MAIN_CONTENT_EXTRACTION = os.getenv("ENABLE_MAIN_CONTENT_EXTRACTION", "true").lower() == "true"
 
-# 搜索源开关覆盖钩子：UI「搜索服务设置」面板保存的开关（data/search_settings.json）
-# 优先于上面的环境变量默认值。导入失败（循环依赖防护）时保持 env 值不变。
+# 搜索源开关兼容别名覆盖：把 data/search_settings.json 里已保存的源开关值
+# 同步到上面的 ENABLE_* 全局变量（仅供尚未改造的旧调用方读取）。
+# 这里只做「读文件 + 赋值」，绝不调用 get_source_toggles()——那会触发数据源
+# 发现并提前导入暗网模块，使保存的 ENABLE_DARKWEB 在启动时被导入期默认值锁死。
 try:
-    from intelnexus.config.search_settings import get_source_toggles as _gst
-    _toggles = _gst()
-    for _k, _v in _toggles.items():
+    from intelnexus.config.search_settings import peek_saved_source_toggles as _pst
+    for _k, _v in _pst().items():
         globals()[_k] = bool(_v)
 except Exception:
     pass

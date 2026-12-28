@@ -259,8 +259,16 @@ def _patch_healthy(monkeypatch):
         "intelnexus.core.search.health.get_health_map", _fake_map)
 
 
+def _patch_toggle(monkeypatch, key, value):
+    """打桩源开关（开关权威来源是 search_settings.get_source_toggles，来自 spec）。"""
+    from intelnexus.config import search_settings
+    toggles = dict(search_settings.get_source_toggles())
+    toggles[key] = value
+    monkeypatch.setattr(search_settings, "get_source_toggles", lambda: dict(toggles))
+
+
 def test_xiaohongshu_source_registered_when_enabled(monkeypatch):
-    monkeypatch.setattr("intelnexus.core.search.registry.ENABLE_XIAOHONGSHU", True)
+    _patch_toggle(monkeypatch, "ENABLE_XIAOHONGSHU", True)
     reg = SearchSourceRegistry(news_api_key=None)
     names = {type(s).__name__ for s in reg.all_sources()}
     assert "XiaohongshuSource" in names
@@ -270,7 +278,7 @@ def test_xiaohongshu_source_registered_when_enabled(monkeypatch):
 
 
 def test_xiaohongshu_source_absent_when_disabled(monkeypatch):
-    monkeypatch.setattr("intelnexus.core.search.registry.ENABLE_XIAOHONGSHU", False)
+    _patch_toggle(monkeypatch, "ENABLE_XIAOHONGSHU", False)
     reg = SearchSourceRegistry(news_api_key=None)
     names = {type(s).__name__ for s in reg.all_sources()}
     assert "XiaohongshuSource" not in names

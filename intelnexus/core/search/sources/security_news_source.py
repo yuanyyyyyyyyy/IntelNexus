@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -99,3 +100,14 @@ class SecurityNewsSource(BaseSearchSource):
             logger.warning(f"SecurityNewsSource 检索失败: {e}")
             self.last_error = f"{type(e).__name__}: {e}"[:200]
             return []
+
+
+SOURCE = SourceSpec(
+    name="SecRSS",
+    label=LocalizedText("安全媒体(SecRSS)", "Security media (SecRSS)"),
+    category=CATEGORY_THREAT_INTEL,
+    order=40,
+    weight=1.2,
+    role="Secondary",
+    factory=lambda ctx: SecurityNewsSource(),
+)

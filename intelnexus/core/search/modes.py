@@ -75,3 +75,22 @@ def get_mode_categories(mode: str) -> List[str]:
 def get_mode_description(mode: str) -> str:
     """返回模式描述，未知回退到 all。"""
     return MODE_DESCRIPTIONS.get(mode, MODE_DESCRIPTIONS["all"])
+
+
+def assert_all_categories_covered() -> None:
+    """校验每个数据源 spec 的 category 至少被一个搜索模式覆盖。
+
+    防止新增数据源声明了一个新模式表没收录的类别（如 ``research``），
+    结果该源永远进不了任何模式、静默变孤儿。由测试与启动自检调用。
+    """
+    from intelnexus.core.search.spec import source_specs
+
+    covered = set()
+    for _, _, cats in SEARCH_MODES.values():
+        covered.update(cats)
+    covered.update(GENERAL_CATEGORIES)
+    orphans = sorted({s.category for s in source_specs()} - covered)
+    if orphans:
+        raise ValueError(
+            f"数据源 spec 使用了未被任何搜索模式覆盖的类别: {orphans}；"
+            "请在 modes.SEARCH_MODES 中为这些类别补一个模式路由")

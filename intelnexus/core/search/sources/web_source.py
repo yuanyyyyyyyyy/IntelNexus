@@ -9,6 +9,7 @@ from typing import Dict, List
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.web import get_web_results, LAST_WEB_ERRORS, _LAST_WEB_ERRORS_LOCK
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_WEB
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 
 logger = get_logger(__name__)
 
@@ -39,3 +40,13 @@ class WebSearchSource(BaseSearchSource):
                 summary = "; ".join(LAST_WEB_ERRORS)
             self.last_error = summary[:200] if summary else None
         return self.normalize_results(raw)
+
+
+SOURCE = SourceSpec(
+    name="Web",
+    label=LocalizedText("网页(Web)", "Web"),
+    category=CATEGORY_WEB,
+    order=10,
+    weight=1.0,
+    factory=lambda ctx: WebSearchSource(max_workers=ctx.web_threads),
+)

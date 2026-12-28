@@ -667,32 +667,35 @@ def _render_search_service_settings():
                         st.warning(get_text("site_search_trial_zero"))
 
         # ---- 搜索源开关（F: 源太少问题的 UI 入口）----
+        # 开关清单、展示名、顺序全部来自各自 sources/*.py 的 SOURCE spec：
+        # 新增/删除一个源无需回改本段（此前是写死的 10 个 checkbox + labels 字典）。
         st.markdown("---")
         try:
             from intelnexus.config.search_settings import (
                 get_source_toggles, save_source_toggles, apply_source_toggles)
+            from intelnexus.core.search.spec import source_specs
+            lang = st.session_state.get("lang", "zh")
             toggles = get_source_toggles()
+            specs = [s for s in source_specs() if s.toggle_key]
             st.caption(get_text("source_toggles_hint"))
-            labels = {
-                "ENABLE_NVD": "NVD 漏洞库", 
-                "ENABLE_CISA_KEV": "CISA KEV 已知被利用漏洞", 
-                "ENABLE_CNVD": "CNVD 国内漏洞库", 
-                "ENABLE_ARXIV": "arXiv 论文", 
-                "ENABLE_HUGGINGFACE": "HuggingFace", 
-                "ENABLE_EXPLOITDB": "Exploit-DB 利用代码", 
-                "ENABLE_OTX": "AlienVault OTX", 
-                "ENABLE_DARKWEB": "暗网 (Tor)", 
-                "ENABLE_HN": "Hacker News",
-                "ENABLE_XIAOHONGSHU": "小红书 社区笔记",
-            }
             new_toggles = {}
-            for key, label in labels.items():
-                new_toggles[key] = st.checkbox(
-                    label, value=bool(toggles.get(key, False)),
-                    key=f"src_toggle_{key}")
+            for spec in specs:
+                new_toggles[spec.toggle_key] = st.checkbox(
+                    spec.label.resolve(lang),
+                    value=bool(toggles.get(spec.toggle_key, spec.default_enabled)),
+                    key=f"src_toggle_{spec.toggle_key}")
+            # 依赖未就绪的源（如小红书需站内检索后端）给一行按需提示，不拦操作
+            if any(s.requires_provider == "site_search" for s in specs):
+                try:
+                    from intelnexus.config.search_settings import get_site_search_config
+                    from intelnexus.core.search.sitesearch import available_providers
+                    if not available_providers(get_site_search_config()):
+                        st.caption(get_text("builtin_row_needs_site_search"))
+                except Exception:
+                    pass
             if st.button(get_text("source_toggles_save"), key="src_toggles_save_btn"):
                 if save_source_toggles(new_toggles):
-                    # 同步 config/registry 常量 + 清注册表缓存：与数据源列表行内开关同一路径
+                    # 同步 config 别名 + 清注册表缓存：与数据源列表行内开关同一路径
                     apply_source_toggles(new_toggles)
                     st.success(get_text("source_toggles_saved"))
                     st.rerun()

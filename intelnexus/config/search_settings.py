@@ -6,13 +6,18 @@
 与 email_settings.py 同一约定——合并优先级：默认值 ← 环境变量 ← 配置文件。
 即：UI 显式保存的值最权威；环境变量（含 .env 自动加载）仅作引导兜底，
 只在文件对应字段为空时生效。密钥轮换后只需在 UI 重新保存即可生效。
+
+本模块的字段清单（站内检索凭证 / 数据源开关）全部从 ``core/search/spec.py``
+声明的 spec 推导，且一律**懒发现**——``config.py`` 在导入早期就会导入本模块，
+若在这里顶层 import ``core.search``，会连带触发搜索包初始化（加载暗网模块），
+使启动时已保存的源开关（尤其 ENABLE_DARKWEB）来不及覆盖。
 """
 
 import os
+from functools import lru_cache
 from typing import Dict
 
 from intelnexus.core.logger import get_logger
-from intelnexus.core.search.spec import discover_provider_specs
 from intelnexus.core.settings.file_lock import (
     read_for_update, safe_read_json, safe_write_json,
 )
@@ -25,35 +30,64 @@ SEARCH_SETTINGS_FILE = os.path.join(
     get_data_dir(), "search_settings.json"
 )
 
-#: 站内检索后端的凭证字段（从 providers/*.py 的 spec 推导，新增后端无需改这里）
-_PROVIDER_CRED_FIELDS = tuple(
-    field for spec in discover_provider_specs() for field in spec.fields
-)
 
-_DEFAULTS: Dict = {
-    "news_api_key": "",
-    # 站内定向检索后端（供小红书等 SiteScopedSource 使用）：
-    #   site_search_provider: auto（按 spec.priority 择一）| <provider id>
-    "site_search_provider": "auto",
-}
-# 环境变量 → 字段映射（兼容原 config.py 的 NEWS_API_KEY 命名）
-_ENV_MAP = {
-    "news_api_key": "NEWS_API_KEY",
-    "site_search_provider": "SITE_SEARCH_PROVIDER",
-}
-for _field in _PROVIDER_CRED_FIELDS:
-    _DEFAULTS[_field.key] = ""
-    if _field.env:
-        _ENV_MAP[_field.key] = _field.env
-del _field
+@lru_cache(maxsize=1)
+def _provider_cred_fields():
+    """站内检索后端的凭证字段（从 providers/*.py 的 spec 推导）。"""
+    from intelnexus.core.search.spec import discover_provider_specs
+    return tuple(
+        field for spec in discover_provider_specs() for field in spec.fields
+    )
+
+
+@lru_cache(maxsize=1)
+def _defaults() -> Dict:
+    """搜索设置默认值：基础字段 + 各后端凭证字段（新增后端自动出现）。"""
+    defaults: Dict = {
+        "news_api_key": "",
+        # 站内定向检索后端（供小红书等 SiteScopedSource 使用）：
+        #   site_search_provider: auto（按 spec.priority 择一）| <provider id>
+        "site_search_provider": "auto",
+    }
+    for field in _provider_cred_fields():
+        defaults[field.key] = ""
+    return defaults
+
+
+@lru_cache(maxsize=1)
+def _env_map() -> Dict:
+    """字段 → 环境变量名映射（兼容原 config.py 的 NEWS_API_KEY 命名）。"""
+    env = {
+        "news_api_key": "NEWS_API_KEY",
+        "site_search_provider": "SITE_SEARCH_PROVIDER",
+    }
+    for field in _provider_cred_fields():
+        if field.env:
+            env[field.key] = field.env
+    return env
+
+
+def __getattr__(name):
+    """兼容旧引用 ``_DEFAULTS`` / ``_ENV_MAP`` / ``_SOURCE_TOGGLE_DEFAULTS``。
+
+    返回副本，调用方改动不会污染缓存；同时避免模块导入期就触发 spec 发现。
+    """
+    if name == "_DEFAULTS":
+        return dict(_defaults())
+    if name == "_ENV_MAP":
+        return dict(_env_map())
+    if name == "_SOURCE_TOGGLE_DEFAULTS":
+        return dict(_source_toggle_defaults())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def get_search_settings() -> Dict:
     """读取合并后的搜索配置（默认值 ← 环境变量 ← 文件；文件中已保存的字段最优先）。"""
-    cfg = dict(_DEFAULTS)
+    defaults = _defaults()
+    cfg = dict(defaults)
 
     # 1) 环境变量作为引导兜底
-    for key, env_name in _ENV_MAP.items():
+    for key, env_name in _env_map().items():
         val = os.getenv(env_name)
         if val:
             cfg[key] = val.strip()
@@ -61,12 +95,12 @@ def get_search_settings() -> Dict:
     # 2) UI/调用方显式保存到文件的字段最权威，覆盖环境变量
     stored = safe_read_json(SEARCH_SETTINGS_FILE)
     if isinstance(stored, dict):
-        for key in _DEFAULTS:
+        for key in defaults:
             if key in stored and stored[key] not in (None, ""):
                 cfg[key] = str(stored[key]).strip()
 
     # 占位符值（模板残留 your_xxx 等）一律视为未配置
-    for key in _DEFAULTS:
+    for key in defaults:
         if cfg[key].lower().startswith("your_"):
             cfg[key] = ""
 
@@ -79,7 +113,7 @@ def save_search_settings(cfg: Dict) -> bool:
         return False
 
     clean = {}
-    for key in _DEFAULTS:
+    for key in _defaults():
         if key in cfg:
             clean[key] = str(cfg[key] or "").strip()
 
@@ -122,7 +156,7 @@ def get_site_search_config() -> Dict:
     out: Dict = {
         "site_search_provider": cfg.get("site_search_provider", "auto") or "auto",
     }
-    for field in _PROVIDER_CRED_FIELDS:
+    for field in _provider_cred_fields():
         out[field.key] = cfg.get(field.key, "")
     return out
 
@@ -130,25 +164,37 @@ def get_site_search_config() -> Dict:
 # ============================================================================
 # 搜索源开关（source toggles）
 # ============================================================================
-# 键 = config.py 的 ENABLE_* 环境变量名；值为 bool。
-# 合并优先级与上方一致：config.py 默认值 <- 环境变量 <- 本文件保存值。
-_SOURCE_TOGGLE_DEFAULTS: Dict = {
-    "ENABLE_NVD": False,
-    "ENABLE_CISA_KEV": False,
-    "ENABLE_CNVD": False,
-    "ENABLE_ARXIV": False,
-    "ENABLE_HUGGINGFACE": False,
-    "ENABLE_EXPLOITDB": False,
-    "ENABLE_OTX": False,
-    "ENABLE_DARKWEB": False,
-    "ENABLE_HN": True,
-    "ENABLE_XIAOHONGSHU": False,
-}
+# 键 = 各数据源 SOURCE spec 声明的 toggle_key（即 config.py 的 ENABLE_* 名）；
+# 值为 bool。默认值取自 spec.default_enabled——新增/删除源无需回改本文件。
+# 合并优先级与上方一致：spec 默认值 <- 环境变量 <- 本文件保存值。
+
+
+@lru_cache(maxsize=1)
+def _source_toggle_defaults() -> Dict[str, bool]:
+    """{ENABLE_*: 默认开关}（从 sources/*.py 的 SOURCE spec 推导）。"""
+    from intelnexus.core.search.spec import source_toggle_defaults
+    return source_toggle_defaults()
+
+
+def peek_saved_source_toggles() -> Dict[str, bool]:
+    """只读 ``search_settings.json`` 里已保存的 source_toggles（不触发源发现）。
+
+    ``config.py`` 的 ENABLE_* 兼容别名在导入期使用本函数：若此处调用
+    ``get_source_toggles()``，会触发 sources 发现并提前导入暗网模块，
+    使保存的 ENABLE_DARKWEB 在启动时被导入期默认值锁死（R16a 回归）。
+    """
+    stored = safe_read_json(SEARCH_SETTINGS_FILE)
+    if not isinstance(stored, dict):
+        return {}
+    raw = stored.get("source_toggles")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): bool(v) for k, v in raw.items()}
 
 
 def get_source_toggles() -> Dict:
-    """返回合并后的源开关 {ENV_NAME: bool}。"""
-    merged = dict(_SOURCE_TOGGLE_DEFAULTS)
+    """返回合并后的源开关 {ENABLE_*: bool}。"""
+    merged = dict(_source_toggle_defaults())
 
     # 1) 环境变量兜底
     for key in merged:
@@ -179,8 +225,9 @@ def save_source_toggles(toggles: Dict) -> bool:
         return False
     if not isinstance(data, dict):
         data = {}
+    defaults = _source_toggle_defaults()
     clean = {}
-    for key, default in _SOURCE_TOGGLE_DEFAULTS.items():
+    for key, default in defaults.items():
         if key in toggles:
             v = bool(toggles[key])
             if v != default:
@@ -191,13 +238,11 @@ def save_source_toggles(toggles: Dict) -> bool:
 
 
 def apply_source_toggles(toggles: Dict) -> None:
-    """源开关落盘后的运行时副作用：同步模块常量并清空注册表缓存。
+    """源开关落盘后的运行时副作用：同步 config 兼容别名并清空缓存。
 
-    开关值被三处读取，缺一处就会出现「界面关了、检索还开着」：
-      - ``config.ENABLE_*``：运行期读 config 属性的模块；
-      - ``registry.ENABLE_*``：registry 导入时 ``from config import ENABLE_*``
-        拷贝了值，只改 config 不影响它构造内置源（此前侧边栏开关须重启生效的原因）；
-      - 注册表单例与 UI 缓存：清掉后下次取源按新开关重建。
+    权威开关状态在 ``get_source_toggles()``（注册表与界面每次读取最新值）；
+    这里只同步 ``config.ENABLE_*`` 旧别名（供尚未改造的模块如简报采集读取），
+    并清注册表/UI 缓存使下次取源按新开关重建。
     """
     try:
         import config as _app_cfg
@@ -205,13 +250,6 @@ def apply_source_toggles(toggles: Dict) -> None:
             setattr(_app_cfg, key, bool(val))
     except Exception as e:
         logger.warning(f"同步 config 源开关失败: {e}")
-    try:
-        from intelnexus.core.search import registry as _reg_mod
-        for key, val in toggles.items():
-            if hasattr(_reg_mod, key):
-                setattr(_reg_mod, key, bool(val))
-    except Exception as e:
-        logger.warning(f"同步 registry 源开关失败: {e}")
     try:
         from intelnexus.core.search.registry import reset_registry_cache
         reset_registry_cache()
@@ -226,7 +264,7 @@ def apply_source_toggles(toggles: Dict) -> None:
 
 def set_source_toggle(key: str, value: bool) -> bool:
     """切换单个源开关并立即生效（数据源列表行内开关与侧边栏「源开关」共用）。"""
-    if key not in _SOURCE_TOGGLE_DEFAULTS:
+    if key not in _source_toggle_defaults():
         logger.warning(f"未知的源开关: {key}")
         return False
     toggles = get_source_toggles()

@@ -8,12 +8,17 @@
     每个后端在 ``sitesearch/providers/<id>.py`` 里导出一个 ``PROVIDER``，
     ``discover_provider_specs()`` 扫目录收齐——新增后端只加一个文件，
     界面、配置默认值、环境变量映射、缓存键、未配置提示全部自动跟着变。
+  - ``SourceSpec``：内置数据源（Web / NVD / 小红书等）。
+    每个源在 ``sources/<name>.py`` 里导出一个 ``SOURCE``，
+    ``source_specs()`` 扫目录收齐——新增源只加一个文件，
+    注册表构造、权重、开关、排序、来源标签、模式覆盖校验全部自动跟着变。
 
 约束：
   - 本模块不依赖 streamlit / 具体后端实现，只做数据与发现；
-  - 发现函数懒导入 ``sitesearch.providers`` 包，避免与 ``sitesearch`` 包初始化成环。
+  - 发现函数懒导入具体包，避免循环导入。
 """
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable, Dict, Optional, Tuple
 
 
@@ -101,3 +106,133 @@ def discover_provider_specs() -> Tuple[ProviderSpec, ...]:
             specs.append(spec)
     _validate_provider_specs(specs)
     return tuple(sorted(specs, key=lambda s: (s.priority, s.id)))
+
+
+# ---------------------------------------------------------------------------
+# 数据源声明（SourceSpec）
+# ---------------------------------------------------------------------------
+
+#: 合法的源类别（与 core.search.source 的 CATEGORY_* 常量一致）。
+_ALLOWED_SOURCE_CATEGORIES = (
+    "web", "news", "darkweb", "custom", "threat_intel", "community", "exploit",
+)
+
+#: 源可声明的外部依赖（由界面行内提示消费，不参与构造）。
+_ALLOWED_REQUIRES_PROVIDER = ("", "site_search")
+
+
+@dataclass(frozen=True)
+class SourceContext:
+    """构造数据源实例时由注册表注入的运行时参数（替代各源各自读全局配置）。"""
+
+    news_api_key: Optional[str] = None
+    darkweb_advanced: bool = False
+    tor_port: int = 9150
+    ui_sites: Tuple = ()
+    web_threads: int = 5
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    """内置数据源声明。
+
+    每个 ``core/search/sources/<name>.py`` 导出一个 ``SOURCE``；
+    注册表、开关默认值、排序权重、来源展示名、模式覆盖校验全部从这里读，
+    不再是散落在 registry / search_settings / source_meta / UI 里的手写清单。
+
+    ``factory(ctx)``：用运行时上下文构造源实例（类本身不改）；
+    ``toggle_key``：对应 ``config.py`` 的 ENABLE_* 键（空 = 常开无开关）；
+    ``always_registered``：开关关闭时仍保留在注册表（暗网：开关语义是
+    「是否启用暗网检索」的内部门控，不是从源列表移除）；
+    ``en_only``：英文专属源，中文查询时降权；
+    ``role``：报告来源角色（Primary / Secondary / Community / Research / Darkweb）。
+    """
+
+    name: str
+    label: LocalizedText
+    category: str
+    order: int = 500
+    weight: float = 1.0
+    toggle_key: str = ""
+    default_enabled: bool = False
+    factory: Callable[[SourceContext], object] = None
+    en_only: bool = False
+    always_registered: bool = False
+    requires_provider: str = ""
+    role: str = ""
+
+
+def _validate_source_specs(specs) -> None:
+    seen_names = set()
+    seen_toggles = set()
+    for spec in specs:
+        if not spec.name:
+            raise ValueError("SourceSpec.name 不能为空")
+        if spec.name in seen_names:
+            raise ValueError(f"SourceSpec.name 重复: {spec.name}")
+        seen_names.add(spec.name)
+        if not spec.label.zh:
+            raise ValueError(f"SourceSpec({spec.name}) 缺少中文展示名")
+        if spec.category not in _ALLOWED_SOURCE_CATEGORIES:
+            raise ValueError(
+                f"SourceSpec({spec.name}) 类别非法: {spec.category!r}")
+        if spec.weight <= 0:
+            raise ValueError(f"SourceSpec({spec.name}) 权重必须为正数")
+        if not callable(spec.factory):
+            raise ValueError(f"SourceSpec({spec.name}) 缺少 factory")
+        if spec.requires_provider not in _ALLOWED_REQUIRES_PROVIDER:
+            raise ValueError(
+                f"SourceSpec({spec.name}) 未知依赖: {spec.requires_provider!r}")
+        if spec.toggle_key:
+            if not spec.toggle_key.startswith("ENABLE_"):
+                raise ValueError(
+                    f"SourceSpec({spec.name}) toggle_key 须以 ENABLE_ 开头: "
+                    f"{spec.toggle_key!r}")
+            if spec.toggle_key in seen_toggles:
+                raise ValueError(
+                    f"SourceSpec.toggle_key 重复: {spec.toggle_key}")
+            seen_toggles.add(spec.toggle_key)
+
+
+@lru_cache(maxsize=1)
+def source_specs() -> Tuple[SourceSpec, ...]:
+    """扫描 ``core/search/sources/*.py`` 收集 ``SOURCE``（按 order 升序）。
+
+    不维护手写清单：新增一个源只需新增一个导出 ``SOURCE`` 的模块文件。
+    发现结果进程内缓存；测试需重新发现时调用 ``reset_source_specs_cache()``。
+    """
+    import importlib
+    import pkgutil
+
+    # 只扫包内模块：包 __init__ 已在首次 import 时加载全部适配器
+    from intelnexus.core.search import sources as pkg
+
+    specs = []
+    for mod in sorted(pkgutil.iter_modules(pkg.__path__), key=lambda m: m.name):
+        if mod.name.startswith("_"):
+            continue
+        module = importlib.import_module(f"{pkg.__name__}.{mod.name}")
+        spec = getattr(module, "SOURCE", None)
+        if isinstance(spec, SourceSpec):
+            specs.append(spec)
+    _validate_source_specs(specs)
+    return tuple(sorted(specs, key=lambda s: (s.order, s.name)))
+
+
+def reset_source_specs_cache() -> None:
+    """清空数据源发现缓存（测试/热加载用）。"""
+    source_specs.cache_clear()
+
+
+def source_spec(name: str) -> Optional[SourceSpec]:
+    """按源短名取声明；未知返回 None。"""
+    for spec in source_specs():
+        if spec.name == name:
+            return spec
+    return None
+
+
+def source_toggle_defaults() -> Dict[str, bool]:
+    """{ENABLE_*: 默认开关}，仅含有开关的源（常开源不出现）。"""
+    return {s.toggle_key: bool(s.default_enabled)
+            for s in source_specs() if s.toggle_key}

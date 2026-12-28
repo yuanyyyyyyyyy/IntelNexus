@@ -15,6 +15,7 @@ from intelnexus.core.net import http_get  # 批次F3：统一 HTTP 出口层
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search import get_http_proxies
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 
 logger = get_logger(__name__)
 
@@ -153,3 +154,16 @@ class CISAKEVSource(BaseSearchSource):
                           ensure_ascii=False)
         except Exception as e:
             logger.warning(f"保存 CISA KEV 缓存失败: {e}")
+
+
+SOURCE = SourceSpec(
+    name="CISA_KEV",
+    label=LocalizedText("CISA KEV", "CISA KEV"),
+    category=CATEGORY_THREAT_INTEL,
+    order=80,
+    weight=2.0,
+    toggle_key="ENABLE_CISA_KEV",
+    default_enabled=False,
+    role="Primary",
+    factory=lambda ctx: CISAKEVSource(),
+)

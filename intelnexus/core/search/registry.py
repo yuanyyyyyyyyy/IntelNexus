@@ -20,26 +20,7 @@ from typing import Dict, List, Optional
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.modes import get_mode_categories
 from intelnexus.core.search.source import BaseSearchSource
-from intelnexus.core.search.sources.web_source import WebSearchSource
-from intelnexus.core.search.sources.news_source import NewsSearchSource
-from intelnexus.core.search.sources.darkweb_source import DarkWebSource
 from intelnexus.core.search.sources.user_source import UserSource
-from intelnexus.core.search.sources.nvd_source import NVDSearchSource
-from intelnexus.core.search.sources.cisa_kev_source import CISAKEVSource
-from intelnexus.core.search.sources.otx_source import AlienVaultOTXSource
-from intelnexus.core.search.sources.hackernews_source import HackerNewsSource
-from intelnexus.core.search.sources.exploitdb_source import ExploitDBSource
-from intelnexus.core.search.sources.cnvd_source import CNVDSource
-from intelnexus.core.search.sources.security_news_source import SecurityNewsSource
-from intelnexus.core.search.sources.arxiv_source import ArxivSource
-from intelnexus.core.search.sources.tech_community_source import TechCommunitySource
-from intelnexus.core.search.sources.huggingface_source import HuggingFaceSource
-from intelnexus.core.search.sources.qianxin_source import QianxinSource
-from intelnexus.core.search.sources.xiaohongshu_source import XiaohongshuSource
-from config import (
-    ENABLE_OTX, ENABLE_HN, ENABLE_EXPLOITDB, ENABLE_NVD, ENABLE_CISA_KEV,
-    ENABLE_CNVD, ENABLE_ARXIV, ENABLE_HUGGINGFACE, ENABLE_XIAOHONGSHU,
-)
 
 logger = get_logger(__name__)
 
@@ -119,65 +100,38 @@ class SearchSourceRegistry:
         #: 它们只是试探，collect() 据此限制等待时长，不让慢的试探源拖住正常结果。
         self.last_stale_sources: List[str] = []
 
-        # 内置源
-        self._builtin: List[BaseSearchSource] = [
-            WebSearchSource(max_workers=web_threads),
-            NewsSearchSource(api_key=news_api_key),
-            DarkWebSource(max_workers=web_threads, advanced_mode=darkweb_advanced,
-                          tor_port=tor_port, ui_sites=self.ui_sites),
-            SecurityNewsSource(),
-            TechCommunitySource(),
-            QianxinSource(),
-        ]
-        # 条件启用的源（根据网络环境和可用性）
-        if ENABLE_NVD:
-            self._builtin.append(NVDSearchSource())
-        if ENABLE_CISA_KEV:
-            self._builtin.append(CISAKEVSource())
-        if ENABLE_CNVD:
-            self._builtin.append(CNVDSource())
-        if ENABLE_ARXIV:
-            self._builtin.append(ArxivSource())
-        if ENABLE_HUGGINGFACE:
-            self._builtin.append(HuggingFaceSource())
-        if ENABLE_OTX:
-            self._builtin.append(AlienVaultOTXSource())
-        if ENABLE_HN:
-            self._builtin.append(HackerNewsSource())
-        if ENABLE_EXPLOITDB:
-            self._builtin.append(ExploitDBSource())
-        if ENABLE_XIAOHONGSHU:
-            self._builtin.append(XiaohongshuSource())
+        # 内置源：全部由 core/search/sources/*.py 的 SOURCE spec 生成。
+        # 新增一个源只需新增/修改该源自己的 spec 文件——注册、权重、开关、
+        # 排序、来源标签自动跟着变，本文件不再维护任何手写清单。
+        from intelnexus.config import search_settings as _search_settings
+        from intelnexus.core.search.spec import SourceContext, source_specs
+
+        specs = source_specs()
+        toggles = _search_settings.get_source_toggles()
+        ctx = SourceContext(
+            news_api_key=news_api_key,
+            darkweb_advanced=darkweb_advanced,
+            tor_port=tor_port,
+            ui_sites=tuple(ui_sites or ()),
+            web_threads=web_threads,
+        )
+        self._builtin: List[BaseSearchSource] = []
+        for spec in specs:
+            # 有开关且未启用 → 不注册；always_registered 的源（暗网）例外：
+            # 开关是其内部检索门控，源对象仍需保留（列表展示/再次开启）。
+            if spec.toggle_key and not spec.always_registered:
+                enabled = toggles.get(spec.toggle_key, spec.default_enabled)
+                if not enabled:
+                    continue
+            self._builtin.append(spec.factory(ctx))
+
         # 用户源（运行时从 sources.py 加载）
         self._user_sources: List[UserSource] = []
         self._load_user_sources()
 
-        # 源权重配置（权威源权重更高）。
-        # 键必须与各源实例的 src.name（短名）一致——collect 内以
-        # self._source_weights.get(src.name, 1.0) 取值，用类名作键会恒取默认 1.0。
-        self._source_weights = {
-            # 权威漏洞库
-            "NVD": 2.0,
-            "CISA_KEV": 2.0,
-            "CNVD": 2.0,
-            # 安全厂商
-            "Qianxin": 1.5,
-            # 安全媒体
-            "SecRSS": 1.2,
-            "HackerNews": 1.2,
-            # 社区/论文
-            "arXiv": 1.0,
-            "TechCommunity": 1.0,
-            "HuggingFace": 1.0,
-            # UGC 社区（略低于一手情报源，避免刷屏）
-            "Xiaohongshu": 0.9,
-            # 其他
-            "Web": 1.0,
-            "News": 1.0,
-            "DarkWeb": 1.0,
-            "AlienVault_OTX": 1.0,
-            "ExploitDB": 1.0,
-        }
+        # 源权重：键与各源实例的 src.name 一致（collect 以 src.name 取值），
+        # 数值来自各源 spec.weight（权威漏洞库权重更高）。
+        self._source_weights = {spec.name: float(spec.weight) for spec in specs}
 
     # ------------------------------------------------------------------
     # 用户源持久化（延迟导入 intel-briefing 的 sources.py，容错）
@@ -629,9 +583,9 @@ class SearchSourceRegistry:
             return any("\u4e00" <= ch <= "\u9fff" for ch in str(q or ""))
 
         if _is_cjk_query(query):
-            # 键同样须用 src.name 短名（与 _source_weights 对齐），否则降权永不生效
-            en_only = {"HackerNews", "arXiv", "ExploitDB",
-                       "HuggingFace", "TechCommunity"}
+            # 英文专属源名单来自各源 spec 的 en_only 声明（不再手写集合）
+            from intelnexus.core.search.spec import source_specs
+            en_only = {s.name for s in source_specs() if s.en_only}
             for item in unique:
                 if item.get("_source_name") in en_only:
                     item["_source_weight"] = min(

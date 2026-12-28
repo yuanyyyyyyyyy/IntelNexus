@@ -16,6 +16,7 @@ from typing import Dict, List
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -83,3 +84,16 @@ class AlienVaultOTXSource(BaseSearchSource):
                 },
             })
         return results
+
+
+SOURCE = SourceSpec(
+    name="AlienVault_OTX",
+    label=LocalizedText("AlienVault OTX", "AlienVault OTX"),
+    category=CATEGORY_THREAT_INTEL,
+    order=120,
+    weight=1.0,
+    toggle_key="ENABLE_OTX",
+    default_enabled=False,
+    role="Primary",
+    factory=lambda ctx: AlienVaultOTXSource(),
+)

@@ -449,32 +449,27 @@ def _score_to_stars(score: float) -> str:
 # Secondary: 媒体/新闻源
 # Community: 社区/论坛/开源平台
 # Research: 技术分析/学术研究
+# 内置数据源（NVD/arXiv/HackerNews 等）的角色由各自 SOURCE spec 的 role 声明，
+# 这里只保留 non-registry 的引擎/子源名与兜底匹配规则。
 _SOURCE_ROLE_MAP = {
-    # Primary - 官方权威
-    "NVD": "Primary",
-    "CISA_KEV": "Primary",
-    "CNVD": "Primary",
-    "ExploitDB": "Primary",
-    "AlienVault_OTX": "Primary",
-    # Secondary - 媒体报道
     "Google News": "Secondary",
-    "SecRSS": "Secondary",
-    "Qianxin": "Secondary",
     "scheduled": "Secondary",
-    # Community - 社区
-    "HackerNews": "Community",
-    "HuggingFace": "Community",
-    "arXiv": "Community",
     "GitHub": "Community",
     "Reddit": "Community",
     "Twitter": "Community",
-    # Darkweb - 暗网
     "Ahmia": "Darkweb",
     "OnionLink": "Darkweb",
     "TorDex": "Darkweb",
     "OnionLand": "Darkweb",
     "Tor66": "Darkweb",
 }
+try:
+    from intelnexus.core.search.spec import source_specs as _source_specs
+    for _spec in _source_specs():
+        if _spec.role:
+            _SOURCE_ROLE_MAP[_spec.name] = _spec.role
+except Exception:  # 源 spec 不可用时退回上面的兜底表 + 模糊规则
+    pass
 
 
 def _get_source_role(source_name: str) -> str:

@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -120,3 +121,16 @@ class CNVDSource(BaseSearchSource):
             logger.warning(f"CNVDSource 检索失败: {e}")
             self.last_error = f"{type(e).__name__}: {e}"[:200]
             return []
+
+
+SOURCE = SourceSpec(
+    name="CNVD",
+    label=LocalizedText("CNVD", "CNVD"),
+    category=CATEGORY_THREAT_INTEL,
+    order=90,
+    weight=2.0,
+    toggle_key="ENABLE_CNVD",
+    default_enabled=False,
+    role="Primary",
+    factory=lambda ctx: CNVDSource(),
+)

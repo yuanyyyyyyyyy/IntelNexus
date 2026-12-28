@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_NEWS
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -89,3 +90,17 @@ class HuggingFaceSource(BaseSearchSource):
             logger.warning(f"HuggingFaceSource 检索失败: {e}")
             self.last_error = f"{type(e).__name__}: {e}"[:200]
             return []
+
+
+SOURCE = SourceSpec(
+    name="HuggingFace",
+    label=LocalizedText("HuggingFace", "HuggingFace"),
+    category=CATEGORY_NEWS,
+    order=110,
+    weight=1.0,
+    toggle_key="ENABLE_HUGGINGFACE",
+    default_enabled=False,
+    en_only=True,
+    role="Community",
+    factory=lambda ctx: HuggingFaceSource(),
+)

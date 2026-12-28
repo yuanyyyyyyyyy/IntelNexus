@@ -411,7 +411,10 @@ class TestNavigation:
 
 class TestSourcesTab:
 
-    def test_empty_state_hint_and_no_manage_section(self):
+    def test_empty_state_hint_and_no_manage_section(self, monkeypatch):
+        """没有任何数据源（无内置源也无自定义源）时显示空态与引导，不出搜索框。"""
+        import intelnexus.ui.briefing_viewer as bv
+        monkeypatch.setattr(bv, "_builtin_channel_rows", lambda: [])
         at = _open("sources")
         assert T("no_sources") in _text(at)
         assert not _has(at.text_input, "bf_src_search")
@@ -698,11 +701,11 @@ class TestSourcesTab:
         assert env.all_sources() == []
 
     def test_page_survives_when_all_categories_are_disabled(self, env):
-        """全部关注点都停用：选项为空但页面不得崩溃（真正会崩的是 W4 的单个停用场景）。"""
+        """全部关注点都停用：选项为空但页面不得崩溃（内置源仍正常列出）。"""
         env.watch.write_text(json.dumps({cid: {"enabled": False} for cid in DEFAULT_CAT_IDS}),
                              "utf-8")
         at = _open("sources")
-        assert T("no_sources") in _text(at)
+        assert "**网页(Web)**" in _text(at)
         open_tab(at, "watch")
         assert _has(at.button, "bf_restore_cat_" + DEFAULT_CAT_IDS[0])
 
@@ -739,7 +742,7 @@ class TestSourcesTab:
         self._stub_builtin_registry(monkeypatch, ("Web", "web"), ("NVD", "threat_intel"))
         at = _open("sources")
         text = _text(at)
-        assert "**Web**" in text and "**NVD**" in text
+        assert "**网页(Web)**" in text and "**NVD 漏洞库**" in text
         assert T("purpose_badge_builtin") in text
         assert T("builtin_row_always_on") in text      # Web 无开关，标常开
         assert _has(at.toggle, "bf_btoggle_NVD")       # NVD 给行内开关
@@ -747,15 +750,13 @@ class TestSourcesTab:
         assert _has(at.text_input, "bf_src_search")    # 有内置源即可筛选，不再空态
         assert T("no_custom_sources") in text
         at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_search")).run()
-        assert "**Web**" in _text(at) and "**NVD**" in _text(at)
+        assert "**网页(Web)**" in _text(at) and "**NVD 漏洞库**" in _text(at)
         at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_briefing")).run()
-        assert "**Web**" not in _text(at) and "**NVD**" not in _text(at)
+        assert "**网页(Web)**" not in _text(at) and "**NVD 漏洞库**" not in _text(at)
 
     def test_builtin_row_toggle_writes_shared_source_toggles(self, env, monkeypatch):
-        import intelnexus.core.search.registry as reg_mod
-        # 开关副作用会写 config/registry 模块常量：先打上 monkeypatch 让 teardown 复原
+        # 开关副作用会写 config.ENABLE_* 兼容别名：先打上 monkeypatch 让 teardown 复原
         monkeypatch.setattr(config, "ENABLE_NVD", config.ENABLE_NVD)
-        monkeypatch.setattr(reg_mod, "ENABLE_NVD", reg_mod.ENABLE_NVD)
         self._stub_builtin_registry(monkeypatch, ("NVD", "threat_intel"))
         at = _open("sources")
         at.toggle(key="bf_btoggle_NVD").set_value(True).run()
@@ -763,7 +764,9 @@ class TestSourcesTab:
         stored = env.read(env.root / "search_settings.json")
         assert stored["source_toggles"].get("ENABLE_NVD") is True
         assert config.ENABLE_NVD is True
-        assert reg_mod.ENABLE_NVD is True
+        # 权威开关（注册表与界面读取的来源）同步为 True（不再依赖 registry 模块属性）
+        from intelnexus.config.search_settings import get_source_toggles
+        assert get_source_toggles()["ENABLE_NVD"] is True
 
     def test_edit_search_only_source_keeps_custom_category(self, env):
         src_store.add_source("web", "模板源", "https://example.com/s?q={query}",

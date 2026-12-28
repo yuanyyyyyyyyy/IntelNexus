@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -98,3 +99,14 @@ class QianxinSource(BaseSearchSource):
             logger.warning(f"QianxinSource 检索失败: {e}")
             self.last_error = f"{type(e).__name__}: {e}"[:200]
             return []
+
+
+SOURCE = SourceSpec(
+    name="Qianxin",
+    label=LocalizedText("奇安信", "Qianxin"),
+    category=CATEGORY_THREAT_INTEL,
+    order=60,
+    weight=1.5,
+    role="Secondary",
+    factory=lambda ctx: QianxinSource(),
+)

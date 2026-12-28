@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_COMMUNITY
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
@@ -100,3 +101,15 @@ class TechCommunitySource(BaseSearchSource):
             })
 
         return results
+
+
+SOURCE = SourceSpec(
+    name="TechCommunity",
+    label=LocalizedText("技术社区", "Tech community"),
+    category=CATEGORY_COMMUNITY,
+    order=50,
+    weight=1.0,
+    en_only=True,
+    role="Community",
+    factory=lambda ctx: TechCommunitySource(),
+)

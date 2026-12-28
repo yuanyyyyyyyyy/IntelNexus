@@ -25,6 +25,7 @@ from intelnexus.search_app.darkweb import (
     tor_reachable,
 )
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_DARKWEB
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 
 logger = get_logger(__name__)
 
@@ -99,3 +100,21 @@ class DarkWebSource(BaseSearchSource):
         except Exception:
             pass
         return self.normalize_results(raw)
+
+
+SOURCE = SourceSpec(
+    name="DarkWeb",
+    label=LocalizedText("暗网(DarkWeb)", "DarkWeb"),
+    category=CATEGORY_DARKWEB,
+    order=30,
+    weight=1.0,
+    toggle_key="ENABLE_DARKWEB",
+    default_enabled=False,
+    # 开关语义是「暗网增强」的内部门控，不是把源从注册表移除：
+    # 不打开时仍保留源对象（数据源管理可继续展示它、用户可再次打开）。
+    always_registered=True,
+    role="Darkweb",
+    factory=lambda ctx: DarkWebSource(
+        max_workers=ctx.web_threads, advanced_mode=ctx.darkweb_advanced,
+        tor_port=ctx.tor_port, ui_sites=list(ctx.ui_sites)),
+)

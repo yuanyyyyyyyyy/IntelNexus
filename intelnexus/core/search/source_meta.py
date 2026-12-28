@@ -12,24 +12,22 @@ results_view 互相牵连且无法在缺 streamlit 环境下单测。
 
 from typing import Dict, List
 
-# 渠道短名（与 registry 各源 src.name 对齐）→ 中文展示名
+from intelnexus.core.search.spec import source_specs
+
+# 渠道短名（与 registry 各源 src.name 对齐）→ 中文展示名。
+# 由各数据源 SOURCE spec 的 label.zh 自动生成（新增源无需回改本表）；
+# 仅保留少量「非注册源」的子渠道名兜底（见 _EXTRA_SOURCE_LABELS）。
 SOURCE_LABELS: Dict[str, str] = {
-    "Web": "网页(Web)",
-    "News": "新闻(News/RSS)",
-    "DarkWeb": "暗网(DarkWeb)",
-    "HackerNews": "Hacker News",
-    "NVD": "NVD 漏洞库",
-    "CISA_KEV": "CISA KEV",
-    "CNVD": "CNVD",
-    "SecRSS": "安全媒体(SecRSS)",
-    "arXiv": "arXiv",
-    "TechCommunity": "技术社区",
-    "HuggingFace": "HuggingFace",
-    "Xiaohongshu": "小红书",
-    "AlienVault_OTX": "AlienVault OTX",
-    "ExploitDB": "ExploitDB",
-    "Qianxin": "奇安信",
+    spec.name: spec.label.zh for spec in source_specs()
 }
+
+#: 非数据源 spec 覆盖的子渠道展示名（如暗网引擎、新闻子源），仅作展示兜底。
+_EXTRA_SOURCE_LABELS: Dict[str, str] = {}
+
+
+def source_label(name: str) -> str:
+    """渠道短名 → 中文展示名；未收录时回退原名。"""
+    return SOURCE_LABELS.get(name) or _EXTRA_SOURCE_LABELS.get(name, name)
 
 # 检索状态码（registry._mark 写入的 status 取值）→ 中文原因
 STATUS_REASONS: Dict[str, str] = {
@@ -59,7 +57,7 @@ def summarize_empty_channels(source_stats: Dict[str, dict]) -> List[str]:
         count = stat.get("count", 0)
         if count and count > 0:
             continue
-        label = SOURCE_LABELS.get(name, name)
+        label = source_label(name)
         reason = STATUS_REASONS.get(stat.get("status", "ok"), "无相关结果")
         notes.append(f"{label}（{reason}）")
 

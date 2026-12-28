@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_THREAT_INTEL
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search import get_session, get_http_proxies
 
 logger = get_logger(__name__)
@@ -192,3 +193,16 @@ class NVDSearchSource(BaseSearchSource):
                 },
             })
         return results
+
+
+SOURCE = SourceSpec(
+    name="NVD",
+    label=LocalizedText("NVD 漏洞库", "NVD"),
+    category=CATEGORY_THREAT_INTEL,
+    order=70,
+    weight=2.0,
+    toggle_key="ENABLE_NVD",
+    default_enabled=False,
+    role="Primary",
+    factory=lambda ctx: NVDSearchSource(),
+)

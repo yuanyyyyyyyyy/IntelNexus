@@ -28,6 +28,7 @@
 合规边界：不直连小红书接口、不模拟登录/签名、不绕过任何反爬。
 """
 from intelnexus.core.search.source import CATEGORY_CUSTOM
+from intelnexus.core.search.spec import LocalizedText, SourceSpec
 from intelnexus.core.search.sources.site_scoped_source import SiteScopedSource
 
 
@@ -59,3 +60,16 @@ class XiaohongshuSource(SiteScopedSource):
     def _is_xhs_url(cls, url: str) -> bool:
         """兼容旧调用点：主机是否属小红书白名单。"""
         return cls.host_allowed(url, cls.ALLOWED_HOSTS)
+
+
+SOURCE = SourceSpec(
+    name="Xiaohongshu",
+    label=LocalizedText("小红书", "Xiaohongshu"),
+    category=CATEGORY_CUSTOM,
+    order=150,
+    weight=0.9,
+    toggle_key="ENABLE_XIAOHONGSHU",
+    default_enabled=False,
+    requires_provider="site_search",
+    factory=lambda ctx: XiaohongshuSource(),
+)

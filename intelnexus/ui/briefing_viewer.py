@@ -808,23 +808,6 @@ def _purpose_badge(purposes) -> str:
     return get_text("purpose_badge_briefing")
 
 
-#: 内置检索通道（代码注册）→ 源开关 ENV 键。未列出的（Web/News/SecRSS/
-#: TechCommunity/Qianxin）随检索器常开，无开关。DarkWeb 的开关语义是
-#: 「暗网增强（智能模式也会并查暗网）」，不是移除暗网通道。
-_BUILTIN_TOGGLE_KEYS = {
-    "DarkWeb": "ENABLE_DARKWEB",
-    "NVD": "ENABLE_NVD",
-    "CISA_KEV": "ENABLE_CISA_KEV",
-    "CNVD": "ENABLE_CNVD",
-    "arXiv": "ENABLE_ARXIV",
-    "HuggingFace": "ENABLE_HUGGINGFACE",
-    "AlienVault_OTX": "ENABLE_OTX",
-    "HackerNews": "ENABLE_HN",
-    "ExploitDB": "ENABLE_EXPLOITDB",
-    "Xiaohongshu": "ENABLE_XIAOHONGSHU",
-}
-
-
 def _builtin_cat_label(category: str) -> str:
     """内置通道的源类别显示名（缺失回退原始类别或占位）。"""
     key = f"src_cat_{category}"
@@ -834,41 +817,43 @@ def _builtin_cat_label(category: str) -> str:
     return category or "—"
 
 
-def _builtin_channel_rows() -> list:
-    """内置检索通道行数据：[{name, category, toggle_key, enabled}]。
+def _provider_ready(kind: str) -> bool:
+    """依赖的外部检索后端是否已可用（当前仅站内检索后端）。"""
+    if kind != "site_search":
+        return True
+    try:
+        from intelnexus.config.search_settings import get_site_search_config
+        from intelnexus.core.search.sitesearch import available_providers
+        return bool(available_providers(get_site_search_config()))
+    except Exception:
+        return False
 
-    来源是 UI 缓存的注册表单例 ``_builtin``（代码注册、随检索器启用）；
-    测试里 cached_registry 被打桩为空时返回空列表，列表自然只剩自定义源。
+
+def _builtin_channel_rows() -> list:
+    """内置检索通道行数据：完全由 ``source_specs()`` 生成。
+
+    每行字段：name（源短名/健康表键）/ label（展示名）/ category / toggle_key
+    （None=常开无开关）/ enabled / requires_provider / requires_ready。
+    新增一个 ``sources/<x>.py``（导出 SOURCE）即自动多一行，无需改本文件。
     """
     try:
-        from intelnexus.config.search_settings import (
-            get_news_api_key, get_source_toggles)
-        from intelnexus.ui._caches import cached_registry
-        reg = cached_registry(news_api_key=get_news_api_key())
-        builtin = list(getattr(reg, "_builtin", None) or [])
-        if not builtin:
-            # 兼容只暴露 all_sources() 的替身：排除用户源后剩下的即内置通道
-            user_names = {
-                getattr(s, "name", "")
-                for s in (getattr(reg, "_user_sources", None) or [])
-            }
-            builtin = [
-                s for s in (reg.all_sources() or [])
-                if getattr(s, "name", "") not in user_names
-            ]
+        from intelnexus.config.search_settings import get_source_toggles
+        from intelnexus.core.search.spec import source_specs
+        lang = st.session_state.get("lang", "zh")
         toggles = get_source_toggles()
         rows = []
-        for src in builtin:
-            name = str(getattr(src, "name", "") or "")
-            if not name:
-                continue
-            key = _BUILTIN_TOGGLE_KEYS.get(name)
+        for spec in source_specs():
+            key = spec.toggle_key or None
             rows.append({
-                "name": name,
-                "category": str(getattr(src, "category", "") or ""),
+                "name": spec.name,
+                "label": spec.label.resolve(lang),
+                "category": spec.category,
                 "toggle_key": key,
                 # 有开关的按开关值；常开的无开关，恒为启用
-                "enabled": bool(toggles.get(key, True)) if key else True,
+                "enabled": (bool(toggles.get(key, spec.default_enabled))
+                            if key else True),
+                "requires_provider": spec.requires_provider,
+                "requires_ready": _provider_ready(spec.requires_provider),
             })
         return rows
     except Exception as e:
@@ -1128,6 +1113,7 @@ def render_data_sources_panel():
                 for _b in builtin_rows:
                     if _src_query and not (
                         _src_query in _b["name"].lower()
+                        or _src_query in str(_b.get("label", "")).lower()
                         or _src_query in _builtin_cat_label(_b["category"]).lower()
                     ):
                         continue
@@ -1254,16 +1240,19 @@ def render_data_sources_panel():
                                 _hv_sample_count(_bhe) > 0
                                 or getattr(_bhe, "last_attempt", None)):
                             _bdot = f'<span class="status-dot {_hv_dot_class(_bhe)}"></span> '
+                    _b_label = html.escape(str(_b.get("label") or _bname))
                     st.markdown(
-                        f'{_bdot}**{html.escape(_bname)}**　'
+                        f'{_bdot}**{_b_label}**　'
                         f'`{get_text("purpose_badge_builtin")}`　'
                         f'`{get_text("purpose_badge_search")}`',
                         unsafe_allow_html=True,
                     )
-                    st.caption(
-                        f'{_builtin_cat_label(_b["category"])} · '
-                        f'{get_text("builtin_row_note")}'
-                    )
+                    _b_note = (f'{_builtin_cat_label(_b["category"])} · '
+                               f'{get_text("builtin_row_note")}')
+                    if (_b.get("requires_provider")
+                            and not _b.get("requires_ready", True)):
+                        _b_note += f' · ⚠ {get_text("builtin_row_needs_site_search")}'
+                    st.caption(_b_note)
                 with _b_toggle:
                     if _b["toggle_key"]:
                         _b_on = st.toggle(
