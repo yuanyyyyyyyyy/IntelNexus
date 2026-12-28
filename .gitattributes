@@ -1,0 +1,2 @@
+# Git 钩子脚本必须保持 LF：Windows 下 core.autocrlf=true 会把检出内容转成 CRLF，sh 无法执行
+.githooks/* text eol=lf

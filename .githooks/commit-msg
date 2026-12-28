@@ -1,0 +1,18 @@
+#!/bin/sh
+# .githooks/commit-msg — 校验四项 Agent trailer 齐全（agentic-git-practices A.4.1）
+# 启用：git config core.hooksPath .githooks
+msg=$(cat "$1")
+
+# merge / revert / fixup / squash / amend 这类自动生成的提交不受此约束
+grep -qE '^(Merge|Revert|fixup!|squash!|amend!)' "$1" && exit 0
+
+missing=""
+for k in Agent-Task Agent-Model Agent-Decision Agent-Limitation; do
+  echo "$msg" | grep -qE "^$k:" || missing="$missing $k"
+done
+
+if [ -n "$missing" ]; then
+  echo "提交被拒：缺少 trailer$missing" >&2
+  echo "四项 trailer 格式见 AGENTS.md 的 Git 规范（或缺省写 none，但键不能省）" >&2
+  exit 1
+fi

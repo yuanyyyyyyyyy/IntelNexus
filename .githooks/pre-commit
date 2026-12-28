@@ -1,0 +1,15 @@
+#!/bin/sh
+# .githooks/pre-commit — 提交前快检：架构门禁三规则（tests/test_arch_gate.py，约 5s）
+# 全量回归由 CI (.github/workflows/tests.yml) 与本地 pytest -q 负责，不放在钩子里拖慢提交。
+ROOT=$(git rev-parse --show-toplevel) || exit 1
+
+if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+  PY="$ROOT/.venv/Scripts/python.exe"
+elif [ -x "$ROOT/.venv/bin/python" ]; then
+  PY="$ROOT/.venv/bin/python"
+else
+  PY=python
+fi
+
+echo "[pre-commit] 架构门禁：tests/test_arch_gate.py"
+"$PY" -m pytest "$ROOT/tests/test_arch_gate.py" -q
