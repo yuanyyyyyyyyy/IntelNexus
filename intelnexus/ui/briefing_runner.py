@@ -337,3 +337,12 @@ def _render_stats(key_prefix: str, compact: bool, result: dict = None):
             with st.expander(get_text("briefing_stat_warnings"), expanded=False):
                 for w in warnings:
                     st.caption(f"• {w}")
+
+        # 本期简报参考了哪些历史收藏：知识库上下文此前只进 prompt 不进界面
+        kb_hits = result.get("kb_hits") or []
+        if kb_hits:
+            from intelnexus.ui.results import render_kb_hit_list
+            with st.expander(get_text("results_kb_expander").format(n=len(kb_hits)),
+                             expanded=False):
+                st.caption(get_text("results_kb_hint"))
+                render_kb_hit_list(kb_hits)

@@ -28,7 +28,7 @@ SNAPSHOT_KEYS = (
     "structured_summary", "kg_entities", "kg_relations", "kg_html_path",
     "kg_context", "evidence_data", "action_items", "tldr_card",
     "source_stats", "source_counts", "source_info", "query_variants",
-    "search_query", "report_timestamp",
+    "search_query", "report_timestamp", "kb_hits",
 )
 
 # 快照目录内的固定文件名

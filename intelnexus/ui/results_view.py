@@ -127,7 +127,7 @@ def render_full_results(view: ResultsView, key_prefix: str = "",
                         include_query_stats: bool = False) -> None:
     """按与实时结果页一致的顺序渲染全部分区。
 
-    顺序：查询卡/统计条（可选）→ 报告 + TL;DR → 可视化面板 → 下载区 → 分页结果列表。
+    顺序：查询卡/统计条（可选）→ 报告 + TL;DR → 参考的历史收藏 → 可视化面板 → 下载区 → 分页结果列表。
 
     Args:
         view: 结果数据源。
@@ -139,7 +139,7 @@ def render_full_results(view: ResultsView, key_prefix: str = "",
     """
     # 延迟 import：results / search_pipeline 等模块反向引用本模块类型，
     # 模块级 import 会形成循环依赖。
-    from intelnexus.ui.results import render_results_panels
+    from intelnexus.ui.results import render_kb_references, render_results_panels
     from intelnexus.ui.results_detail import render_results_detail
     from intelnexus.ui.download import render_download_section
     from intelnexus.ui.search_pipeline import render_search_report
@@ -151,6 +151,8 @@ def render_full_results(view: ResultsView, key_prefix: str = "",
         render_query_stats_cards(view, key_prefix=key_prefix)
 
     render_search_report(view)
+    # 报告之后、分析面板之前：先交代「参考了哪些历史收藏」，再看可信度 / 证据链
+    render_kb_references(view)
     render_results_panels(view)
     render_download_section(view, key_prefix=key_prefix)
     # 分页游标使用独立 key：历史回放不得复用全局 result_page，

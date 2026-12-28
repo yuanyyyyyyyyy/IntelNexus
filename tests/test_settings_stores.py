@@ -92,13 +92,13 @@ class TestSourcesStore:
         assert rec["id"].startswith("src_")
 
     def test_add_web_lands_in_custom_sources_with_web_engine(self, files):
-        assert src.add_source("web", "门户", "https://example.com/", "ai_news") is True
+        assert src.add_source("web", "门户", "https://example.com/search?q={query}", "ai_news") is True
         data = src.get_all_sources()
         assert data["subscription_sources"] == []
         assert data["custom_sources"][0]["fetch_type"] == "web_engine"
 
     def test_add_keeps_explicit_fetch_type(self, files):
-        assert src.add_source("web", "混合", "https://example.com/a", "ai_news",
+        assert src.add_source("web", "混合", "https://example.com/a?q={query}", "ai_news",
                               fetch_type="rss") is True
         assert src.get_all_sources()["custom_sources"][0]["fetch_type"] == "rss"
 
@@ -140,7 +140,9 @@ class TestSourcesStore:
 
     def test_add_dedup_across_both_tables(self, files):
         assert src.add_source("rss", "A", RSS_URL, "cyber_vuln") is True
-        assert src.add_source("web", "B", RSS_URL, "cyber_vuln") is False
+        # web 调用显式 fetch_type="rss"，避开「检索用途网页模板必须含 {query}」校验，
+        # 专注验证跨表 URL 去重
+        assert src.add_source("web", "B", RSS_URL, "cyber_vuln", fetch_type="rss") is False
         assert src.get_all_sources()["custom_sources"] == []
 
     def test_add_allows_same_host_with_different_paths(self, files):
@@ -159,7 +161,7 @@ class TestSourcesStore:
 
     def test_get_enabled_sources_skips_disabled(self, files):
         src.add_source("rss", "A", "https://example.com/a", "cyber_vuln")
-        src.add_source("web", "B", "https://example.com/b", "cyber_vuln")
+        src.add_source("web", "B", "https://example.com/b?q={query}", "cyber_vuln")
         sid_b = [s for s in src.get_all_sources()["custom_sources"]
                  if s["name"] == "B"][0]["id"]
         src.toggle_source(sid_b, False)
@@ -193,7 +195,7 @@ class TestSourcesStore:
 
     def test_remove_deletes_only_target(self, files):
         src.add_source("rss", "A", "https://example.com/a", "cyber_vuln")
-        src.add_source("web", "B", "https://example.com/b", "cyber_vuln")
+        src.add_source("web", "B", "https://example.com/b?q={query}", "cyber_vuln")
         sid_a = src.get_all_sources()["subscription_sources"][0]["id"]
         assert src.remove_source(sid_a) is True
         data = src.get_all_sources()
@@ -337,12 +339,32 @@ class TestTestSource:
     def test_uses_collector_proxy_policy(self, http, monkeypatch):
         proxies = {"https": "http://127.0.0.1:7890"}
         monkeypatch.setattr("intelnexus.core.search.get_http_proxies", lambda: proxies)
+        monkeypatch.setattr(src, "_proxy_reachable", lambda _u: True)
         http.responses = [_resp(200, FEED)]
         src.test_source(RSS_URL, "rss")
         kwargs = http.calls[0][1]
         assert kwargs["policy"] == "explicit"
         assert kwargs["proxies"] == proxies
         assert kwargs["timeout"] == 10
+
+    def test_dead_proxy_falls_back_to_direct_and_says_so(self, http, monkeypatch):
+        proxies = {"https": "http://127.0.0.1:7890"}
+        monkeypatch.setattr("intelnexus.core.search.get_http_proxies", lambda: proxies)
+        monkeypatch.setattr(src, "_proxy_reachable", lambda _u: False)
+        http.responses = [_resp(200, FEED)]
+        r = src.test_source(RSS_URL, "rss")
+        assert r["success"] is True
+        assert http.calls[0][1]["proxies"] is None
+        assert "127.0.0.1:7890" in r["message"] and "直连" in r["message"]
+
+    def test_dead_proxy_failure_reports_proxy_first(self, http, monkeypatch):
+        proxies = {"https": "http://127.0.0.1:7890"}
+        monkeypatch.setattr("intelnexus.core.search.get_http_proxies", lambda: proxies)
+        monkeypatch.setattr(src, "_proxy_reachable", lambda _u: False)
+        http.responses = [_resp(403, ""), _resp(403, "")]
+        r = src.test_source(RSS_URL, "rss")
+        assert r["success"] is False
+        assert r["message"].startswith("代理 http://127.0.0.1:7890 无法连接")
 
 
 # ===========================================================================
@@ -365,6 +387,35 @@ class TestWatchCategories:
         assert cats["cloud_sec"]["enabled"] is True
         assert wc.get_category("cloud_sec")["name"] == "云安全"
         assert wc.get_category_ids() == DEFAULT_IDS + ["cloud_sec"]
+
+    def test_generate_category_id_derives_from_ascii_or_falls_back(self, files):
+        assert wc.generate_category_id("Cloud Security") == "custom_cloud_security"
+        assert wc.generate_category_id("云安全") == "custom"
+        assert wc.generate_category_id("   ") == "custom"
+
+    def test_generate_category_id_avoids_collisions(self, files):
+        assert wc.generate_category_id("云安全") == "custom"
+        wc.add_category("custom", {"name": "云安全", "search_queries": ["q"]})
+        assert wc.generate_category_id("云安全") == "custom_2"
+        wc.add_category("custom_2", {"name": "云安全", "search_queries": ["q"]})
+        assert wc.generate_category_id("云安全") == "custom_3"
+        wc.add_category("custom_cloud", {"name": "Cloud", "search_queries": ["q"]})
+        assert wc.generate_category_id("Cloud!") == "custom_cloud_2"
+        # 被停用（enabled=false）的键同样占位，不会生成一个把它灌回来的 ID
+        wc.update_category("custom_cloud", {"enabled": False})
+        wc.remove_category("custom")
+        assert wc.generate_category_id("Cloud") == "custom_cloud_2"
+        # 内置 ID 也占位
+        assert wc.generate_category_id("Cyber Vuln") == "custom_cyber_vuln"
+
+    def test_get_disabled_categories_reports_names(self, files):
+        wc.update_category("cyber_vuln", {"enabled": False})
+        wc.add_category("custom_y", {"name": "云安全", "search_queries": ["q"]})
+        wc.update_category("custom_y", {"enabled": False})
+        assert wc.get_disabled_categories() == [
+            {"id": "cyber_vuln", "name": WATCH_CATEGORIES["cyber_vuln"]["name"]},
+            {"id": "custom_y", "name": "云安全"},
+        ]
 
     @pytest.mark.parametrize("cid,cfg", [("", {"name": "x"}), ("x", None), ("x", "oops")])
     def test_add_rejects_empty_id_or_non_dict(self, files, cid, cfg):

@@ -164,6 +164,30 @@ class TestBriefingPipeline:
         # 简报本身仍生成成功
         assert isinstance(result["md"], str)
 
+    @patch("intelnexus.config.subscriptions.get_all_subscribers", return_value=[])
+    @patch("intelnexus.config.briefing_history.get_briefing_history")
+    @patch("intelnexus.briefing.pipeline.AIBriefingCollector")
+    @patch("intelnexus.briefing.pipeline.AIBriefingAnalyzer")
+    def test_pipeline_reports_kb_hits_as_lightweight_summary(
+            self, mock_analyzer, mock_collector, mock_history, mock_subs, isolated_push_log):
+        """流水线返回值带 kb_hits：只含展示所需字段，不带正文 / 元数据。"""
+        mock_collector.return_value.collect_all_categories.return_value = MOCK_COLLECTED
+        mock_history.return_value.save_briefing.return_value = None
+        analyzer = mock_analyzer.return_value
+        analyzer.generate_briefing.return_value = ("## 简报", [])
+        analyzer.kb_hits = [{
+            "id": "kb_1", "title": "旧收藏", "url": "https://a.example/x", "type": "note",
+            "source": "", "kb_similarity": 0.7, "kb_matched_query": "标题A",
+            "content": "正文" * 500, "metadata": {"secret": 1},
+        }]
+
+        result = run_briefing_pipeline(model=None, push_enabled=False)
+
+        assert result["kb_hits"] == [{
+            "id": "kb_1", "title": "旧收藏", "url": "https://a.example/x", "type": "note",
+            "source": "", "kb_similarity": 0.7, "kb_matched_query": "标题A",
+        }]
+
 
 def run_briefing_pipeline(*args, **kwargs):  # 延迟导入，避免模块级副作用
     from intelnexus.briefing.pipeline import run_briefing_pipeline as _impl

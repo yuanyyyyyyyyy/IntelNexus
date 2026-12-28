@@ -188,3 +188,50 @@ def save_source_toggles(toggles: Dict) -> bool:
     # 全部等于默认值时写空 dict，显式表达「用户确认过默认」
     data["source_toggles"] = clean
     return safe_write_json(SEARCH_SETTINGS_FILE, data)
+
+
+def apply_source_toggles(toggles: Dict) -> None:
+    """源开关落盘后的运行时副作用：同步模块常量并清空注册表缓存。
+
+    开关值被三处读取，缺一处就会出现「界面关了、检索还开着」：
+      - ``config.ENABLE_*``：运行期读 config 属性的模块；
+      - ``registry.ENABLE_*``：registry 导入时 ``from config import ENABLE_*``
+        拷贝了值，只改 config 不影响它构造内置源（此前侧边栏开关须重启生效的原因）；
+      - 注册表单例与 UI 缓存：清掉后下次取源按新开关重建。
+    """
+    try:
+        import config as _app_cfg
+        for key, val in toggles.items():
+            setattr(_app_cfg, key, bool(val))
+    except Exception as e:
+        logger.warning(f"同步 config 源开关失败: {e}")
+    try:
+        from intelnexus.core.search import registry as _reg_mod
+        for key, val in toggles.items():
+            if hasattr(_reg_mod, key):
+                setattr(_reg_mod, key, bool(val))
+    except Exception as e:
+        logger.warning(f"同步 registry 源开关失败: {e}")
+    try:
+        from intelnexus.core.search.registry import reset_registry_cache
+        reset_registry_cache()
+    except Exception:
+        pass
+    try:
+        from intelnexus.ui._caches import cached_registry
+        cached_registry.clear()
+    except Exception:
+        pass
+
+
+def set_source_toggle(key: str, value: bool) -> bool:
+    """切换单个源开关并立即生效（数据源列表行内开关与侧边栏「源开关」共用）。"""
+    if key not in _SOURCE_TOGGLE_DEFAULTS:
+        logger.warning(f"未知的源开关: {key}")
+        return False
+    toggles = get_source_toggles()
+    toggles[key] = bool(value)
+    if not save_source_toggles(toggles):
+        return False
+    apply_source_toggles(toggles)
+    return True

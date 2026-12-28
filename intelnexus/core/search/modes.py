@@ -16,9 +16,11 @@ SEARCH_MODES: Dict[str, Tuple[str, str, List[str]]] = {
     "web": ("mode_web", "网页搜索", ["web"]),
     "news": ("mode_news", "新闻资讯", ["news"]),
     "darkweb": ("mode_darkweb", "暗网搜索", ["darkweb"]),
-    "threat": ("mode_threat", "威胁情报", ["threat_intel", "exploit"]),
+    # custom 纳入威胁情报与智能通用分支：用户自定义检索源（custom_sources）
+    # 在默认「智能」模式下也必须被检索，否则只能切「全部来源」才生效。
+    "threat": ("mode_threat", "威胁情报", ["threat_intel", "exploit", "custom"]),
     # 内部模式：智能路由的通用分支（不进侧边栏 radio，仅 resolve_mode 返回）
-    "smart_general": ("mode_smart_general", "智能通用", ["web", "news", "community"]),
+    "smart_general": ("mode_smart_general", "智能通用", ["web", "news", "community", "custom"]),
 }
 
 # 人类可读描述（供 LLM 系统提示词与 CLI 回显使用）
@@ -59,8 +61,8 @@ def resolve_mode(query: str) -> str:
     return "threat" if kind == "security" else SMART_GENERAL_KEY
 
 
-# 通用查询的类别集合（web+news+community；不含暗网与漏洞库）
-GENERAL_CATEGORIES: List[str] = ["web", "news", "community"]
+# 通用查询的类别集合（web+news+community+用户自定义检索源；不含暗网与漏洞库）
+GENERAL_CATEGORIES: List[str] = ["web", "news", "community", "custom"]
 
 
 def get_mode_categories(mode: str) -> List[str]:

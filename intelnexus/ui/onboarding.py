@@ -136,6 +136,7 @@ def _render_step_categories():
 
     # 导航按钮
     col1, col2 = st.columns([1, 4])
+    _step_msg = None
     with col1:
         if st.button(get_text("ob_prev_step"), key="ob_back_step2"):
             st.session_state.onboarding_step = 1
@@ -146,7 +147,10 @@ def _render_step_categories():
                 st.session_state.onboarding_step = 3
                 st.rerun()
             else:
-                st.warning(get_text("ob_pick_one_category"))
+                _step_msg = get_text("ob_pick_one_category")
+    # 提示放在按钮行下方整行，不挤在 4/5 宽按钮列里
+    if _step_msg:
+        st.warning(_step_msg)
 
 
 def _render_step_schedule():

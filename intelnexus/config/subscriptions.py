@@ -38,6 +38,20 @@ def get_all_subscribers() -> List[Dict]:
     return data.get("subscribers", [])
 
 
+def get_primary_email(subscriber: Dict) -> str:
+    """订阅者邮箱的唯一读取入口（卡片展示、搜索、发信都用它）。
+
+    历史数据里邮箱存了两份：顶层 ``email`` 与 ``channels.email.address``。
+    发信原来优先读渠道地址、界面却显示顶层字段，两者一旦漂移就会出现
+    「界面显示的地址」和「邮件实际发往的地址」不一致。统一按
+    「渠道地址优先、缺失回退顶层字段」取值，避免多处各自解读。
+    """
+    sub = subscriber or {}
+    ch = (sub.get("channels") or {}).get("email") or {}
+    addr = ch.get("address") if isinstance(ch, dict) else ""
+    return (addr or sub.get("email") or "").strip()
+
+
 def get_subscriber(subscriber_id: str) -> Optional[Dict]:
     """获取单个订阅用户"""
     subscribers = get_all_subscribers()
@@ -117,7 +131,8 @@ def remove_subscriber(subscriber_id: str) -> bool:
     """
     _ensure_subscriptions_file()
 
-    data = safe_read_json(SUBSCRIPTIONS_FILE)
+    # 同上：读失败（None）时放弃删除，不能把空表写回去抹掉全部订阅者
+    data = read_for_update(SUBSCRIPTIONS_FILE)
     if not data:
         return False
 
@@ -143,7 +158,15 @@ def update_subscriber(subscriber_id: str, updates: Dict) -> bool:
     """
     _ensure_subscriptions_file()
 
-    data = safe_read_json(SUBSCRIPTIONS_FILE)
+    # 读-改-写：用 read_for_update 而不是 safe_read_json。后者读失败返回 {}，
+    # 「找不到订阅者」与「文件被占用/损坏」不可区分；且读锁在读取后即释放，
+    # 后台 update_last_sent 与本函数并发时会各自拿旧快照整体写回、互相覆盖
+    # （表现为刚保存的邮箱被旧值冲回）。返回 None 时一律放弃写入，把
+    # 「静默丢数据」降级为「本次保存失败」。
+    data = read_for_update(SUBSCRIPTIONS_FILE)
+    if data is None:
+        logger.warning("读取 subscriptions.json 失败，放弃更新订阅者（防止覆盖已有数据）")
+        return False
     if not data:
         return False
 

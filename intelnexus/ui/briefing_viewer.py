@@ -133,17 +133,41 @@ def _delete_with_confirm(key: str, label: str = None, help: str = None,
             st.session_state[flag] = True
             st.rerun()
         return False
-    c_yes, c_no = st.columns(2)
-    with c_yes:
+    # 确认按钮用横向容器按内容宽度排列：两等分 columns 嵌进行内窄操作列时，
+    # 「确认删除」「取消」会被压成每字一行的竖条
+    with st.container(horizontal=True, gap="small"):
         confirmed = st.button(get_text("confirm_delete"), key=f"delyes_{key}",
                               type="primary", use_container_width=use_container_width)
-    with c_no:
         cancelled = st.button(get_text("cancel"), key=f"delno_{key}",
                               use_container_width=use_container_width)
     if cancelled:
         st.session_state[flag] = False
         st.rerun()
     return confirmed
+
+
+def _save_entry_to_kb(entry: dict, raw_title: str, briefing_id: str = ""):
+    """把一条简报条目收藏进知识库，返回条目 ID；读失败 / 写盘失败返回 None。
+
+    必须存**原始**标题与来源：页面上用于 unsafe_allow_html 的 title / source 是
+    html.escape 过的展示态，曾原样入库，导致知识库里出现 ``Don&#x27;t`` 这类被
+    转义的标题——知识库页再转义一次显示成 ``&amp;#x27;``，还会污染检索文本、
+    LLM 上下文和转 Topic 后的搜索词。
+    """
+    from intelnexus.config.knowledge_base import add_item
+    return add_item(
+        item_type="briefing_entry",
+        title=raw_title or get_text("untitled"),
+        url=entry.get("url", "") or "",
+        content=entry.get("description", ""),
+        source=entry.get("source", "Unknown") or "Unknown",
+        category=entry.get("category", "unknown"),
+        tags=[],
+        metadata={
+            "briefing_id": briefing_id,
+            "credibility_score": entry.get("credibility_score", 0.5),
+        },
+    )
 
 
 def render_briefing_preview():
@@ -378,10 +402,13 @@ def render_briefing_entries():
 
     # 反馈身份选择器：把反馈/点击归到具体订阅者（分析统计与个性化推送依赖真实身份数据）
     try:
-        from intelnexus.config.subscriptions import get_all_subscribers
+        from intelnexus.config.subscriptions import get_all_subscribers, get_primary_email
         _subs_for_identity = get_all_subscribers()
     except ImportError:
         _subs_for_identity = []
+
+        def get_primary_email(_sub):
+            return (_sub or {}).get("email", "")
     _identity_options = [""] + [s.get("id", "") for s in _subs_for_identity]
 
     def _fmt_identity(sid: str) -> str:
@@ -393,7 +420,7 @@ def render_briefing_entries():
                 return get_text('feedback_identity_local')
         for s in _subs_for_identity:
             if s.get("id") == sid:
-                return f"{s.get('name', sid)} <{s.get('email', '')}>"
+                return f"{s.get('name', sid)} <{get_primary_email(s)}>"
         return sid
 
     st.selectbox(
@@ -455,6 +482,7 @@ def render_briefing_entries():
                 kb_saved = False
 
         act_cols = st.columns([1, 1, 2.2, 2.5, 3.3])
+        _kb_save_failed = False
         with act_cols[0]:
             if st.button(get_text("feedback_up"),
                          key=f"up_{category}_{filename}_{i}",
@@ -487,22 +515,14 @@ def render_briefing_entries():
                              key=f"kb_{category}_{filename}_{i}",
                              help=get_text("kb_save"),
                              use_container_width=True):
-                    from intelnexus.config.knowledge_base import add_item
-                    add_item(
-                        item_type="briefing_entry",
-                        title=title,
-                        url=entry_url,
-                        content=entry.get("description", ""),
-                        source=source,
-                        category=category,
-                        tags=[],
-                        metadata={
-                            "briefing_id": filename,
-                            "credibility_score": score
-                        }
-                    )
-                    st.toast(get_text("kb_saved_toast"))
-                    st.rerun()
+                    item_id = _save_entry_to_kb(entry, raw_title, briefing_id=filename)
+                    if item_id is None:
+                        # 读失败（放弃写回）或写盘失败：明确告知，不弹「已收藏」
+                        # 提示放到按钮行下方整行渲染：原先在 2.2/10 宽的按钮列里会被折成竖条
+                        _kb_save_failed = True
+                    else:
+                        st.toast(get_text("kb_saved_toast"))
+                        st.rerun()
         with act_cols[3]:
             if st.button(f"{btn_prefix}{get_text('investigate_like_this')}",
                          key=f"forensic_{filename}_{i}",
@@ -521,6 +541,8 @@ def render_briefing_entries():
                     f'<span class="bf-entry-url">{html.escape(url[:90])}</span>',
                     unsafe_allow_html=True,
                 )
+        if _kb_save_failed:
+            st.error(get_text("kb_save_failed"))
 
 
 def _parse_created_at(created_at: str):
@@ -616,11 +638,12 @@ def render_briefing_history():
         st.session_state.setdefault(select_all_key, False)
 
         export_col, purge_col, _ = st.columns([1, 1, 4])
+        _export_empty = False
         with export_col:
             if st.button(get_text("history_export"), key="bf_hist_export_btn", disabled=not filtered):
                 selected = [e["filename"] for e in filtered if st.session_state.get(f"bf_sel_{e['filename']}")]
                 if not selected:
-                    st.warning(get_text("history_export_empty"))
+                    _export_empty = True
                 else:
                     zip_data = history_mgr.export_briefings(selected)
                     if zip_data:
@@ -638,6 +661,9 @@ def render_briefing_history():
                 if n:
                     st.toast(get_text("briefing_purged").format(n=n))
                     st.rerun()
+        # 「未勾选条目」提示放在按钮行下方整行：原先在 1/6 宽的按钮列里会折成竖条
+        if _export_empty:
+            st.warning(get_text("history_export_empty"))
 
         # ---- 分页（与搜索历史共用 pagers；差量树治理同源）----
         from intelnexus.ui.pagers import paginate_entries, render_pager
@@ -748,6 +774,125 @@ def delete_briefing(filename: str):
 # ============================================================
 
 
+def _invalidate_source_caches() -> None:
+    """数据源增删改/启停/用途切换后失效注册表缓存。
+
+    registry 单例按构造参数缓存、不随 sources.json 变化；UI 层另有
+    cache_resource 包装。不失效则新源在重启进程前不会进入检索与健康面板。
+    """
+    try:
+        from intelnexus.core.search.registry import reset_registry_cache
+        reset_registry_cache()
+    except Exception:
+        pass
+    try:
+        from intelnexus.ui._caches import cached_registry
+        cached_registry.clear()
+    except Exception:
+        pass
+    try:
+        from intelnexus.ui.status_metrics import invalidate_status_metrics
+        invalidate_status_metrics()
+    except Exception:
+        pass
+
+
+def _purpose_badge(purposes) -> str:
+    """用途徽章文案：检索+简报 / 仅检索 / 仅简报。"""
+    has_search = "search" in purposes
+    has_brief = "briefing" in purposes
+    if has_search and has_brief:
+        return get_text("purpose_badge_both")
+    if has_search:
+        return get_text("purpose_badge_search")
+    return get_text("purpose_badge_briefing")
+
+
+#: 内置检索通道（代码注册）→ 源开关 ENV 键。未列出的（Web/News/SecRSS/
+#: TechCommunity/Qianxin）随检索器常开，无开关。DarkWeb 的开关语义是
+#: 「暗网增强（智能模式也会并查暗网）」，不是移除暗网通道。
+_BUILTIN_TOGGLE_KEYS = {
+    "DarkWeb": "ENABLE_DARKWEB",
+    "NVD": "ENABLE_NVD",
+    "CISA_KEV": "ENABLE_CISA_KEV",
+    "CNVD": "ENABLE_CNVD",
+    "arXiv": "ENABLE_ARXIV",
+    "HuggingFace": "ENABLE_HUGGINGFACE",
+    "AlienVault_OTX": "ENABLE_OTX",
+    "HackerNews": "ENABLE_HN",
+    "ExploitDB": "ENABLE_EXPLOITDB",
+    "Xiaohongshu": "ENABLE_XIAOHONGSHU",
+}
+
+
+def _builtin_cat_label(category: str) -> str:
+    """内置通道的源类别显示名（缺失回退原始类别或占位）。"""
+    key = f"src_cat_{category}"
+    label = get_text(key)
+    if label and label != key:
+        return label
+    return category or "—"
+
+
+def _builtin_channel_rows() -> list:
+    """内置检索通道行数据：[{name, category, toggle_key, enabled}]。
+
+    来源是 UI 缓存的注册表单例 ``_builtin``（代码注册、随检索器启用）；
+    测试里 cached_registry 被打桩为空时返回空列表，列表自然只剩自定义源。
+    """
+    try:
+        from intelnexus.config.search_settings import (
+            get_news_api_key, get_source_toggles)
+        from intelnexus.ui._caches import cached_registry
+        reg = cached_registry(news_api_key=get_news_api_key())
+        builtin = list(getattr(reg, "_builtin", None) or [])
+        if not builtin:
+            # 兼容只暴露 all_sources() 的替身：排除用户源后剩下的即内置通道
+            user_names = {
+                getattr(s, "name", "")
+                for s in (getattr(reg, "_user_sources", None) or [])
+            }
+            builtin = [
+                s for s in (reg.all_sources() or [])
+                if getattr(s, "name", "") not in user_names
+            ]
+        toggles = get_source_toggles()
+        rows = []
+        for src in builtin:
+            name = str(getattr(src, "name", "") or "")
+            if not name:
+                continue
+            key = _BUILTIN_TOGGLE_KEYS.get(name)
+            rows.append({
+                "name": name,
+                "category": str(getattr(src, "category", "") or ""),
+                "toggle_key": key,
+                # 有开关的按开关值；常开的无开关，恒为启用
+                "enabled": bool(toggles.get(key, True)) if key else True,
+            })
+        return rows
+    except Exception as e:
+        logger.debug(f"内置检索通道读取失败: {e}")
+        return []
+
+
+def _last_test_text(source_model: dict) -> str:
+    """列表行的「上次测试」文案（手动测试落盘的 last_test 字段）。"""
+    last = source_model.get("last_test")
+    if not isinstance(last, dict) or not last.get("ts"):
+        return get_text("source_never_tested")
+    ts = str(last.get("ts", ""))[:16].replace("T", " ")
+    status = get_text("source_ok") if last.get("success") else get_text("source_fail")
+    if last.get("success"):
+        return get_text("source_last_test").format(
+            ts=ts, status=status, latency=int(last.get("latency_ms") or 0))
+    text = get_text("source_last_test_fail").format(ts=ts, status=status)
+    reason = str(last.get("message") or "").strip()
+    if reason:
+        text += f" · {reason[:60]}"
+    return text
+
+
 def render_data_sources_panel():
     """数据源管理面板（蓝色标签条）"""
     st.markdown(f'''
@@ -759,7 +904,11 @@ def render_data_sources_panel():
     ''', unsafe_allow_html=True)
 
     try:
-        from intelnexus.config.sources import get_all_sources, add_source, remove_source, toggle_source, update_source, test_source
+        from intelnexus.config.sources import (
+            get_all_sources, add_source, remove_source, toggle_source,
+            update_source, test_source, record_test_result, source_purposes,
+            PURPOSE_SEARCH, PURPOSE_BRIEFING,
+        )
         SOURCES_AVAILABLE = True
     except ImportError:
         SOURCES_AVAILABLE = False
@@ -770,94 +919,140 @@ def render_data_sources_panel():
         return
 
     with st.expander(get_text("add_data_source")):
+        source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
+        # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
+        # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
+        _pcol1, _pcol2 = st.columns(2)
+        with _pcol1:
+            _p_search = st.checkbox(get_text("purpose_search"), value=True,
+                                    key="bf_source_purpose_search")
+        with _pcol2:
+            _p_brief = st.checkbox(get_text("purpose_briefing"), value=False,
+                                   key="bf_source_purpose_briefing")
+        _type_labels = [
+            get_text("source_type_rss"),
+            get_text("source_type_web"),
+            get_text("source_type_onion"),
+        ]
         source_type = st.selectbox(
             get_text("source_type"),
-            [get_text("source_type_rss"), get_text("source_type_web")],
+            _type_labels,
             key="bf_source_type_selector"
         )
-        source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
-        source_url = st.text_input(get_text("source_url"), key="bf_source_url_input")
+        _url_ph = {
+            get_text("source_type_rss"): get_text("source_url_ph_rss"),
+            get_text("source_type_web"): get_text("source_url_ph_web"),
+            get_text("source_type_onion"): get_text("source_url_ph_onion"),
+        }.get(source_type, "")
+        source_url = st.text_input(get_text("source_url"), key="bf_source_url_input",
+                                   placeholder=_url_ph)
 
         # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
         categories = _watch_category_options()
-        source_category = st.selectbox(
-            get_text("source_category"),
-            list(categories.keys()),
-            format_func=lambda x: categories[x],
-            key="bf_source_category_selector"
-        )
+        if _p_brief:
+            # 关注点只在勾了简报时出现，且必选（不预选）：它决定源进哪份关注点简报；
+            # collector 只遍历真实关注点 id，空归属会被静默丢弃、永远不会被采集
+            source_category = st.selectbox(
+                get_text("source_category"),
+                list(categories.keys()),
+                index=None,
+                placeholder=get_text("source_category_placeholder"),
+                format_func=lambda x: categories[x],
+                key="bf_source_category_selector"
+            ) if categories else None
+        else:
+            # 仅检索的源不归属关注点（搜索侧按源类别 custom 参与，不看关注点）
+            source_category = "custom"
+
+        _is_onion = source_type == get_text("source_type_onion")
+        _requires_proxy, _auth = None, None
+        if _is_onion:
+            with st.expander(get_text("source_advanced")):
+                _requires_proxy = st.checkbox(
+                    get_text("source_requires_proxy"), value=True, key="bf_source_proxy")
+                _auth_none, _auth_basic, _auth_cookie = (
+                    get_text("source_auth_none"),
+                    get_text("source_auth_basic"),
+                    get_text("source_auth_cookie"),
+                )
+                _auth_sel = st.selectbox(
+                    get_text("source_auth_type"),
+                    [_auth_none, _auth_basic, _auth_cookie],
+                    key="bf_source_auth_type",
+                )
+                if _auth_sel == _auth_basic:
+                    _au = st.text_input(get_text("source_auth_user"),
+                                        key="bf_source_auth_user").strip()
+                    _ap = st.text_input(get_text("source_auth_pass"), type="password",
+                                        key="bf_source_auth_pass")
+                    if _au and _ap:
+                        import base64 as _b64
+                        # 与 UserSource._fetch_onion 的读取约定一致：密码存 base64
+                        _auth = {
+                            "type": "basic", "username": _au,
+                            "password": _b64.b64encode(_ap.encode("utf-8")).decode("utf-8"),
+                        }
+                elif _auth_sel == _auth_cookie:
+                    _ac = st.text_input(get_text("source_auth_cookie"),
+                                        placeholder=get_text("source_auth_cookie_ph"),
+                                        key="bf_source_auth_cookie")
+                    _cookies = {}
+                    for _part in _ac.split(";"):
+                        if "=" in _part:
+                            _ck, _cv = _part.split("=", 1)
+                            if _ck.strip():
+                                _cookies[_ck.strip()] = _cv.strip()
+                    if _cookies:
+                        _auth = {"type": "cookie", "cookies": _cookies}
 
         if st.button(get_text("add_source"), key="bf_add_source_btn"):
             source_name, source_url = source_name.strip(), source_url.strip()
-            if source_name and source_url:
-                # 入库前 URL 安全校验；校验器不可用时放行原流程（库层 add_source 内仍有兜底校验）
-                try:
-                    from intelnexus.core.security.url_guard import validate_external_url
-                    _url_ok, _url_reason = validate_external_url(source_url)
-                except Exception:
-                    _url_ok, _url_reason = True, ""
-                if not _url_ok:
-                    st.error(get_text(f"sec_url_{_url_reason}"))
+            _purposes = []
+            if _p_search:
+                _purposes.append(PURPOSE_SEARCH)
+            if _p_brief:
+                _purposes.append(PURPOSE_BRIEFING)
+            if not source_name or not source_url:
+                st.warning(get_text("fill_fields"))
+            elif not _purposes:
+                st.warning(get_text("purpose_required"))
+            elif _p_brief and not source_category:
+                st.error(get_text("source_category_required"))
+            else:
+                _ft = (
+                    "rss" if source_type == get_text("source_type_rss")
+                    else ("onion" if _is_onion else "web_engine")
+                )
+                _stype = "rss" if _ft == "rss" else "web"
+                if (_ft == "web_engine" and PURPOSE_SEARCH in _purposes
+                        and "{query}" not in source_url):
+                    # 勾选检索的网页模板必须带 {query}，否则检索时永远空结果
+                    st.error(get_text("source_query_required"))
                 else:
-                    type_val = "rss" if source_type == get_text("source_type_rss") else "web"
-                    if add_source(type_val, source_name, source_url, source_category):
+                    # 入库前 URL 安全校验；校验器不可用时放行原流程（库层 add_source 内仍有兜底校验）
+                    try:
+                        from intelnexus.core.security.url_guard import validate_external_url
+                        _url_ok, _url_reason = validate_external_url(source_url)
+                    except Exception:
+                        _url_ok, _url_reason = True, ""
+                    if not _url_ok:
+                        st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif add_source(_stype, source_name, source_url,
+                                    source_category or "custom", fetch_type=_ft,
+                                    purposes=_purposes, requires_proxy=_requires_proxy,
+                                    auth=_auth):
+                        _invalidate_source_caches()
                         _flash_then_rerun(get_text("source_added"))
                     else:
                         st.error(get_text("source_add_failed"))
-            else:
-                st.warning(get_text("fill_fields"))
 
     sources = get_all_sources()
-    all_sources_list = sources.get("subscription_sources", []) + sources.get("custom_sources", [])
-
-    # 精选情报源一键导入（内置经过验证的 12 个一手 RSS 源，按关注点分组）
-    with st.expander(get_text("preset_import_title")):
-        st.caption(get_text("preset_import_hint"))
-        try:
-            from intelnexus.config.watch_categories import get_all_categories as _gac_wc
-            _wc_names = {cid: c.get("name", cid) for cid, c in _gac_wc().items()}
-        except Exception:
-            _wc_names = {}
-        preset_cats = {
-            "cyber_vuln": _wc_names.get("cyber_vuln", "网络安全漏洞"),
-            "threat_intel": "威胁情报",
-            "ai_news": "AI 资讯",
-            "general_tech": "综合科技",
-        }
-        sel = st.multiselect(
-            get_text("preset_select"),
-            options=list(preset_cats.keys()),
-            format_func=lambda c: preset_cats.get(c, c),
-            key="bf_preset_cats",
-        )
-        if st.button(get_text("preset_import_btn"), key="bf_preset_btn"):
-            import xml.etree.ElementTree as ET
-            opml_path = os.path.join("presets", "intel_feeds.opml")
-            if not os.path.exists(opml_path):
-                st.error("presets/intel_feeds.opml 不存在")
-            elif not sel:
-                st.warning(get_text("fill_fields"))
-            else:
-                tree = ET.parse(opml_path)
-                added = 0
-                _pairs = []
-                for _body in tree.iter("body"):
-                    for _group in list(_body):
-                        _glabel = _group.get("text", "")
-                        for _child in list(_group):
-                            _pairs.append((_glabel, _child))
-                for _glabel, outline in _pairs:
-                    xml_url = outline.get("xmlUrl")
-                    if not xml_url:
-                        continue
-                    cat_for_feed = _glabel
-                    if cat_for_feed is None or cat_for_feed not in sel:
-                        continue
-                    ok = add_source("rss", outline.get("text", "feed"), xml_url,
-                                    cat_for_feed, fetch_type="rss")
-                    added += 1 if ok else 0
-                # 重绘让下方的数据源列表立即显示新导入的源；提示经 flash 带到重绘之后
-                _flash_then_rerun(get_text("preset_imported").format(added=added))
+    # 保留段位信息：无 purposes 字段的旧数据按段位推断用途
+    _entries = []
+    for _bucket in ("subscription_sources", "custom_sources"):
+        for _s in sources.get(_bucket, []):
+            _entries.append((_s, source_purposes(_s, _bucket)))
+    all_sources_list = [s for s, _ in _entries]
 
     # OPML 批量导入 RSS
     with st.expander(get_text("import_opml")):
@@ -888,8 +1083,13 @@ def render_data_sources_panel():
         elif opml_file is not None and not _cats_now:
             st.info(get_text("no_watch_categories"))
 
-    if all_sources_list:
+    # 内置检索通道（代码注册）与自定义源并入同一张列表：用户视角的「数据源」就是
+    # 自己加的 + 系统自带的检索通道；拆成两处会出现「筛参与检索 0 行、侧边栏却 12 行」
+    builtin_rows = _builtin_channel_rows()
+    if builtin_rows or all_sources_list:
         with st.expander(get_text("manage_sources")):
+            if builtin_rows:
+                st.caption(get_text("builtin_sources_hint"))
             # 搜索过滤
             _src_search = st.text_input(
                 get_text("search_placeholder"),
@@ -898,12 +1098,53 @@ def render_data_sources_panel():
                 label_visibility="collapsed",
             )
             _src_query = _src_search.strip().lower()
-            _filtered_src = [
-                s for s in all_sources_list
-                if not _src_query
-                or _src_query in s.get("name", "").lower()
-                or _src_query in s.get("url", "").lower()
-            ]
+            _purpose_all, _purpose_inc, _purpose_exc = (
+                get_text("purpose_all"),
+                get_text("purpose_filter_search"),
+                get_text("purpose_filter_briefing"),
+            )
+            _purpose_filter = st.selectbox(
+                get_text("source_filter_purpose"),
+                [_purpose_all, _purpose_inc, _purpose_exc],
+                key="bf_src_purpose_filter",
+            )
+            _filtered_entries = []
+            for _s, _ps in _entries:
+                if _src_query and not (
+                    _src_query in _s.get("name", "").lower()
+                    or _src_query in _s.get("url", "").lower()
+                ):
+                    continue
+                if _purpose_filter == _purpose_inc and PURPOSE_SEARCH not in _ps:
+                    continue
+                if _purpose_filter == _purpose_exc and PURPOSE_BRIEFING not in _ps:
+                    continue
+                _filtered_entries.append((_s, _ps))
+            _filtered_src = [s for s, _ in _filtered_entries]
+
+            # 内置通道只参与「检索」用途：筛「用于简报」时不出现
+            _filtered_builtin = []
+            if _purpose_filter != _purpose_exc:
+                for _b in builtin_rows:
+                    if _src_query and not (
+                        _src_query in _b["name"].lower()
+                        or _src_query in _builtin_cat_label(_b["category"]).lower()
+                    ):
+                        continue
+                    _filtered_builtin.append(_b)
+
+            # 搜索源健康点（一次读盘）：仅参与检索的源有健康统计，简报源无
+            try:
+                from intelnexus.core.search.health import get_health_map
+                from intelnexus.ui.health_view import (
+                    dot_class as _hv_dot_class, sample_count as _hv_sample_count,
+                )
+                _hn = [_b["name"] for _b in _filtered_builtin] + [
+                    _s.get("name", "") for _s, _ps in _filtered_entries
+                    if PURPOSE_SEARCH in _ps]
+                _health_map = get_health_map(_hn) if _hn else {}
+            except Exception:
+                _health_map, _hv_dot_class, _hv_sample_count = {}, None, None
 
             # 批量测试
             if st.button(get_text("batch_test"), key="bf_src_batch_test"):
@@ -954,6 +1195,15 @@ def render_data_sources_panel():
                                     )
                             except Exception:
                                 pass
+                            # 所有源（含仅简报）都落一条「上次测试」痕迹
+                            try:
+                                record_test_result(
+                                    _bs.get("id", ""), bool(_br.get("success")),
+                                    float(_br.get("latency_ms") or 0),
+                                    str(_br.get("message") or ""),
+                                )
+                            except Exception:
+                                pass
                 finally:
                     # 中途异常也不残留旗标、不遗漏缓存失效；部分结果同样持久化。
                     # 各步独立兜底，单步失败不影响其余清理（RerunException 会跳过后续语句，
@@ -986,29 +1236,100 @@ def render_data_sources_panel():
                         unsafe_allow_html=True,
                     )
 
-            for source in _filtered_src:
+            if builtin_rows and not _entries:
+                st.markdown(
+                    f"<p class='bf-hint'>{get_text('no_custom_sources')}</p>",
+                    unsafe_allow_html=True,
+                )
+
+            # ---- 内置检索通道行（只读 + 行内启停，开关与侧边栏「源开关」同源）----
+            for _b in _filtered_builtin:
+                _bname = _b["name"]
+                _b_info, _b_toggle, _b_actions = st.columns([3, 1, 3])
+                with _b_info:
+                    _bdot = ""
+                    if _hv_dot_class is not None:
+                        _bhe = _health_map.get(_bname)
+                        if _bhe is not None and (
+                                _hv_sample_count(_bhe) > 0
+                                or getattr(_bhe, "last_attempt", None)):
+                            _bdot = f'<span class="status-dot {_hv_dot_class(_bhe)}"></span> '
+                    st.markdown(
+                        f'{_bdot}**{html.escape(_bname)}**　'
+                        f'`{get_text("purpose_badge_builtin")}`　'
+                        f'`{get_text("purpose_badge_search")}`',
+                        unsafe_allow_html=True,
+                    )
+                    st.caption(
+                        f'{_builtin_cat_label(_b["category"])} · '
+                        f'{get_text("builtin_row_note")}'
+                    )
+                with _b_toggle:
+                    if _b["toggle_key"]:
+                        _b_on = st.toggle(
+                            get_text("enabled_label"), value=_b["enabled"],
+                            key=f"bf_btoggle_{_bname}",
+                            label_visibility="collapsed",
+                        )
+                        if _b_on != _b["enabled"]:
+                            try:
+                                from intelnexus.config.search_settings import (
+                                    set_source_toggle)
+                                set_source_toggle(_b["toggle_key"], _b_on)
+                            except Exception as e:
+                                logger.warning(
+                                    f"内置通道开关保存失败 {_b['toggle_key']}: {e}")
+                            _invalidate_source_caches()
+                            st.rerun()
+                    else:
+                        st.caption(get_text("builtin_row_always_on"))
+                with _b_actions:
+                    st.caption(get_text("builtin_row_readonly"))
+
+            for source, _ps in _filtered_entries:
                 col_info, col_toggle, col_actions = st.columns([3, 1, 3])
                 with col_info:
-                    st.write(f"**{html.escape(str(source['name']))}**")
-                    _type_label = "RSS" if source.get("fetch_type") == "rss" else get_text("source_type_web")
+                    _dot = ""
+                    if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
+                        _he = _health_map.get(source.get("name", ""))
+                        if _he is not None and (
+                                _hv_sample_count(_he) > 0
+                                or getattr(_he, "last_attempt", None)):
+                            _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
+                    st.markdown(
+                        f'{_dot}**{html.escape(str(source["name"]))}**　`{_purpose_badge(_ps)}`',
+                        unsafe_allow_html=True,
+                    )
+                    _ft_now = source.get("fetch_type", "web_engine")
+                    _type_label = {
+                        "rss": "RSS",
+                        "onion": get_text("source_type_onion"),
+                    }.get(_ft_now, get_text("source_type_web"))
                     _cat_label = categories.get(source.get("category", ""), source.get("category", "—"))
                     st.caption(f"[{_type_label}] {_cat_label} · {source['url'][:60]}...")
+                    st.caption(_last_test_text(source))
                 with col_toggle:
                     enabled = st.toggle(get_text("enabled_label"), value=source.get("enabled", True), key=f"bf_toggle_{source['id']}", label_visibility="collapsed")
                     if enabled != source.get("enabled", True):
                         toggle_source(source['id'], enabled)
+                        _invalidate_source_caches()
                         st.rerun()
+                _test_result = None
                 with col_actions:
                     act_cols = st.columns(3)
                     with act_cols[0]:
                         if st.button(get_text("test_source_btn"), key=f"bf_test_{source['id']}",
                                      help=get_text("test_source_help")):
                             fetch_type = source.get("fetch_type", "web_engine")
-                            result = test_source(source['url'], fetch_type)
-                            if result["success"]:
-                                st.success(result["message"])
-                            else:
-                                st.error(result["message"])
+                            _test_result = test_source(source['url'], fetch_type)
+                            try:
+                                record_test_result(
+                                    source['id'], bool(_test_result.get("success")),
+                                    float(_test_result.get("latency_ms") or 0),
+                                    str(_test_result.get("message") or ""),
+                                )
+                            except Exception:
+                                pass
                     with act_cols[1]:
                         if st.button(get_text("edit"), key=f"bf_edit_{source['id']}",
                                      help=get_text("edit_source_help")):
@@ -1017,7 +1338,17 @@ def render_data_sources_panel():
                     with act_cols[2]:
                         if _delete_with_confirm(f"src_{source['id']}"):
                             if remove_source(source['id']):
+                                _invalidate_source_caches()
                                 st.rerun()
+
+                # 测试结果占满整行：原先在 3/7 列里再切 1/3（约 130px）的按钮格里，
+                # 长消息会被折成竖条
+                if _test_result is not None:
+                    _tmsg = str(_test_result.get("message") or "")
+                    if _test_result.get("success"):
+                        st.success(_tmsg)
+                    else:
+                        st.error(_tmsg)
 
                 # 编辑表单
                 if st.session_state.get(f"editing_source_{source['id']}"):
@@ -1025,31 +1356,70 @@ def render_data_sources_panel():
                         st.caption(get_text("edit_label"))
                         edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
                         edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
-                        cat_options = list(categories.keys())
-                        edit_cat = st.selectbox(
-                            get_text("category_label"),
-                            cat_options,
-                            index=cat_options.index(source.get('category', 'ai_gov_usage')) if source.get('category') in cat_options else 0,
-                            format_func=lambda x: categories[x],
-                            key=f"bf_edit_cat_{source['id']}"
-                        )
+                        _ec1, _ec2 = st.columns(2)
+                        with _ec1:
+                            edit_search = st.checkbox(
+                                get_text("purpose_search"),
+                                value=PURPOSE_SEARCH in _ps,
+                                key=f"bf_edit_search_{source['id']}")
+                        with _ec2:
+                            edit_brief = st.checkbox(
+                                get_text("purpose_briefing"),
+                                value=PURPOSE_BRIEFING in _ps,
+                                key=f"bf_edit_brief_{source['id']}")
+                        # 关注点随「用于简报订阅」显隐：纯检索源不显示、保存时不改归属
+                        # （此前无论用途都显示且保存时无条件写入，给纯检索源改个名字
+                        # 会被静默改成第一个关注点）；勾了简报则必选（预填原归属）
+                        _cat_ids = list(categories.keys())
+                        edit_cat = source.get("category", "")
+                        if edit_brief and _cat_ids:
+                            edit_cat = st.selectbox(
+                                get_text("source_category"),
+                                _cat_ids,
+                                index=(_cat_ids.index(source.get("category"))
+                                       if source.get("category") in _cat_ids else None),
+                                placeholder=get_text("source_category_placeholder"),
+                                format_func=lambda x: categories[x],
+                                key=f"bf_edit_cat_{source['id']}"
+                            )
                         ecol1, ecol2 = st.columns(2)
+                        _save_err = None
                         with ecol1:
                             if st.button(get_text("save"), key=f"bf_save_{source['id']}"):
                                 # 先归一化再判空：只输入空格的名称/URL 不是有效输入
                                 name, url = edit_name.strip(), edit_url.strip()
+                                _new_purposes = []
+                                if edit_search:
+                                    _new_purposes.append(PURPOSE_SEARCH)
+                                if edit_brief:
+                                    _new_purposes.append(PURPOSE_BRIEFING)
                                 if not name or not url:
-                                    st.warning(get_text("fill_fields"))
+                                    _save_err = ("warning", get_text("fill_fields"))
+                                elif not _new_purposes:
+                                    _save_err = ("warning", get_text("purpose_required"))
+                                elif edit_brief and not edit_cat:
+                                    _save_err = ("error", get_text("source_category_required"))
+                                elif (source.get("fetch_type") == "web_engine"
+                                      and PURPOSE_SEARCH in _new_purposes
+                                      and "{query}" not in url):
+                                    _save_err = ("error", get_text("source_query_required"))
                                 # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
-                                elif update_source(source['id'], {"name": name, "url": url, "category": edit_cat}):
+                                elif update_source(source['id'], {
+                                        "name": name, "url": url,
+                                        "category": edit_cat if edit_brief else "custom",
+                                        "purposes": list(_new_purposes)}):
+                                    _invalidate_source_caches()
                                     st.session_state[f"editing_source_{source['id']}"] = False
                                     st.rerun()
                                 else:
-                                    st.error(get_text("sec_url_rejected"))
+                                    _save_err = ("error", get_text("sec_url_rejected"))
                         with ecol2:
                             if st.button(get_text("cancel"), key=f"bf_cancel_{source['id']}"):
                                 st.session_state[f"editing_source_{source['id']}"] = False
                                 st.rerun()
+                        # 校验提示占满表单宽度：原先在 1/2 宽的按钮列里会折成竖条
+                        if _save_err:
+                            getattr(st, _save_err[0])(_save_err[1])
     else:
         st.markdown(
             f"<p class='bf-hint'>{get_text('no_sources')} —— {get_text('welcome_step_sources_desc')}</p>",
@@ -1059,27 +1429,29 @@ def render_data_sources_panel():
     st.markdown('</div>', unsafe_allow_html=True)
 
 
-def _trigger_manual_push(subscriber_id: str) -> None:
+def _trigger_manual_push(subscriber_id: str) -> tuple:
     """「立即推送」：交给调度器在后台为该订阅者生成并推送（与定时任务同一条链路）。
 
     采集 → 生成 → 推送耗时可达数分钟，不能在脚本线程里同步执行（页面会一直
     显示运行中），所以放到后台线程；调度器自身对同一订阅者有重入保护。推送
     结果由调度器写入推送日志，可在「数据分析」查看。
+
+    返回 ``(alert_level, message)`` 而不在函数里直接渲染：调用点位于行内窄列，
+    提示必须在卡片整行宽度下显示，否则会被逐字折行成竖条。
     """
     try:
         from intelnexus.briefing.scheduler_registry import get_scheduler
         sched_obj = get_scheduler()
         if not callable(getattr(sched_obj, "trigger_now", None)):
-            st.warning(get_text("sched_off"))
-            return
+            return ("warning", get_text("sched_off"))
         threading.Thread(
             target=sched_obj.trigger_now, args=(subscriber_id,),
             name="briefing-manual-push", daemon=True,
         ).start()
-        st.success(get_text("manual_push_triggered"))
+        return ("success", get_text("manual_push_triggered"))
     except Exception as e:
         logger.error("Manual push trigger failed for %s: %s", subscriber_id, e)
-        st.error(get_text("manual_push_failed"))
+        return ("error", get_text("manual_push_failed"))
 
 
 def render_subscriptions_panel():
@@ -1093,7 +1465,10 @@ def render_subscriptions_panel():
     ''', unsafe_allow_html=True)
 
     try:
-        from intelnexus.config.subscriptions import get_all_subscribers, add_subscriber, remove_subscriber, update_subscriber
+        from intelnexus.config.subscriptions import (
+            get_all_subscribers, add_subscriber, remove_subscriber, update_subscriber,
+            get_primary_email,
+        )
         SUBSCRIPTION_AVAILABLE = True
     except ImportError:
         SUBSCRIPTION_AVAILABLE = False
@@ -1117,7 +1492,8 @@ def render_subscriptions_panel():
             smtp_server = st.text_input(
                 get_text("smtp_server"),
                 value=stored_cfg.get("smtp_server", ""),
-                key="bf_smtp_server_input"
+                key="bf_smtp_server_input",
+                autocomplete="off",
             )
             smtp_port = st.number_input(
                 get_text("smtp_port"),
@@ -1128,13 +1504,16 @@ def render_subscriptions_panel():
             smtp_username = st.text_input(
                 get_text("smtp_username"),
                 value=stored_cfg.get("username", ""),
-                key="bf_smtp_username_input"
+                key="bf_smtp_username_input",
+                autocomplete="off"
             )
             smtp_password = st.text_input(
                 get_text("smtp_password"),
                 value=stored_cfg.get("password", ""),
                 type="password",
-                key="bf_smtp_password_input"
+                key="bf_smtp_password_input",
+                # new-password 阻止浏览器密码管理器把旧密码视觉回填但不通知前端
+                autocomplete="new-password"
             )
         smtp_use_tls = st.checkbox(
             get_text("smtp_use_tls"),
@@ -1156,12 +1535,31 @@ def render_subscriptions_panel():
                 st.error(get_text("save_failed"))
 
         st.caption(get_text("smtp_settings_hint"))
-        test_to = st.text_input(get_text("test_email_to"), key="bf_test_email_to")
+        # 服务端默认值：优先上次保存的测试收件人，否则用 SMTP 用户名（本身就是邮箱）。
+        # 浏览器（Edge/Chrome）对邮箱类输入框会自动填充——只改外观、不触发输入事件，
+        # 服务端读到的仍是空串；autocomplete="off" 拦不住，故必须给出非空默认值。
+        _saved_test_to = str(stored_cfg.get("test_to") or "").strip()
+        _default_test_to = _saved_test_to or (
+            smtp_username.strip() if "@" in smtp_username.strip() else ""
+        )
+        test_to = st.text_input(get_text("test_email_to"), value=_default_test_to,
+                                key="bf_test_email_to", autocomplete="off")
         if st.button(get_text("send_test_email"), key="bf_send_test_email_btn"):
             cfg_now = _collect_email_cfg()
-            if not cfg_now["smtp_server"] or not cfg_now["username"] \
-                    or not cfg_now["password"] or not test_to.strip():
-                st.warning(get_text("fill_fields"))
+            # 逐项列出缺失字段：旧版只说「请填写所有必填字段」，浏览器自动填充
+            # 只改外观不触发输入事件时，用户看着满格却无从判断缺哪项
+            _missing = []
+            if not cfg_now["smtp_server"]:
+                _missing.append(get_text("smtp_server"))
+            if not cfg_now["username"]:
+                _missing.append(get_text("smtp_username"))
+            if not cfg_now["password"]:
+                _missing.append(get_text("smtp_password"))
+            if not test_to.strip():
+                _missing.append(get_text("test_email_to"))
+            if _missing:
+                st.warning(get_text("email_test_missing_fields").format(
+                    fields="、".join(_missing)))
             else:
                 save_email_settings(cfg_now)
                 with st.spinner(get_text("testing")):
@@ -1263,57 +1661,94 @@ def render_subscriptions_panel():
                 s for s in subscribers
                 if not _sub_query
                 or _sub_query in s.get("name", "").lower()
-                or _sub_query in s.get("email", "").lower()
+                or _sub_query in get_primary_email(s).lower()
             ]
 
             for sub in _filtered_sub:
-                col_info, col_status, col_actions = st.columns([3, 1, 3])
-                with col_info:
-                    st.write(f"**{sub['name']}**")
-                    st.caption(sub['email'])
-                with col_status:
-                    status = "<span class='status-dot active'></span>" if sub.get("schedule", {}).get("enabled") else "<span class='status-dot error'></span>"
-                    st.write(status, unsafe_allow_html=True)
-                with col_actions:
-                    act_cols = st.columns(3)
-                    with act_cols[0]:
-                        if st.button(get_text("manual_push_now"), key=f"bf_push_{sub['id']}",
-                                     help=get_text("manual_push")):
-                            _trigger_manual_push(sub["id"])
-                    with act_cols[1]:
-                        if st.button(get_text("edit"), key=f"bf_edit_sub_{sub['id']}",
-                                     help=get_text("edit_subscriber_help")):
-                            st.session_state[f"editing_sub_{sub['id']}"] = True
-                            st.rerun()
-                    with act_cols[2]:
-                        if _delete_with_confirm(f"sub_{sub['id']}"):
-                            if remove_subscriber(sub['id']):
-                                from intelnexus.briefing.scheduler_registry import on_subscriber_changed
-                                on_subscriber_changed(sub['id'], "remove")
+                _sid = sub["id"]
+                _confirm_flag = f"confirm_del_sub_{_sid}"
+                _confirming = bool(st.session_state.get(_confirm_flag))
+                _push_feedback = None
+
+                # 每位订阅者一张卡片：信息在左（名称+状态点 / 邮箱），操作在右。
+                # 按钮用横向容器按内容宽度排列，不再塞进等宽三等分窄列
+                # （那样「立即推送」会被截成「立即推…」）。
+                with st.container(key=f"bf_sub_card_{_sid}"):
+                    _info_col, _act_col = st.columns([5, 4], vertical_alignment="center")
+                    with _info_col:
+                        _dot_cls = ("active" if sub.get("schedule", {}).get("enabled")
+                                    else "error")
+                        st.markdown(
+                            f"**{html.escape(str(sub.get('name', '')))}**　"
+                            f"<span class='status-dot {_dot_cls}'></span>",
+                            unsafe_allow_html=True,
+                        )
+                        st.caption(get_primary_email(sub))
+                    with _act_col:
+                        if not _confirming:
+                            with st.container(horizontal=True,
+                                              horizontal_alignment="right", gap="small"):
+                                if st.button(get_text("manual_push_now"), key=f"bf_push_{_sid}",
+                                             help=get_text("manual_push")):
+                                    _push_feedback = _trigger_manual_push(_sid)
+                                if st.button(get_text("edit"), key=f"bf_edit_sub_{_sid}",
+                                             help=get_text("edit_subscriber_help")):
+                                    st.session_state[f"editing_sub_{_sid}"] = True
+                                    st.rerun()
+                                if st.button(get_text("delete"), key=f"delbtn_sub_{_sid}"):
+                                    st.session_state[_confirm_flag] = True
+                                    st.rerun()
+
+                    # 操作反馈占卡片整行宽度（放在列之外），不再被窄列折成竖条
+                    if _push_feedback:
+                        _level, _message = _push_feedback
+                        getattr(st, _level)(_message)
+
+                    # 删除确认条同样占整行：两按钮不再挤在行内按钮子列里
+                    if _confirming:
+                        with st.container(horizontal=True, gap="small"):
+                            if st.button(get_text("confirm_delete"),
+                                         key=f"delyes_sub_{_sid}", type="primary"):
+                                if remove_subscriber(_sid):
+                                    from intelnexus.briefing.scheduler_registry import \
+                                        on_subscriber_changed
+                                    on_subscriber_changed(_sid, "remove")
+                                    st.session_state.pop(_confirm_flag, None)
+                                    st.rerun()
+                            if st.button(get_text("cancel"), key=f"delno_sub_{_sid}"):
+                                st.session_state[_confirm_flag] = False
                                 st.rerun()
 
-                with st.container():
-                    st.caption(get_text("view_details"))
-                    channels = sub.get("channels", {})
-                    active_channels = [k for k, v in channels.items() if isinstance(v, dict) and v.get("enabled")]
-                    schedule = sub.get("schedule", {})
-                    cats = sub.get("categories", [])
+                    # 详情收进真正的 expander（原来是「查看详情」纯文本 caption
+                    # 假链接 + 永远展开的三行列表）
+                    _channels = sub.get("channels", {})
+                    _active_channels = [k for k, v in _channels.items()
+                                        if isinstance(v, dict) and v.get("enabled")]
+                    _schedule = sub.get("schedule", {})
+                    _cats = sub.get("categories", [])
                     _cat_names = _watch_category_options()
-                    st.markdown(
-                        f"- {get_text('push_channels')}: {', '.join(active_channels) or '—'}\n"
-                        f"- {get_text('schedule_settings')}: {schedule.get('time', '—')} ({schedule.get('timezone', '—')})\n"
-                        f"- {get_text('watch_categories')}: {', '.join(_cat_names.get(c, c) for c in cats) if cats else '—'}"
-                    )
+                    with st.expander(get_text("view_details"), expanded=False,
+                                     key=f"bf_sub_details_{_sid}"):
+                        st.markdown(
+                            f"- {get_text('push_channels')}: {', '.join(_active_channels) or '—'}\n"
+                            f"- {get_text('schedule_settings')}: {_schedule.get('time', '—')} ({_schedule.get('timezone', '—')})\n"
+                            f"- {get_text('watch_categories')}: {', '.join(_cat_names.get(c, c) for c in _cats) if _cats else '—'}"
+                        )
 
                 # 编辑表单
+                # 必须整体包在 st.form 里：裸 text_input 的值在失焦/回车时才提交，
+                # 改完直接点「保存」时点击触发的 rerun 可能先跑，保存读到的是旧值；
+                # 表单提交会把所有控件值一次性打包，消除这个时序竞态。
                 if st.session_state.get(f"editing_sub_{sub['id']}"):
-                    with st.container():
+                    _ch = sub.get("channels", {}) or {}
+                    _sch = sub.get("schedule", {}) or {}
+                    with st.form(key=f"bf_edit_sub_form_{sub['id']}", border=True):
                         st.caption(get_text("edit_label"))
-                        edit_name = st.text_input(get_text("name_label"), value=sub['name'], key=f"bf_edit_sub_name_{sub['id']}")
-                        edit_email = st.text_input(get_text("subscriber_email"), value=sub['email'], key=f"bf_edit_sub_email_{sub['id']}")
+                        edit_name = st.text_input(get_text("name_label"), value=sub.get('name', ''),
+                                                  key=f"bf_edit_sub_name_{sub['id']}")
+                        edit_email = st.text_input(get_text("subscriber_email"), value=get_primary_email(sub),
+                                                   key=f"bf_edit_sub_email_{sub['id']}")
 
-                        _ch = sub.get("channels", {})
-                        _sch = sub.get("schedule", {})
                         e_ch1, e_ch2, e_ch3 = st.columns(3)
                         with e_ch1:
                             edit_email_on = st.checkbox(get_text("push_channel_email"),
@@ -1327,23 +1762,21 @@ def render_subscriptions_panel():
                             edit_ding_on = st.checkbox(get_text("push_channel_dingtalk"),
                                                        value=(_ch.get("dingtalk", {}) or {}).get("enabled", False),
                                                        key=f"bf_ech_ding_{sub['id']}")
-                        edit_wecom_webhook = ""
-                        edit_ding_webhook = edit_ding_secret = ""
-                        if edit_wecom_on:
-                            edit_wecom_webhook = st.text_input(
-                                get_text("wecom_webhook"),
-                                value=(_ch.get("wecom", {}) or {}).get("webhook", ""),
-                                key=f"bf_ewh_wecom_{sub['id']}")
-                        if edit_ding_on:
-                            edit_ding_webhook = st.text_input(
-                                get_text("dingtalk_webhook"),
-                                value=(_ch.get("dingtalk", {}) or {}).get("webhook", ""),
-                                key=f"bf_ewh_ding_{sub['id']}")
-                            edit_ding_secret = st.text_input(
-                                get_text("dingtalk_secret"),
-                                value=(_ch.get("dingtalk", {}) or {}).get("secret", ""),
-                                type="password",
-                                key=f"bf_esec_ding_{sub['id']}")
+                        # webhook/secret 在表单内常驻渲染：表单不会因勾选变化即时 rerun，
+                        # 若按勾选条件隐藏，取消勾选再保存时隐藏字段的默认空串会覆盖已存配置
+                        edit_wecom_webhook = st.text_input(
+                            get_text("wecom_webhook"),
+                            value=(_ch.get("wecom", {}) or {}).get("webhook", ""),
+                            key=f"bf_ewh_wecom_{sub['id']}")
+                        edit_ding_webhook = st.text_input(
+                            get_text("dingtalk_webhook"),
+                            value=(_ch.get("dingtalk", {}) or {}).get("webhook", ""),
+                            key=f"bf_ewh_ding_{sub['id']}")
+                        edit_ding_secret = st.text_input(
+                            get_text("dingtalk_secret"),
+                            value=(_ch.get("dingtalk", {}) or {}).get("secret", ""),
+                            type="password",
+                            key=f"bf_esec_ding_{sub['id']}")
 
                         e_sch1, e_sch2 = st.columns(2)
                         with e_sch1:
@@ -1381,46 +1814,55 @@ def render_subscriptions_panel():
 
                         edit_cats = []
                         for cat_id, cat_name in categories.items():
-                            if st.checkbox(cat_name, value=cat_id in cats, key=f"bf_edit_sub_cat_{sub['id']}_{cat_id}"):
+                            if st.checkbox(cat_name, value=cat_id in _cats, key=f"bf_edit_sub_cat_{sub['id']}_{cat_id}"):
                                 edit_cats.append(cat_id)
 
                         ecol1, ecol2 = st.columns(2)
                         with ecol1:
-                            if st.button(get_text("save"), key=f"bf_save_sub_{sub['id']}"):
-                                # 与新增表单同一套校验：必填齐全 + 邮箱格式
-                                name = edit_name.strip()
-                                email = edit_email.strip()
-                                if not name or not email or not edit_days:
-                                    st.warning(get_text("fill_fields"))
-                                elif not re.match(_EMAIL_PATTERN, email):
-                                    st.warning(get_text("invalid_email"))
-                                elif update_subscriber(sub['id'], {
-                                    "name": name,
-                                    "email": email,
-                                    "categories": edit_cats,
-                                    "channels": {
-                                        "email": {"enabled": edit_email_on, "address": email},
-                                        "wecom": {"enabled": edit_wecom_on, "webhook": edit_wecom_webhook},
-                                        "dingtalk": {"enabled": edit_ding_on, "webhook": edit_ding_webhook,
-                                                     "secret": edit_ding_secret}
-                                    },
-                                    "schedule": {
-                                        "time": edit_push_time.strftime("%H:%M"),
-                                        "timezone": edit_tz,
-                                        "days": edit_days,
-                                        "enabled": edit_enabled
-                                    }
-                                }):
-                                    from intelnexus.briefing.scheduler_registry import on_subscriber_changed
-                                    on_subscriber_changed(sub['id'], "update")
-                                    st.session_state[f"editing_sub_{sub['id']}"] = False
-                                    st.rerun()
-                                else:
-                                    st.error(get_text("save_failed"))
+                            _save_clicked = st.form_submit_button(get_text("save"),
+                                                                  key=f"bf_save_sub_{sub['id']}")
                         with ecol2:
-                            if st.button(get_text("cancel"), key=f"bf_cancel_sub_{sub['id']}"):
-                                st.session_state[f"editing_sub_{sub['id']}"] = False
-                                st.rerun()
+                            _cancel_clicked = st.form_submit_button(get_text("cancel"),
+                                                                    key=f"bf_cancel_sub_{sub['id']}")
+
+                    if _cancel_clicked:
+                        st.session_state[f"editing_sub_{sub['id']}"] = False
+                        st.rerun()
+                    if _save_clicked:
+                        # 与新增表单同一套校验：必填齐全 + 邮箱格式
+                        name = edit_name.strip()
+                        email = edit_email.strip()
+                        if not name or not email or not edit_days:
+                            st.warning(get_text("fill_fields"))
+                        elif not re.match(_EMAIL_PATTERN, email):
+                            st.warning(get_text("invalid_email"))
+                        elif update_subscriber(sub['id'], {
+                            "name": name,
+                            "email": email,
+                            "categories": edit_cats,
+                            "channels": {
+                                "email": {"enabled": edit_email_on, "address": email},
+                                "wecom": {"enabled": edit_wecom_on,
+                                          "webhook": edit_wecom_webhook.strip()},
+                                "dingtalk": {"enabled": edit_ding_on,
+                                             "webhook": edit_ding_webhook.strip(),
+                                             "secret": edit_ding_secret.strip()}
+                            },
+                            "schedule": {
+                                "time": edit_push_time.strftime("%H:%M"),
+                                "timezone": edit_tz,
+                                "days": edit_days,
+                                "enabled": edit_enabled
+                            }
+                        }):
+                            from intelnexus.briefing.scheduler_registry import on_subscriber_changed
+                            on_subscriber_changed(sub['id'], "update")
+                            st.session_state[f"editing_sub_{sub['id']}"] = False
+                            # 保存成功必须留可见提示：否则卡片沿用原样式无变化时，
+                            # 用户分不清「保存成功」和「没保存上」
+                            _flash_then_rerun(get_text("subscriber_saved"))
+                        else:
+                            st.error(get_text("save_failed"))
     else:
         st.markdown(
             f"<p class='bf-hint'>{get_text('no_subscribers')} —— {get_text('welcome_step_subscribers_desc')}</p>",
@@ -1443,7 +1885,7 @@ def render_watch_categories_panel():
     try:
         from intelnexus.config.watch_categories import (
             get_all_categories, add_category, remove_category, update_category,
-            get_disabled_category_ids, restore_category,
+            get_disabled_categories, restore_category, generate_category_id,
         )
         CAT_AVAILABLE = True
     except ImportError:
@@ -1462,7 +1904,7 @@ def render_watch_categories_panel():
         _sections = []
 
     with st.expander(get_text("add_watch_category")):
-        new_id = st.text_input(get_text("category_id"), key="bf_cat_new_id")
+        # 关注点 ID 由系统按名称自动生成（内部主键，界面不展示），用户只需填名称/板块/查询
         new_name = st.text_input(get_text("category_name"), key="bf_cat_new_name")
         _section_options = [""] + list(_sections)
         new_section = st.selectbox(
@@ -1477,26 +1919,22 @@ def render_watch_categories_panel():
             key="bf_cat_new_queries"
         )
         if st.button(get_text("add_watch_category_btn"), key="bf_cat_add_btn"):
-            nid = new_id.strip()
+            name = new_name.strip()
             queries = [q.strip() for q in new_queries.splitlines() if q.strip()]
             # 先归一化再判空：只输入空白的「查询」不是有效输入，不能建出没有采集条件的关注点
-            if not nid or not new_name.strip() or not queries:
+            if not name or not queries:
                 st.warning(get_text("fill_fields"))
-            elif not re.match(r"^[a-z0-9_]+$", nid):
-                st.warning(get_text("category_id_invalid"))
-            elif nid in cats:
-                st.error(get_text("category_id_exists"))
             else:
                 cfg = {
-                    "name": new_name.strip(),
-                    "name_en": new_name.strip(),
+                    "name": name,
+                    "name_en": name,
                     "description": "",
                     "icon": "info",
                     "section": new_section,
                     "search_queries": queries,
                     "enabled": True,
                 }
-                if add_category(nid, cfg):
+                if add_category(generate_category_id(name), cfg):
                     _flash_then_rerun(get_text("watch_category_added"))
                 else:
                     st.error(get_text("watch_category_failed"))
@@ -1525,7 +1963,8 @@ def render_watch_categories_panel():
                 with col_info:
                     status_icon = "●" if is_enabled else "○"
                     st.write(f"{status_icon} **{cfg.get('name', cid)}**")
-                    st.caption(f"{cid} · {len(cfg.get('search_queries', []))} 条查询")
+                    st.caption(get_text("category_query_count").format(
+                        n=len(cfg.get('search_queries', []))))
                 with col_toggle:
                     new_enabled = st.toggle(
                         get_text("enabled_label"), value=is_enabled,
@@ -1567,13 +2006,14 @@ def render_watch_categories_panel():
                             key=f"bf_edit_cat_queries_{cid}"
                         )
                         ecol1, ecol2 = st.columns(2)
+                        _cat_err = None
                         with ecol1:
                             if st.button(get_text("save"), key=f"bf_save_cat_{cid}"):
                                 # 先归一化再判空：空白行不算查询，否则会把采集条件静默清空
                                 name = edit_name.strip()
                                 queries = [q.strip() for q in edit_queries.splitlines() if q.strip()]
                                 if not name or not queries:
-                                    st.warning(get_text("fill_fields"))
+                                    _cat_err = get_text("fill_fields")
                                 else:
                                     update_category(cid, {"name": name, "name_en": name, "search_queries": queries})
                                     st.session_state[f"editing_cat_{cid}"] = False
@@ -1582,16 +2022,20 @@ def render_watch_categories_panel():
                             if st.button(get_text("cancel"), key=f"bf_cancel_cat_{cid}"):
                                 st.session_state[f"editing_cat_{cid}"] = False
                                 st.rerun()
+                        # 校验提示占满表单宽度，不挤在 1/2 宽的保存列里
+                        if _cat_err:
+                            st.warning(_cat_err)
 
     # 恢复区同时覆盖内置与自定义关注点：自定义关注点被停用后同样会从上面的列表消失，
     # 不在这里给出入口的话，它既恢复不了也删不掉。
-    disabled_cats = get_disabled_category_ids()
+    disabled_cats = get_disabled_categories()
     if disabled_cats:
         with st.expander(get_text("restore_defaults")):
-            for did in disabled_cats:
+            for _dc in disabled_cats:
+                did = _dc["id"]
                 r_info, r_act = st.columns([4, 1])
                 with r_info:
-                    st.caption(f"`{did}`")
+                    st.caption(_dc["name"])
                 with r_act:
                     if st.button(get_text("restore_btn"), key=f"bf_restore_cat_{did}"):
                         if restore_category(did):

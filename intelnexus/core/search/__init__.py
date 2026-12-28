@@ -64,7 +64,10 @@ def get_session(proxies: Optional[dict] = None):
         # 批次F3（2026-10-22）：下沉到统一出口层。direct/explicit 两种 policy
         # 均 trust_env=False——直连不被幽灵代理击穿（原修复保持），显式代理
         # 也不再可能被 env 压掉（新修复，同 R17b 机理）。重试配置与原实现同款。
-        session = make_session("explicit" if proxies else "direct", retries=3)
+        # 必须把 proxies 传进 make_session：漏传时 explicit 等价 direct（trust_env=False
+        # + 空 proxies），共享会话会绕过已配置代理直连，Cloudflare 等站点直接 403。
+        session = make_session("explicit" if proxies else "direct",
+                               proxies=proxies if proxies else None, retries=3)
         _session_cache[key] = session
         return session
 

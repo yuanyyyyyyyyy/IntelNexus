@@ -133,6 +133,8 @@ warm_ui_caches()
 
 # R13（2026-10-20）：后台预热语义模型（sentence-transformers 冷加载 30-60s+，
 # 不预热则首次搜索的相关性排序必降级）。daemon 线程不阻塞首屏渲染。
+# 2026-12-28：答辩演示要的是「首次搜索立刻有语义排序」，默认保持启动即预热；
+# 只有显式设 EMBED_PRELOAD=false 才走低内存按需加载（空闲卸载默认也关闭）。
 import threading as _threading
 
 def _warm_embed_model():
@@ -142,7 +144,8 @@ def _warm_embed_model():
     except Exception:
         pass
 
-_threading.Thread(target=_warm_embed_model, daemon=True, name="embed-warmup").start()
+if os.getenv("EMBED_PRELOAD", "true").strip().lower() != "false":
+    _threading.Thread(target=_warm_embed_model, daemon=True, name="embed-warmup").start()
 
 # --- Render theme ---
 render_hermes_theme_css()

@@ -191,3 +191,75 @@ def render_results_panels(view=None):
                                      get_text("deadline_this_month"))
             st.markdown(f"- {pi} **[{pl}]** {_esc(a.get('action', ''))} "
                         f"*({get_text('label_deadline')}: {dl})*", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# 参考的历史收藏（知识库命中透明化）
+# ---------------------------------------------------------------------------
+
+# 条目类型 → 筛选器 / 统计卡片同一套文案
+_KB_TYPE_LABEL_KEYS = {
+    "briefing_entry": "kb_briefing",
+    "search_result": "kb_search",
+    "note": "kb_note",
+}
+
+
+def _md_text(value) -> str:
+    """外部文本进 markdown（不开原始 HTML）：转义 HTML 与会破坏行内结构的字符。"""
+    return (_esc(value)
+            .replace("[", "\\[").replace("]", "\\]")
+            .replace("`", "\\`").replace("*", "\\*"))
+
+
+def render_kb_hit_list(hits) -> None:
+    """逐条列出注入了报告 / 简报的知识库条目（搜索结果页与简报统计共用）。
+
+    每行：标题 · 类型 · 相似度 ·（多查询时）命中的本期标题 · [查看原文]。
+    标题是外部网页文本：转义后再进 markdown，伪造不出链接或原始 HTML。
+    """
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        parts = []
+        type_key = _KB_TYPE_LABEL_KEYS.get(hit.get("type"))
+        parts.append(get_text(type_key) if type_key else _md_text(hit.get("type")))
+        try:
+            parts.append(f"{float(hit.get('kb_similarity', 0)):.2f}")
+        except (TypeError, ValueError):
+            pass
+        if hit.get("kb_matched_query"):
+            parts.append(_md_text(str(hit["kb_matched_query"])[:60]))
+        title = _md_text(hit.get("title") or hit.get("url") or get_text("untitled"))
+        safe_url = _safe_md_url(hit.get("url"))
+        link = f" [{get_text('link_view_original')}]({safe_url})" if safe_url else ""
+        st.markdown(f"- {title}{link} · " + " · ".join(p for p in parts if p))
+
+
+def render_kb_references(view=None) -> None:
+    """「参考了哪些历史收藏」：把注入报告的知识库条目摆到明面上。
+
+    知识库上下文此前只进 prompt 不进界面——用户不知道报告参考了什么，这些
+    陈述也不在证据链里，无从核验。这里只做展示，不改报告内容。
+
+    Args:
+        view: 结果数据源（``ResultsView``）。None 时读取 ``st.session_state``。
+    """
+    if view is not None:
+        if not view.enabled:
+            return
+        _get = view.get
+    else:
+        if not st.session_state.get("search_completed", False):
+            return
+        _get = st.session_state.get
+
+    hits = _get("kb_hits") or []
+    if not hits:
+        return
+
+    st.markdown("---")
+    st.markdown(f"## {icon('kb', 'lg', 'blue')} {get_text('results_kb_title')}", unsafe_allow_html=True)
+    st.caption(get_text("results_kb_hint"))
+    with st.expander(get_text("results_kb_expander").format(n=len(hits)), expanded=False):
+        render_kb_hit_list(hits)

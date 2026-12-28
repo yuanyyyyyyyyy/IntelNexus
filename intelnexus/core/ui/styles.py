@@ -1720,6 +1720,38 @@ def render_hermes_theme_css():
 })();
 </script>
 """, unsafe_allow_html=True)
+    st.html(_MULTISELECT_TOGGLE_FIX_JS, unsafe_allow_javascript=True)
+
+
+# 多选框（st.multiselect）右侧箭头修复脚本。
+# Streamlit 1.67 的箭头按钮只绑了「打开下拉」，展开后再点箭头不会收起
+# （点外面 / 按 Esc 才能关）。这里在捕获阶段拦下箭头点击：下拉已展开时
+# 吃掉这一下事件并补发 Esc，让下拉收起。
+_MULTISELECT_TOGGLE_FIX_JS = """
+<script>
+(function () {
+  var doc = document;
+  if (window.__inMultiselectToggleFix) { return; }
+  window.__inMultiselectToggleFix = true;
+  function onDown(kind, e) {
+    var t = e.target;
+    var btn = t && t.closest ? t.closest('button') : null;
+    if (!btn || btn.getAttribute('aria-label') !== 'Open') { return; }
+    var openPop = doc.querySelector('[data-testid="stMultiSelectDropdown"]');
+    if (!openPop) { return; }
+    e.preventDefault();
+    e.stopPropagation();
+    var root = btn.closest('[data-testid="stMultiSelect"]');
+    var target = (root && root.querySelector('input[role="combobox"]')) || btn;
+    target.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true}));
+    target.dispatchEvent(new KeyboardEvent('keyup', {key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true}));
+  }
+  ['pointerdown', 'mousedown', 'click'].forEach(function (kind) {
+    doc.addEventListener(kind, function (e) { onDown(kind, e); }, true);
+  });
+})();
+</script>
+"""
 
 
 def render_workbench_css():
@@ -1789,6 +1821,44 @@ def render_workbench_css():
     .bf-panel.bf-panel--sub { border-top-color: var(--wb-tag-sub); }
     .bf-panel.bf-panel--cat { border-top-color: var(--wb-tag-cat); }
     .bf-panel.bf-panel--gen { border-top-color: var(--wb-tag-source); }
+
+    /* 订阅者卡片（订阅管理面板，st.container(key="bf_sub_card_<id>")） */
+    [class*="st-key-bf_sub_card_"] {
+        background: var(--wb-card);
+        border: 1px solid var(--wb-border);
+        border-radius: 8px;
+        padding: 12px 16px 6px 16px;
+        margin: 0 0 10px 0;
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+    }
+    [class*="st-key-bf_sub_card_"] [data-testid="stVerticalBlock"] {
+        gap: 0.35rem;
+    }
+    /* 卡片内「查看详情」做成轻量折叠文字，避免再套一层盒式边框 */
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpander"],
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpander"] details {
+        border: none !important;
+        background: transparent !important;
+        box-shadow: none !important;
+    }
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpander"] summary {
+        padding: 2px 0 !important;
+        min-height: 0 !important;
+        color: var(--wb-text-secondary) !important;
+    }
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpander"] summary:hover {
+        background: transparent !important;
+    }
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpander"] summary p {
+        font-size: 12px !important;
+        font-weight: 500 !important;
+        color: var(--wb-text-secondary) !important;
+    }
+    [class*="st-key-bf_sub_card_"] [data-testid="stExpanderDetails"] {
+        padding: 2px 0 4px 0 !important;
+        font-size: 12px !important;
+        color: var(--wb-text-secondary) !important;
+    }
 
     /* Onboarding 3-step bar */
     .bf-step {

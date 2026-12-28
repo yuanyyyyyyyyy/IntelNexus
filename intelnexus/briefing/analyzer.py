@@ -97,6 +97,15 @@ class AIBriefingAnalyzer:
         self._llm = llm
         self._warnings: List[str] = []
         self._kb_context: str = ""
+        self._kb_hits: List[Dict] = []
+
+    @property
+    def kb_hits(self) -> List[Dict]:
+        """最近一次生成时检索命中的知识库条目（副本）。
+
+        生成后可读，供 UI 把「参考了哪些历史收藏」透明化；检索失败或未生成时为 []。
+        """
+        return list(self._kb_hits)
 
     def _get_llm(self):
         """获取LLM实例；未显式注入时返回 None（走可感知的降级路径）。
@@ -226,6 +235,7 @@ class AIBriefingAnalyzer:
         """
         on_progress = on_progress or (lambda *a, **k: None)
         self._warnings = []
+        self._kb_hits = []
 
         org = dict(BRIEFING_CONFIG["organization"])
         if organization_name is not None:
@@ -341,11 +351,12 @@ class AIBriefingAnalyzer:
     def _build_kb_recall_context(self, collected_data: Dict[str, List[Dict]]) -> str:
         """检索知识库中与本期采集内容相关的历史收藏，生成注入 prompt 的上下文。
 
-        以本期条目标题聚合作为检索 query；知识库为空、编码模型
-        不可用或检索异常时返回空串，简报生成行为与原来一致。
+        以本期每条条目标题各为一个查询、联合检索后合并（见
+        ``retrieval.retrieve_relevant_many``）。知识库为空、编码模型不可用或检索
+        异常时返回空串，简报生成行为与原来一致。
         """
         try:
-            from intelnexus.knowledge.retrieval import retrieve_relevant, build_kb_context
+            from intelnexus.knowledge.retrieval import retrieve_relevant_many, build_kb_context
 
             titles = []
             for items in collected_data.values():
@@ -354,14 +365,17 @@ class AIBriefingAnalyzer:
                     if t:
                         titles.append(t)
             if not titles:
+                self._kb_hits = []
                 return ""
 
-            query = " ".join(titles[:30])[:1000]
-            hits = retrieve_relevant(query, top_k=8)
-            if hits:
-                logger.info("简报关联历史收藏：命中 %d 条知识库条目", len(hits))
-            return build_kb_context(hits)
+            # 同一条新闻会出现在多个类目里：去重后再逐条查询
+            titles = list(dict.fromkeys(t.strip() for t in titles if t.strip()))
+            self._kb_hits = retrieve_relevant_many(titles, top_k=8)
+            if self._kb_hits:
+                logger.info("简报关联历史收藏：命中 %d 条知识库条目", len(self._kb_hits))
+            return build_kb_context(self._kb_hits)
         except Exception as e:
+            self._kb_hits = []
             logger.warning(f"知识库历史收藏关联失败，降级跳过: {e}")
             return ""
 

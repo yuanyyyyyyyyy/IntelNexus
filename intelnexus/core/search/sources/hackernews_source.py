@@ -7,11 +7,31 @@ Hacker News 搜索源适配器
 """
 from typing import Dict, List
 
+from bs4 import BeautifulSoup
+
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source import BaseSearchSource, CATEGORY_COMMUNITY
 from intelnexus.core.search import get_session
 
 logger = get_logger(__name__)
+
+# Show HN / Ask HN 帖文并入 description 的截断长度：帖文随条目收藏进知识库后
+# 成为本地内容，原站下线/改名也读得到（旧实现只留 by/points/日期 一行元信息）。
+_STORY_TEXT_LIMIT = 500
+
+
+def _clean_story_text(raw) -> str:
+    """把 Algolia hit 的 story_text（HTML 片段）清洗为单段纯文本；无帖文返回空串。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        text = BeautifulSoup(raw, "html.parser").get_text(" ", strip=True)
+    except Exception:
+        return ""
+    text = " ".join(text.split())
+    if len(text) > _STORY_TEXT_LIMIT:
+        text = text[:_STORY_TEXT_LIMIT].rstrip() + "…"
+    return text
 
 
 class HackerNewsSource(BaseSearchSource):
@@ -75,6 +95,11 @@ class HackerNewsSource(BaseSearchSource):
                     desc_parts.append(created_at[:10])
 
             description = " | ".join(desc_parts) if desc_parts else ""
+            # Show HN / Ask HN 的帖文正文排在元信息之前（摘要位），
+            # 普通链接帖没有 story_text，行为与旧版一致。
+            story_text = _clean_story_text(item.get("story_text"))
+            if story_text:
+                description = f"{story_text} | {description}" if description else story_text
 
             results.append({
                 "title": title,

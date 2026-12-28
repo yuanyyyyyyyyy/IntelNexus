@@ -329,12 +329,19 @@ def run_search_computation(
     # ---- 6. 知识库 RAG ----
     progress_callback("kb_retrieval", "检索知识库...", 0.45)
     kb_context = ""
+    kb_hits = []
     try:
-        from intelnexus.knowledge.retrieval import retrieve_relevant, build_kb_context
-        kb_context = build_kb_context(retrieve_relevant(query))
+        from intelnexus.knowledge.retrieval import retrieve_relevant, build_kb_context, summarize_hits
+        hits = retrieve_relevant(query)
+        kb_context = build_kb_context(hits)
+        # 命中条目的轻量摘要（不含正文 / 元数据）：供结果页「参考的历史收藏」
+        # 展示与历史快照回放——注入了什么要让用户看得见
+        kb_hits = summarize_hits(hits)
     except Exception as e:
         logger.warning(f"知识库检索失败，跳过: {e}")
+        kb_hits = []
     result["kb_context"] = kb_context
+    result["kb_hits"] = kb_hits
 
     # ---- 7. 可信度 + 知识图谱（并行）----
     progress_callback("analyzing", "可信度评估 + 知识图谱构建...", 0.5)
@@ -500,6 +507,7 @@ def run_search_computation(
             "credibility_context": credibility_context,
             "conflicts_context": conflicts_context,
             "kb_context": kb_context,
+            "kb_hits": kb_hits,
             "streamed_summary": "",
             "evidence_data": None,
         })

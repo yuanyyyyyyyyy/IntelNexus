@@ -1,32 +1,96 @@
 """
 知识库UI模块
 ============
-显示用户收藏的简报条目、搜索结果和笔记
+显示用户收藏的简报条目、搜索结果和笔记。
+
+列表交互（2026-12-27 审计）：
+- 分页：取全量后按 ``KB_PAGE_SIZE`` 切片，页码按「类型 + 标签」筛选组合各自记忆。
+  旧实现走 ``get_items()`` 默认的 50 条上限，统计卡片却显示真实总数——第 51 条起
+  既看不到也删不掉。
+- 删除：两段式确认（第一次点击只进入确认态，笔记额外提示不可找回），与
+  briefing_viewer / search_history 的 ``_delete_with_confirm`` 同模式。确认行
+  渲染在卡片自己的操作行下方，而不是挤进「删除」那一小列里。
+
+标签（标签表 = 条目上实际使用的标签的并集，见 config.knowledge_base）：
+- 每张卡片都有「编辑标签」：收藏进来的搜索结果 / 简报条目也能打标签；
+- 标签编辑与笔记表单都只有一个「选择或输入新标签」多选框（``accept_new_options``）：
+  条目当前标签就是框里的选中项，新增/取消在同一个控件里完成；保存以当前选择为准
+  （旧实现把「已有标签」和「新标签」拆成两个控件、保存时合并，新标签不会回选到多选，
+  再点一次保存就被清掉）；
+- 选中某个标签筛选时可整表删除该标签（从所有条目上一并移除），同样两段式确认。
 """
 import html
+import re
 
 import streamlit as st
-from typing import List, Optional
 from intelnexus.ui.i18n import get_text
 from intelnexus.ui.icons import icon
+from intelnexus.ui.pagers import PAGE_SIZE as KB_PAGE_SIZE, paginate_entries, render_pager
+
+_TAG_ALL = "__all__"
+
+# 笔记表单的控件 key：提交成功后要在**下一次运行、控件实例化之前**清掉，
+# 否则 Streamlit 会拒绝在控件已实例化的那次运行里改它的 session_state
+_NOTE_FORM_KEYS = ("note_title", "note_content", "note_tags")
+_NOTE_FORM_CLEAR_FLAG = "_kb_clear_note_form"
+
+# 标签输入的分隔符：中英文逗号、顿号、分号（空格不算——"AI 安全" 是一个标签）
+_TAG_SPLIT_RE = re.compile(r"[,，、;；]")
+
+# 内容预览截断长度：超过时另给「展开本地内容」——收藏的是内容本身，
+# 原站下线/改版后仍能在知识库页读到已存下的正文
+_CONTENT_PREVIEW_CHARS = 150
+
+# 网页存档入口（Wayback）：原链接死链（域名到期、子域下线、404）时的兜底
+_WAYBACK_PREFIX = "https://web.archive.org/web/2026/"
+
+
+def _clean_tags(values) -> list:
+    """把多选框的值整理成去空白、去空、去重的标签列表；单个值里的分隔符也会拆开。"""
+    out = []
+    for value in values or []:
+        for tag in _TAG_SPLIT_RE.split(str(value or "")):
+            tag = tag.strip()
+            if tag and tag not in out:
+                out.append(tag)
+    return out
+
+
+def _tag_chip(tag: str) -> str:
+    """标签的行内代码展示；反引号会提前闭合代码段，替换掉。"""
+    return f"`{str(tag).replace('`', 'ˋ')}`"
+
+
+def _render_tag_pick_hint(all_tags: list, selected) -> None:
+    """下拉里已无可选项时，提示可以直接键入新标签（否则下拉只剩「No results」）。
+
+    accept_new_options 多选框在「已有标签全被选中 / 库里还没有标签」时，
+    Streamlit 的下拉只显示固定的 No results——看起来像点了没反应。
+    此时补一行引导：在框内输入新标签按回车即可创建。
+    """
+    chosen = set(selected or ())
+    if not [t for t in all_tags if t not in chosen]:
+        st.caption(get_text("kb_tag_create_hint"))
 
 
 def render_knowledge_base():
     """渲染知识库主界面"""
-    from intelnexus.config.knowledge_base import get_items, get_tags, get_stats, add_item, add_tag
-    
+    from intelnexus.config.knowledge_base import get_items, get_tags, get_stats
+
+    _consume_note_form_clear()
+
     # 注入样式
-    
+
     # 统计信息
     stats = get_stats()
-    
+
     st.markdown(
         '<div class="bf-panel bf-panel--gen">'
         f'<div class="bf-label"><span class="bf-label__tag">KB</span>'
         f'<span class="bf-label__title">{get_text("knowledge_base")}</span></div>',
         unsafe_allow_html=True,
     )
-    
+
     # 统计卡片
     col1, col2, col3, col4 = st.columns(4)
     with col1:
@@ -37,9 +101,9 @@ def render_knowledge_base():
         st.metric(get_text("kb_search"), stats["by_type"].get("search_result", 0))
     with col4:
         st.metric(get_text("kb_note"), stats["by_type"].get("note", 0))
-    
+
     st.markdown("<br>", unsafe_allow_html=True)
-    
+
     # 筛选栏
     col_filter1, col_filter2, col_filter3 = st.columns([2, 2, 1])
     with col_filter1:
@@ -59,89 +123,177 @@ def render_knowledge_base():
         )
     with col_filter2:
         tags = get_tags()
+        # 选中的标签已不存在（最后一个使用它的条目被删 / 被改）→ 回到「全部」。
+        # 必须在 selectbox 实例化之前改写，且不能让一个不在选项里的旧值留下来。
+        if st.session_state.get("kb_tag_filter") not in [_TAG_ALL] + tags:
+            st.session_state["kb_tag_filter"] = _TAG_ALL
         # sentinel uses __all__ instead of translated kb_all so wording/lang
         # changes cannot break the filter logic
         selected_tag = st.selectbox(
             get_text("kb_filter_tag"),
-            ["__all__"] + tags,
-            format_func=lambda v: get_text("kb_all") if v == "__all__" else v,
+            [_TAG_ALL] + tags,
+            format_func=lambda v: get_text("kb_all") if v == _TAG_ALL else v,
             key="kb_tag_filter"
         )
     with col_filter3:
         if st.button(get_text("kb_add_note"), key="kb_add_note_btn", type="primary"):
             st.session_state.show_add_note = True
-    
+
     # 显示添加笔记表单
     if st.session_state.get("show_add_note"):
         _render_add_note_form()
-    
+
     # 筛选类型
     filter_type = None if selected_type == "all" else selected_type
-    
-    # 获取条目
-    items = get_items(
-        item_type=filter_type,
-        tag=selected_tag if selected_tag != "__all__" else None
-    )
-    
+    tag_filter = None if selected_tag == _TAG_ALL else selected_tag
+
+    # 获取条目：取全量再分页（默认的 50 条上限会把后面的条目藏掉）
+    items = get_items(item_type=filter_type, tag=tag_filter, limit=None)
+
+    # 标签管理：选中某个标签时提供整表删除入口
+    if tag_filter:
+        _render_tag_manager(tag_filter)
+
     # 显示条目列表
     if not items:
-        st.info(get_text("kb_no_items"))
+        has_filter = bool(filter_type or tag_filter)
+        st.info(get_text("kb_no_matching_items") if has_filter else get_text("kb_no_items"))
     else:
+        # 页码按筛选组合各自记忆：换筛选不必从第 1 页重新翻起
+        page_key = f"kb_page_{filter_type or 'all'}_{selected_tag}"
+        try:
+            current = int(st.session_state.get(page_key, 1))
+        except (TypeError, ValueError):
+            current = 1
+        page_items, total_pages, page = paginate_entries(items, current, per_page=KB_PAGE_SIZE)
+        render_pager(page, total_pages, len(items), key_prefix=page_key,
+                     on_page_change=lambda new_page: _goto_page(page_key, new_page))
         with st.container(key="kb-items"):
-            for item in items:
+            for item in page_items:
                 _render_kb_item(item)
-    
+
     st.markdown('</div>', unsafe_allow_html=True)
+
+
+def _goto_page(page_key: str, new_page) -> None:
+    st.session_state[page_key] = new_page
+    st.rerun()
+
+
+def _consume_note_form_clear() -> None:
+    """笔记提交成功后的下一次运行：在任何控件实例化之前清空表单输入。"""
+    if st.session_state.pop(_NOTE_FORM_CLEAR_FLAG, False):
+        for key in _NOTE_FORM_KEYS:
+            st.session_state.pop(key, None)
+
+
+def _render_tag_manager(tag: str) -> None:
+    """标签筛选生效时的管理行：使用条数 + [删除此标签]（两段式确认，从所有条目上移除）。"""
+    from intelnexus.config.knowledge_base import get_items, remove_tag
+
+    in_use = sum(1 for item in get_items(limit=None) if tag in (item.get("tags") or []))
+    st.caption(get_text("kb_tag_in_use").format(tag=tag, n=in_use))
+    col1, col2, _ = st.columns([1, 1, 4])
+    flag = "kb_confirm_del_tag"
+    if not st.session_state.get(flag):
+        with col1:
+            if st.button(get_text("kb_delete_tag"), key="kb_tag_del"):
+                st.session_state[flag] = True
+                st.rerun()
+        return
+
+    _msg = None
+    with col1:
+        if st.button(get_text("confirm_delete"), key="kb_tag_delyes", type="primary"):
+            if remove_tag(tag):
+                st.session_state.pop(flag, None)
+                # 筛选值不在这里改（selectbox 已实例化，Streamlit 禁止再改它的
+                # session_state）；标签已不存在，下次运行开头的失效检查会回到「全部」
+                st.toast(get_text("kb_tag_deleted"))
+                st.rerun()
+            _msg = ("error", get_text("kb_save_failed"))
+    with col2:
+        if st.button(get_text("cancel"), key="kb_tag_delno"):
+            st.session_state[flag] = False
+            st.rerun()
+    # 提示放在按钮行下方整行显示：原先在 1/10 页宽的确认列里会被折成竖条
+    if _msg:
+        getattr(st, _msg[0])(_msg[1])
 
 
 def _render_add_note_form():
     """渲染添加笔记表单"""
-    from intelnexus.config.knowledge_base import add_item, get_tags, add_tag
-    
+    from intelnexus.config.knowledge_base import add_item, get_tags
+
     with st.expander(get_text("kb_add_note"), expanded=True):
         title = st.text_input(get_text("kb_add_note_title"), key="note_title")
         content = st.text_area(get_text("kb_add_note_content"), key="note_content")
-        
-        # 标签选择
-        existing_tags = get_tags()
-        new_tags = st.multiselect(
+
+        all_tags = get_tags()
+        picked = st.multiselect(
             get_text("kb_tags"),
-            options=existing_tags,
-            key="note_tags"
+            options=all_tags,
+            accept_new_options=True,
+            placeholder=get_text("kb_tag_placeholder"),
+            key="note_tags",
         )
-        
-        # 添加新标签
-        new_tag = st.text_input(get_text("kb_new_tag"), key="new_tag_input", placeholder=get_text("kb_new_tag"))
-        if new_tag and st.button(get_text("kb_add_tag")):
-            add_tag(new_tag)
-            st.rerun()
-        
+        _render_tag_pick_hint(all_tags, picked)
+
         col1, col2 = st.columns([1, 4])
+        _msg = None
         with col1:
-            if st.button(get_text("kb_add_note_btn")):
-                if title and content:
-                    add_item(
-                        item_type="note",
-                        title=title,
-                        content=content,
-                        tags=new_tags
-                    )
-                    st.success(get_text("kb_note_added"))
-                    st.session_state.show_add_note = False
-                    st.rerun()
+            if st.button(get_text("kb_add_note_btn"), key="kb_note_submit"):
+                if not (title and content):
+                    _msg = ("warning", get_text("kb_note_fill_hint"))
                 else:
-                    st.warning(get_text("kb_note_fill_hint"))
+                    item_id = add_item(
+                        item_type="note",
+                        title=title.strip(),
+                        content=content,
+                        tags=_clean_tags(picked)
+                    )
+                    if item_id is None:
+                        # 留在表单里，用户的输入不丢
+                        _msg = ("error", get_text("kb_save_failed"))
+                    else:
+                        st.session_state.show_add_note = False
+                        st.session_state[_NOTE_FORM_CLEAR_FLAG] = True
+                        st.toast(get_text("kb_note_added"))
+                        st.rerun()
         with col2:
             if st.button(get_text("cancel")):
                 st.session_state.show_add_note = False
                 st.rerun()
+        # 提示占满整行：原先在 1/5 宽的按钮列里会折成竖条
+        if _msg:
+            getattr(st, _msg[0])(_msg[1])
+
+
+def _render_tag_editor(item: dict):
+    """卡片内的「编辑标签」：一个多选框里选已有标签或输入新标签，保存以当前选择为准。"""
+    from intelnexus.config.knowledge_base import get_tags, update_item
+
+    item_id = item.get("id", "")
+    with st.expander(get_text("kb_edit_tags"), key=f"kb_tag_editor_{item_id}"):
+        all_tags = get_tags()
+        selected = st.multiselect(
+            get_text("kb_tags"),
+            options=all_tags,
+            default=list(item.get("tags") or []),
+            accept_new_options=True,
+            placeholder=get_text("kb_tag_placeholder"),
+            key=f"kb_tags_{item_id}",
+        )
+        _render_tag_pick_hint(all_tags, selected)
+        if st.button(get_text("kb_save_tags"), key=f"kb_save_tags_{item_id}"):
+            if update_item(item_id, {"tags": _clean_tags(selected)}):
+                st.toast(get_text("kb_tags_saved"))
+                st.rerun()
+            st.error(get_text("kb_save_failed"))
 
 
 def _render_kb_item(item: dict):
     """渲染单个知识库条目"""
-    from intelnexus.config.knowledge_base import remove_item, update_item
-    
     item_id = item.get("id", "")
     item_type = item.get("type", "")
     title = item.get("title", "")
@@ -151,7 +303,7 @@ def _render_kb_item(item: dict):
     category = item.get("category", "")
     tags = item.get("tags", [])
     created_at = item.get("created_at", "")[:10]
-    
+
     # 类型图标
     type_icons = {
         "briefing_entry": ("entry", "gray"),
@@ -159,7 +311,7 @@ def _render_kb_item(item: dict):
         "note": ("note", "lavender")
     }
     icon_name, icon_color = type_icons.get(item_type, ("entry", "gray"))
-    
+
     # 渲染条目卡片（title/source 为外部不可信输入，先转义再进 unsafe HTML，防存储型 XSS）
     st.markdown(
         f'<div class="bf-entry-row">'
@@ -171,40 +323,94 @@ def _render_kb_item(item: dict):
         f'</div>',
         unsafe_allow_html=True,
     )
-    
+
     # 显示标签
     if tags:
-        tags_display = " ".join([f"`{tag}`" for tag in tags])
+        tags_display = " ".join([_tag_chip(tag) for tag in tags])
         st.markdown(tags_display)
-    
-    # 显示内容预览
+
+    # 显示内容预览：长内容截断显示 + 可展开本地全文（原站下线也读得到）
     if content:
-        st.caption(content[:150] + "..." if len(content) > 150 else content)
-    
+        if len(content) > _CONTENT_PREVIEW_CHARS:
+            st.caption(content[:_CONTENT_PREVIEW_CHARS] + "...")
+            with st.expander(get_text("kb_view_local").format(n=len(content))):
+                # 外部采集文本：纯文本展示，不走 markdown/HTML 解析
+                st.text(content)
+        else:
+            st.caption(content)
+
+    # 编辑标签（收藏进来的条目也能打标签）
+    _render_tag_editor(item)
+
     # 操作按钮
     converted_topic_id = (item.get("metadata") or {}).get("converted_topic_id")
-    col1, col2, col3, col4 = st.columns([1, 1, 1, 3])
+    col1, col2, col3, col4, col5 = st.columns([1, 1, 1, 1, 2])
+    _watch_msg = None
     with col1:
         if url:
             st.link_button(get_text("view"), url)
     with col2:
+        # 死链兜底：原站下线/改版（域名解析失败、改版删页）时走 Wayback 快照
+        if url.lower().startswith(("http://", "https://")):
+            st.link_button(get_text("kb_web_archive"), f"{_WAYBACK_PREFIX}{url}")
+    with col3:
         if converted_topic_id:
             st.markdown(get_text("kb_watching"))
         elif st.button(get_text("kb_watch"), key=f"watch_{item_id}"):
             topic_id = _convert_item_to_topic(item)
             if topic_id:
-                update_item(item_id, {"metadata": {
-                    **(item.get("metadata") or {}), "converted_topic_id": topic_id}})
-                st.success(get_text("kb_watch_success"))
-                st.rerun()
+                if _mark_item_watching(item_id, item, topic_id):
+                    st.success(get_text("kb_watch_success"))
+                    st.rerun()
+                # 标记未落盘：留在原地提示（Topic 已建好，下次点击会提示已订阅）
+                _watch_msg = ("error", get_text("kb_save_failed"))
             else:
-                st.info(get_text("topic_subscribed").format(name=(title or item_id)[:50]))
-    with col3:
-        if st.button(get_text("delete"), key=f"del_{item_id}"):
-            remove_item(item_id)
+                _watch_msg = ("info", get_text("topic_subscribed").format(name=(title or item_id)[:50]))
+    with col4:
+        # 两段式删除：第一次点击只进入确认态
+        if st.button(get_text("delete"), key=f"kb_del_{item_id}"):
+            st.session_state[f"kb_confirm_del_{item_id}"] = True
             st.rerun()
+    # 关注提示占满整行：原先在 1/7 宽的按钮列里会被折成竖条
+    if _watch_msg:
+        getattr(st, _watch_msg[0])(_watch_msg[1])
+
+    if st.session_state.get(f"kb_confirm_del_{item_id}"):
+        _render_delete_confirmation(item)
 
     st.markdown("---")
+
+
+def _mark_item_watching(item_id: str, item: dict, topic_id: str) -> bool:
+    """在条目上记下「已转为持续关注」；返回是否已落盘。"""
+    from intelnexus.config.knowledge_base import update_item
+    return update_item(item_id, {"metadata": {
+        **(item.get("metadata") or {}), "converted_topic_id": topic_id}})
+
+
+def _render_delete_confirmation(item: dict):
+    """删除确认行：[确认删除] 才真正落盘；写盘失败留在确认态并提示。"""
+    from intelnexus.config.knowledge_base import remove_item
+
+    item_id = item.get("id", "")
+    title = (item.get("title") or item_id)[:50]
+    hint_key = "kb_delete_note_hint" if item.get("type") == "note" else "kb_delete_hint"
+    st.warning(get_text(hint_key).format(title=title))
+    col1, col2, _ = st.columns([1, 1, 3])
+    _msg = None
+    with col1:
+        if st.button(get_text("confirm_delete"), key=f"kb_delyes_{item_id}", type="primary"):
+            if remove_item(item_id):
+                st.session_state.pop(f"kb_confirm_del_{item_id}", None)
+                st.toast(get_text("kb_item_deleted"))
+                st.rerun()
+            _msg = ("error", get_text("kb_save_failed"))
+    with col2:
+        if st.button(get_text("cancel"), key=f"kb_delno_{item_id}"):
+            st.session_state.pop(f"kb_confirm_del_{item_id}", None)
+            st.rerun()
+    if _msg:
+        getattr(st, _msg[0])(_msg[1])
 
 
 def _convert_item_to_topic(item: dict):
@@ -225,29 +431,10 @@ def _convert_item_to_topic(item: dict):
     new_topic = Topic(
         id=topic_id,
         name=title[:50],
-        description=f"知识库收藏沉淀：{title[:100]}",
+        description=get_text("kb_convert_desc").format(title=title[:100]),
         search_queries=[title],
         keywords_zh=keywords,
         keywords_en=[title],
         origin="kb_item",
     )
     return topic_id if add_topic(new_topic) else None
-
-
-def render_knowledge_base_sidebar():
-    from intelnexus.config.knowledge_base import get_stats
-    
-    stats = get_stats()
-    
-    st.markdown(
-        f'<div class="sb-section"><span class="sb-section__label">Navigation</span></div>',
-        unsafe_allow_html=True
-    )
-    
-    if st.button(
-        f"{get_text('knowledge_base')} ({stats['total']})",
-        key="nav_kb",
-        use_container_width=True
-    ):
-        st.session_state.show_knowledge_base = True
-        st.rerun()

@@ -10,6 +10,7 @@ data/watch_categories.json 中覆盖或追加。本模块做 thin-wrapper：
 """
 
 import os
+import re
 from typing import Dict, List, Optional
 
 from intelnexus.core.logger import get_logger
@@ -96,6 +97,24 @@ def _load_overrides() -> Optional[Dict]:
     return data if isinstance(data, dict) else {}
 
 
+def generate_category_id(name: str) -> str:
+    """按关注点名称生成一个未占用的内部 ID（只作主键，不在界面展示）。
+
+    规则：名称里的 ASCII 字母数字转成小写下划线 slug，加 ``custom_`` 前缀
+    （避免与内置 ID 相撞）；纯中文等没有 ASCII 字符的名称回退为 ``custom``。
+    已被占用的前缀（内置默认含停用的、用户覆盖文件里的）则追加 ``_2``、``_3``…
+    """
+    existing = set(_default_categories()) | set(safe_read_json(WATCH_CATEGORIES_FILE) or {})
+    slug = re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_")
+    base = f"custom_{slug}" if slug else "custom"
+    candidate = base
+    seq = 2
+    while candidate in existing:
+        candidate = f"{base}_{seq}"
+        seq += 1
+    return candidate
+
+
 def add_category(cid: str, cfg: Dict) -> bool:
     """新增或覆盖一个关注点。cfg 至少需要 name / search_queries 字段。"""
     if not cid or not isinstance(cfg, dict):
@@ -180,6 +199,20 @@ def get_disabled_category_ids() -> List[str]:
     ordered = [cid for cid in _default_categories() if cid in disabled]
     ordered += [cid for cid in overrides if cid in disabled and cid not in ordered]
     return ordered
+
+
+def get_disabled_categories() -> List[Dict]:
+    """列出被停用的关注点（含 id 与名称），供恢复入口显示名称而不是内部 ID。"""
+    _ensure_file()
+    defaults = _default_categories()
+    overrides = safe_read_json(WATCH_CATEGORIES_FILE) or {}
+    result = []
+    for cid in get_disabled_category_ids():
+        ov = overrides.get(cid)
+        ov = ov if isinstance(ov, dict) else {}
+        cfg = defaults.get(cid) or {}
+        result.append({"id": cid, "name": ov.get("name") or cfg.get("name") or cid})
+    return result
 
 
 def restore_category(cid: str) -> bool:

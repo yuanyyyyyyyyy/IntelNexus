@@ -3,6 +3,7 @@ import threading
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from intelnexus.core.llm.utils import _common_llm_params, resolve_model_config, get_model_choices
+from intelnexus.core.llm.prompt_guard import close_open_blocks, wrap_kb_block, wrap_untrusted_block
 
 from intelnexus.core.logger import get_logger
 
@@ -472,27 +473,42 @@ def _build_system_prompt(query, search_mode):
     return prompt
 
 
+def _guarded_section(title: str, body: str) -> str:
+    """由外部网页派生的分析段：标题可信，正文按不可信资料包裹。"""
+    return f"\n\n=== {title} ===\n" + wrap_untrusted_block(body) + "\n"
+
+
 def _build_augmented_content(content, credibility_context="", kg_context="", conflicts_context="", kb_context=""):
     """Build the augmented content string with context from analysis modules."""
-    augmented_content = ""
     if isinstance(content, dict):
+        chunks = []
         for url, text in content.items():
+            text = str(text or "")
             n = min(len(text), 4000)
             text_clean = re.sub(r'!\[.*?\]\(.*?\)', '', text[:n])
             text_clean = re.sub(r'<img[^>]*>', '', text_clean)
             text_clean = re.sub(r'\b\S+\.(png|jpg|jpeg|gif|webp|svg)\b', '', text_clean)
-            augmented_content += f"\n---\n来源: {url}\n{text_clean}\n"
+            chunks.append(f"\n---\n来源: {url}\n{text_clean}\n")
+        source_body = "".join(chunks)
     else:
-        augmented_content = str(content)
+        source_body = str(content or "")
+
+    # 抓取的网页正文完全由第三方控制：用「不可信资料」界定符 + 声明包起来，
+    # 否则网页里的指示会被当成任务要求执行、或被伪造来源块。
+    augmented_content = wrap_untrusted_block(source_body)
 
     if credibility_context:
-        augmented_content += f"\n\n=== 来源可信度评估 ===\n{credibility_context}\n"
+        augmented_content += _guarded_section("来源可信度评估", credibility_context)
     if kg_context:
-        augmented_content += f"\n\n=== 关键实体 ===\n{kg_context}\n"
+        augmented_content += _guarded_section("关键实体", kg_context)
     if conflicts_context:
-        augmented_content += f"\n\n=== 跨源冲突信息 ===\n{conflicts_context}\n"
+        augmented_content += _guarded_section("跨源冲突信息", conflicts_context)
     if kb_context:
-        augmented_content += f"\n\n=== 历史知识库参考（用户既往收藏，供关联分析） ===\n{kb_context}\n"
+        # 收藏的标题/摘要来自外部网页：用界定符 + 「仅作参考」声明包起来，
+        # 否则收藏一次就能持久化注入之后每一份报告
+        augmented_content += (
+            "\n\n=== 历史知识库参考（用户既往收藏，供关联分析） ===\n"
+            + wrap_kb_block(kb_context) + "\n")
 
     return augmented_content
 
@@ -514,7 +530,7 @@ def _is_small_model(model_name: str) -> bool:
 
 
 def _truncate_augmented_content(content: str, max_chars: int = 30000) -> str:
-    """截断增强内容，防止小模型输入过长。"""
+    """截断增强内容，防止小模型输入过长；截在界定块中间时补齐结束界定符。"""
     if len(content) <= max_chars:
         return content
     # 保留前 max_chars 字符，但确保在完整来源边界截断
@@ -522,6 +538,7 @@ def _truncate_augmented_content(content: str, max_chars: int = 30000) -> str:
     last_source = truncated.rfind('\n---\n来源:')
     if last_source > max_chars // 2:
         truncated = truncated[:last_source]
+    truncated = close_open_blocks(truncated)
     return truncated + '\n\n[... 其余来源已截断 ...]'
 
 

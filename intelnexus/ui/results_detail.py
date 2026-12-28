@@ -93,7 +93,7 @@ def _render_save_to_kb_button(item: dict, key_suffix: str):
     else:
         if st.button(get_text("kb_save"), key=f"kb_{key_suffix}",
                      help=get_text("kb_save")):
-            add_item(
+            item_id = add_item(
                 item_type="search_result",
                 title=item.get("title", ""),
                 url=url,
@@ -101,8 +101,12 @@ def _render_save_to_kb_button(item: dict, key_suffix: str):
                 source=item.get("source", "Unknown"),
                 tags=[]
             )
-            st.toast("已收藏到知识库")
-            st.rerun()
+            if item_id is None:
+                # 读失败（放弃写回）或写盘失败：明确告知，不弹「已收藏」
+                st.error(get_text("kb_save_failed"))
+            else:
+                st.toast(get_text("kb_saved_toast"))
+                st.rerun()
 
 
 # 每页条数：主列表与弱相关折叠区共用同一口径（R17，2026-10-21）。

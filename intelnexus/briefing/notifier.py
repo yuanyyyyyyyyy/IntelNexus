@@ -20,6 +20,7 @@ from typing import Dict, Optional
 import requests
 from intelnexus.core.net import http_post  # 批次F4：统一 HTTP 出口层
 from intelnexus.core.logger import get_logger
+from intelnexus.config.subscriptions import get_primary_email
 
 logger = get_logger(__name__)
 
@@ -172,7 +173,9 @@ class AIBriefingNotifier:
         
         # 邮件推送
         if channels.get("email", {}).get("enabled", False):
-            email = channels["email"].get("address", subscriber.get("email", ""))
+            # 与界面卡片/搜索共用 get_primary_email：避免「界面显示地址」与
+            # 「实际发信地址」因 email / channels.email.address 漂移而不一致
+            email = get_primary_email(subscriber)
             if email:
                 results["email"] = self.send_email(
                     email=email,

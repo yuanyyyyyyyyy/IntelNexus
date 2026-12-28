@@ -228,6 +228,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(email_settings, "EMAIL_SETTINGS_FILE", str(tmp_path / "email_settings.json"))
     monkeypatch.setattr(health, "HEALTH_FILE", str(stores.health))
+    from intelnexus.config import search_settings as search_settings_store
+    monkeypatch.setattr(search_settings_store, "SEARCH_SETTINGS_FILE",
+                        str(tmp_path / "search_settings.json"))
     for env_name in email_settings._ENV_MAP.values():
         monkeypatch.delenv(env_name, raising=False)
     # 单例（简报历史 / 搜索历史）重建到 tmp
@@ -299,6 +302,12 @@ def _has_expander(at, label):
 
 def _click(at, key):
     at.button(key=key).click().run()
+    assert not at.exception, _exceptions(at)
+
+
+def _submit(at, key):
+    """点击 st.form 内的 form_submit_button；提交值随本次点击一次性打包。"""
+    at.form_submit_button(key=key).click().run()
     assert not at.exception, _exceptions(at)
 
 
@@ -433,29 +442,73 @@ class TestSourcesTab:
         at.text_input(key="bf_source_name_input").input("测试RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
         _click(at, "bf_add_source_btn")
-        recs = env.read(env.sources)["subscription_sources"]
+        data = env.read(env.sources)
+        # 表单默认只勾「参与情报搜索」→ 落 custom_sources（registry 只读这段），不归属关注点
+        assert data["subscription_sources"] == []
+        recs = data["custom_sources"]
         assert len(recs) == 1
         rec = recs[0]
         assert rec["name"] == "测试RSS" and rec["url"] == RSS_URL
         assert rec["fetch_type"] == "rss" and rec["enabled"] is True
-        assert rec["category"] == DEFAULT_CAT_IDS[0]  # 下拉默认第一项
+        assert rec["purposes"] == ["search"]
+        assert rec["category"] == "custom"
         # rerun 后列表出现，空态提示消失
         assert "**测试RSS**" in _text(at)
         assert T("no_sources") not in _text(at)
         assert _has(at.text_input, "bf_src_search")
 
+    def test_add_rss_briefing_only_lands_in_subscription_sources(self, env):
+        at = _open("sources")
+        at.checkbox(key="bf_source_purpose_search").set_value(False).run()
+        at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
+        at.selectbox(key="bf_source_category_selector").select(OTHER_CAT).run()
+        at.text_input(key="bf_source_name_input").input("仅简报RSS")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _click(at, "bf_add_source_btn")
+        data = env.read(env.sources)
+        assert data["custom_sources"] == []
+        rec = data["subscription_sources"][0]
+        assert rec["name"] == "仅简报RSS" and rec["purposes"] == ["briefing"]
+        assert rec["category"] == OTHER_CAT
+
+    def test_briefing_source_requires_explicit_category(self, env):
+        at = _open("sources")
+        # 默认只勾检索 → 不出现关注点下拉
+        assert not _has(at.selectbox, "bf_source_category_selector")
+        at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
+        assert _has(at.selectbox, "bf_source_category_selector")
+        at.text_input(key="bf_source_name_input").input("简报源")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_category_required"))
+        assert env.all_sources() == []
+        at.selectbox(key="bf_source_category_selector").select(OTHER_CAT).run()
+        _click(at, "bf_add_source_btn")
+        rec = env.read(env.sources)["custom_sources"][0]
+        assert rec["category"] == OTHER_CAT
+        assert sorted(rec["purposes"]) == ["briefing", "search"]
+
+    def test_add_web_template_requires_query_placeholder(self, env):
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
+        at.text_input(key="bf_source_name_input").input("无占位模板")
+        at.text_input(key="bf_source_url_input").input("https://example.com/")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_query_required"))
+        assert env.all_sources() == []
+
     def test_add_web_source_lands_in_custom_sources(self, env):
         at = _open("sources")
         at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
         at.text_input(key="bf_source_name_input").input("门户")
-        at.text_input(key="bf_source_url_input").input("https://example.com/")
-        at.selectbox(key="bf_source_category_selector").select(OTHER_CAT)
+        at.text_input(key="bf_source_url_input").input("https://example.com/search?q={query}")
         _click(at, "bf_add_source_btn")
         data = env.read(env.sources)
         assert data["subscription_sources"] == []
         rec = data["custom_sources"][0]
         assert rec["name"] == "门户" and rec["fetch_type"] == "web_engine"
-        assert rec["category"] == OTHER_CAT
+        assert rec["category"] == "custom"
+        assert rec["purposes"] == ["search"]
 
     def test_add_duplicate_url_variant_fails(self, env):
         env.seed_sources(_source("已有", RSS_URL))
@@ -565,6 +618,32 @@ class TestSourcesTab:
         assert env.all_sources()[0]["name"] == "Alpha"
         assert not _has(at.button, "bf_save_src_alpha")
 
+    def test_purpose_badge_and_filter(self, env):
+        src_store.add_source("rss", "仅简报源", RSS_URL, OTHER_CAT, purposes=["briefing"])
+        src_store.add_source("web", "检索源", "https://example.com/search?q={query}",
+                             OTHER_CAT, purposes=["search"])
+        at = _open("sources")
+        text = _text(at)
+        assert T("purpose_badge_briefing") in text and T("purpose_badge_search") in text
+        at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_search")).run()
+        text = _text(at)
+        assert "**检索源**" in text and "**仅简报源**" not in text
+        at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_briefing")).run()
+        text = _text(at)
+        assert "**仅简报源**" in text and "**检索源**" not in text
+
+    def test_edit_purpose_switches_bucket_keeping_id(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        at.checkbox(key="bf_edit_search_src_alpha").set_value(True).run()
+        _click(at, "bf_save_src_alpha")
+        data = env.read(env.sources)
+        assert data["subscription_sources"] == []
+        rec = data["custom_sources"][0]
+        assert rec["id"] == "src_alpha"
+        assert sorted(rec["purposes"]) == ["briefing", "search"]
+
     def test_delete_requires_confirmation_and_cancel_keeps(self, env):
         env.seed_sources(_source("Alpha", RSS_URL))
         at = _open("sources")
@@ -581,37 +660,6 @@ class TestSourcesTab:
         _click(at, f"delyes_src_{SRC_KEY}")
         assert [s["name"] for s in env.all_sources()] == ["Beta"]
         assert "**Alpha**" not in _text(at)
-
-    def test_preset_import_requires_selection(self, env):
-        at = _open("sources")
-        _click(at, "bf_preset_btn")
-        assert _alert(at, "warning", T("fill_fields"))
-        assert env.all_sources() == []
-
-    def test_preset_import_adds_feeds_of_selected_group(self, env):
-        at = _open("sources")
-        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
-        _click(at, "bf_preset_btn")
-        assert _alert(at, "success", T("preset_imported").format(added=4))
-        recs = env.read(env.sources)["subscription_sources"]
-        assert [r["name"] for r in recs] == [
-            "FreeBuf 网络安全行业门户", "安全客", "Exploit-DB Updates", "Dark Reading"]
-        assert all(r["category"] == "cyber_vuln" and r["fetch_type"] == "rss" for r in recs)
-
-    def test_preset_import_second_click_adds_zero(self, env):
-        at = _open("sources")
-        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
-        _click(at, "bf_preset_btn")
-        _click(at, "bf_preset_btn")
-        assert _alert(at, "success", T("preset_imported").format(added=0))
-        assert len(env.all_sources()) == 4
-
-    def test_preset_import_refreshes_list_in_same_run(self, env):
-        at = _open("sources")
-        at.multiselect(key="bf_preset_cats").set_value(["cyber_vuln"]).run()
-        _click(at, "bf_preset_btn")
-        assert "**安全客**" in _text(at)
-        assert T("no_sources") not in _text(at)
 
     def test_opml_upload_reveals_category_and_import_button(self):
         at = _open("sources")
@@ -666,7 +714,8 @@ class TestSourcesTab:
         _click(at, "bf_add_source_btn")
         assert _alert(at, "success", T("source_added"))
         assert "**测试RSS**" in _text(at)          # 列表已刷新
-        at.button(key="bf_preset_btn").click().run()  # 下一次交互后提示消失
+        _sid = env.read(env.sources)["custom_sources"][0]["id"]
+        at.button(key=f"bf_edit_{_sid}").click().run()  # 下一次交互后提示消失
         assert not _alert(at, "success", T("source_added"))
 
     def test_edit_source_with_empty_fields_shows_feedback(self, env):
@@ -678,6 +727,55 @@ class TestSourcesTab:
         assert _alert(at, "warning", T("fill_fields"))
         assert env.all_sources()[0]["name"] == "甲"
         assert _has(at.button, "bf_save_src_a")    # 编辑表单保留
+
+    def _stub_builtin_registry(self, monkeypatch, *pairs):
+        """把 UI 缓存的注册表替成只含指定内置通道（name, category）的替身。"""
+        reg = _StubRegistry(*[
+            SimpleNamespace(name=n, category=c, enabled=True) for n, c in pairs])
+        monkeypatch.setattr(_caches, "cached_registry",
+                            _StubCallable(lambda news_api_key=None: reg))
+
+    def test_builtin_channels_join_unified_list_and_filter(self, env, monkeypatch):
+        self._stub_builtin_registry(monkeypatch, ("Web", "web"), ("NVD", "threat_intel"))
+        at = _open("sources")
+        text = _text(at)
+        assert "**Web**" in text and "**NVD**" in text
+        assert T("purpose_badge_builtin") in text
+        assert T("builtin_row_always_on") in text      # Web 无开关，标常开
+        assert _has(at.toggle, "bf_btoggle_NVD")       # NVD 给行内开关
+        assert not _has(at.toggle, "bf_btoggle_Web")
+        assert _has(at.text_input, "bf_src_search")    # 有内置源即可筛选，不再空态
+        assert T("no_custom_sources") in text
+        at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_search")).run()
+        assert "**Web**" in _text(at) and "**NVD**" in _text(at)
+        at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_briefing")).run()
+        assert "**Web**" not in _text(at) and "**NVD**" not in _text(at)
+
+    def test_builtin_row_toggle_writes_shared_source_toggles(self, env, monkeypatch):
+        import intelnexus.core.search.registry as reg_mod
+        # 开关副作用会写 config/registry 模块常量：先打上 monkeypatch 让 teardown 复原
+        monkeypatch.setattr(config, "ENABLE_NVD", config.ENABLE_NVD)
+        monkeypatch.setattr(reg_mod, "ENABLE_NVD", reg_mod.ENABLE_NVD)
+        self._stub_builtin_registry(monkeypatch, ("NVD", "threat_intel"))
+        at = _open("sources")
+        at.toggle(key="bf_btoggle_NVD").set_value(True).run()
+        assert not at.exception, _exceptions(at)
+        stored = env.read(env.root / "search_settings.json")
+        assert stored["source_toggles"].get("ENABLE_NVD") is True
+        assert config.ENABLE_NVD is True
+        assert reg_mod.ENABLE_NVD is True
+
+    def test_edit_search_only_source_keeps_custom_category(self, env):
+        src_store.add_source("web", "模板源", "https://example.com/s?q={query}",
+                             "custom", purposes=["search"])
+        sid = env.read(env.sources)["custom_sources"][0]["id"]
+        at = _open("sources")
+        _click(at, f"bf_edit_{sid}")
+        assert not _has(at.selectbox, f"bf_edit_cat_{sid}")  # 仅检索不显示关注点
+        at.text_input(key=f"bf_edit_name_{sid}").input("模板源2")
+        _click(at, f"bf_save_{sid}")
+        rec = env.read(env.sources)["custom_sources"][0]
+        assert rec["name"] == "模板源2" and rec["category"] == "custom"
 
 
 # ===========================================================================
@@ -761,11 +859,25 @@ class TestSubscriptionsTab:
         monkeypatch.setattr(email_settings, "test_email_settings", lambda to: calls.append(to) or True)
         at = _open("subs")
         _click(at, "bf_send_test_email_btn")
-        assert _alert(at, "warning", T("fill_fields"))
+        assert _alert(at, "warning", T("test_email_to"))  # 精确指出缺的是收件邮箱
         at.text_input(key="bf_test_email_to").input("me@example.com")
         _click(at, "bf_send_test_email_btn")
-        assert _alert(at, "warning", T("fill_fields"))  # SMTP 字段仍为空
+        assert _alert(at, "warning", T("smtp_server"))  # SMTP 字段仍为空
         assert calls == []
+
+    def test_test_email_to_defaults_to_username_when_saved(self, env, monkeypatch):
+        """浏览器自动填充邮箱只改外观不触发输入事件；服务端须有非空默认值兜底。"""
+        email_settings.save_email_settings({
+            "smtp_server": "smtp.163.com", "smtp_port": 465,
+            "username": "owner@163.com", "password": "secret", "use_tls": True})
+        calls = []
+        monkeypatch.setattr(email_settings, "test_email_settings",
+                            lambda to: calls.append(to) or True)
+        at = _open("subs")
+        assert at.text_input(key="bf_test_email_to").value == "owner@163.com"
+        _click(at, "bf_send_test_email_btn")
+        assert calls == ["owner@163.com"]
+        assert _alert(at, "success", T("test_email_sent_ok"))
 
     @pytest.mark.parametrize("sent,kind,text_key", [
         (True, "success", "test_email_sent_ok"), (False, "error", "test_email_failed"),
@@ -889,7 +1001,7 @@ class TestSubscriptionsTab:
         at.time_input(key=f"bf_etime_{one_sub}").set_value(datetime(2026, 1, 1, 9, 30))
         at.checkbox(key=f"bf_edit_sub_cat_{one_sub}_{OTHER_CAT}").set_value(False)
         at.toggle(key=f"bf_een_{one_sub}").set_value(False)
-        _click(at, f"bf_save_sub_{one_sub}")
+        _submit(at, f"bf_save_sub_{one_sub}")
         rec = sub_store.get_subscriber(one_sub)
         assert rec["name"] == "张三丰"
         assert rec["schedule"] == {"time": "09:30", "timezone": "Asia/Shanghai",
@@ -897,29 +1009,70 @@ class TestSubscriptionsTab:
         assert OTHER_CAT not in rec["categories"]
         assert len(rec["categories"]) == len(DEFAULT_CAT_IDS) - 1
         assert stub.updates == [one_sub]
-        assert not _has(at.button, f"bf_save_sub_{one_sub}")
+        assert not _has(at.form_submit_button, f"bf_save_sub_{one_sub}")
+
+    def test_edit_subscriber_email_change_persists_and_shows_success(self, env, sched, one_sub):
+        """回归：改邮箱保存后必须写入 email 与 channels.email.address，卡片回显新值并给成功提示。
+
+        旧实现用非表单 text_input + st.button，点击保存可能带着旧值提交；
+        且保存成功无任何提示、卡片样式不变，用户无法分辨成功与失败。
+        """
+        stub = sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, f"bf_edit_sub_{one_sub}")
+        at.text_input(key=f"bf_edit_sub_email_{one_sub}").input("new-address@example.com")
+        _submit(at, f"bf_save_sub_{one_sub}")
+        rec = sub_store.get_subscriber(one_sub)
+        assert rec["email"] == "new-address@example.com"
+        assert rec["channels"]["email"]["address"] == "new-address@example.com"
+        assert "new-address@example.com" in _text(at)
+        assert "zhang@example.com" not in _text(at)
+        assert _alert(at, "success", T("subscriber_saved"))
+        assert stub.updates == [one_sub]
+        assert not _has(at.form_submit_button, f"bf_save_sub_{one_sub}")
+
+    def test_edit_subscriber_unchecking_wecom_keeps_webhook(self, env, sched):
+        """回归：取消勾选企业微信再保存不能把已存的 webhook 清空（钉钉同理）。"""
+        sub = _subscriber("墨", "old@example.com", sid="sub_m")
+        sub["channels"] = {
+            "email": {"enabled": True, "address": "old@example.com"},
+            "wecom": {"enabled": True, "webhook": "https://qyapi.example.com/hook"},
+            "dingtalk": {"enabled": True, "webhook": "https://oapi.example.com/hook",
+                         "secret": "SEC-RETAIN"},
+        }
+        env.seed_subscribers(sub)
+        sched(jobs=_jobs())
+        at = _open("subs")
+        _click(at, "bf_edit_sub_sub_m")
+        at.checkbox(key="bf_ech_wecom_sub_m").set_value(False)
+        _submit(at, "bf_save_sub_sub_m")
+        rec = sub_store.get_subscriber("sub_m")
+        assert rec["channels"]["wecom"]["enabled"] is False
+        assert rec["channels"]["wecom"]["webhook"] == "https://qyapi.example.com/hook"
+        assert rec["channels"]["dingtalk"]["webhook"] == "https://oapi.example.com/hook"
+        assert rec["channels"]["dingtalk"]["secret"] == "SEC-RETAIN"
 
     def test_edit_subscriber_with_empty_days_leaves_record_untouched(self, env, one_sub):
         at = _open("subs")
         _click(at, f"bf_edit_sub_{one_sub}")
         at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("不该保存")
         at.multiselect(key=f"bf_edays_{one_sub}").set_value([])
-        _click(at, f"bf_save_sub_{one_sub}")
+        _submit(at, f"bf_save_sub_{one_sub}")
         assert sub_store.get_subscriber(one_sub)["name"] == "张三"
-        assert _has(at.button, f"bf_save_sub_{one_sub}")
+        assert _has(at.form_submit_button, f"bf_save_sub_{one_sub}")
 
     def test_edit_subscriber_with_empty_days_shows_feedback(self, env, one_sub):
         at = _open("subs")
         _click(at, f"bf_edit_sub_{one_sub}")
         at.multiselect(key=f"bf_edays_{one_sub}").set_value([])
-        _click(at, f"bf_save_sub_{one_sub}")
+        _submit(at, f"bf_save_sub_{one_sub}")
         assert _alert(at, "warning", T("fill_fields"))
 
     def test_edit_subscriber_with_blank_name_shows_feedback(self, env, one_sub):
         at = _open("subs")
         _click(at, f"bf_edit_sub_{one_sub}")
         at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("   ")
-        _click(at, f"bf_save_sub_{one_sub}")
+        _submit(at, f"bf_save_sub_{one_sub}")
         assert _alert(at, "warning", T("fill_fields"))
         assert sub_store.get_subscriber(one_sub)["name"] == "张三"
 
@@ -927,18 +1080,18 @@ class TestSubscriptionsTab:
         at = _open("subs")
         _click(at, f"bf_edit_sub_{one_sub}")
         at.text_input(key=f"bf_edit_sub_email_{one_sub}").input("not-an-email")
-        _click(at, f"bf_save_sub_{one_sub}")
+        _submit(at, f"bf_save_sub_{one_sub}")
         assert _alert(at, "warning", T("invalid_email"))
         assert sub_store.get_subscriber(one_sub)["email"] == "zhang@example.com"
-        assert _has(at.button, f"bf_save_sub_{one_sub}")   # 表单保留，继续修改
+        assert _has(at.form_submit_button, f"bf_save_sub_{one_sub}")   # 表单保留，继续修改
 
     def test_edit_subscriber_cancel(self, env, one_sub):
         at = _open("subs")
         _click(at, f"bf_edit_sub_{one_sub}")
         at.text_input(key=f"bf_edit_sub_name_{one_sub}").input("不该保存")
-        _click(at, f"bf_cancel_sub_{one_sub}")
+        _submit(at, f"bf_cancel_sub_{one_sub}")
         assert sub_store.get_subscriber(one_sub)["name"] == "张三"
-        assert not _has(at.button, f"bf_save_sub_{one_sub}")
+        assert not _has(at.form_submit_button, f"bf_save_sub_{one_sub}")
 
     def test_manual_push_without_scheduler_warns(self, env, one_sub):
         at = _open("subs")
@@ -999,36 +1152,19 @@ class TestWatchTab:
         for cid in DEFAULT_CAT_IDS:
             assert _has(at.toggle, f"bf_toggle_cat_{cid}")
             name = WATCH_CATEGORIES[cid]["name"]
-            assert f"{cid} · {len(WATCH_CATEGORIES[cid]['search_queries'])} 条查询" in _text(at)
+            assert f"{len(WATCH_CATEGORIES[cid]['search_queries'])} 条查询" in _text(at)
             assert f"● **{name}**" in _text(at)
         assert not _has(at.button, "bf_restore_cat_cyber_vuln")
 
     def test_add_requires_all_fields(self, env):
         at = _open("watch")
+        # 关注点 ID 由系统自动生成，表单里不应再有让用户填 ID 的输入框
+        assert not _has(at.text_input, "bf_cat_new_id")
         _click(at, "bf_cat_add_btn")
         assert _alert(at, "warning", T("fill_fields"))
-        at.text_input(key="bf_cat_new_id").input("cloud_sec")
+        at.text_input(key="bf_cat_new_name").input("云安全")
         _click(at, "bf_cat_add_btn")
         assert _alert(at, "warning", T("fill_fields"))
-        assert "cloud_sec" not in cat_store.get_all_categories()
-
-    @pytest.mark.parametrize("bad_id", ["Bad-ID", "中文", "with-dash", "with space"])
-    def test_add_rejects_invalid_id(self, env, bad_id):
-        at = _open("watch")
-        at.text_input(key="bf_cat_new_id").input(bad_id)
-        at.text_input(key="bf_cat_new_name").input("X")
-        at.text_area(key="bf_cat_new_queries").input("q")
-        _click(at, "bf_cat_add_btn")
-        assert _alert(at, "warning", T("category_id_invalid"))
-        assert bad_id not in cat_store.get_all_categories()
-
-    def test_add_rejects_existing_id(self, env):
-        at = _open("watch")
-        at.text_input(key="bf_cat_new_id").input("cyber_vuln")
-        at.text_input(key="bf_cat_new_name").input("X")
-        at.text_area(key="bf_cat_new_queries").input("q")
-        _click(at, "bf_cat_add_btn")
-        assert _alert(at, "error", T("category_id_exists"))
         assert env.read(env.watch) == {}
 
     def test_section_selectbox_offers_none_plus_sections(self):
@@ -1040,30 +1176,41 @@ class TestWatchTab:
 
     def test_add_success_persists_and_lists(self, env):
         at = _open("watch")
-        at.text_input(key="bf_cat_new_id").input("cloud_sec")
         at.text_input(key="bf_cat_new_name").input("云安全")
         at.selectbox(key="bf_cat_new_section").select(BRIEFING_SECTIONS[1])
         at.text_area(key="bf_cat_new_queries").input("cloud security\n\n零信任  ")
         _click(at, "bf_cat_add_btn")
         stored = env.read(env.watch)
-        assert stored["cloud_sec"] == {
+        assert list(stored) == ["custom"]   # 纯中文名称自动生成 custom，用户无需填 ID
+        assert stored["custom"] == {
             "name": "云安全", "name_en": "云安全", "description": "", "icon": "info",
             "section": BRIEFING_SECTIONS[1], "search_queries": ["cloud security", "零信任"],
             "enabled": True,
         }
         assert "● **云安全**" in _text(at)
-        assert "cloud_sec · 2 条查询" in _text(at)
+        assert "2 条查询" in _text(at)
 
-    def test_new_category_feeds_other_tabs(self, env):
+    def test_add_same_name_twice_generates_distinct_ids(self, env):
         at = _open("watch")
-        at.text_input(key="bf_cat_new_id").input("cloud_sec")
         at.text_input(key="bf_cat_new_name").input("云安全")
         at.text_area(key="bf_cat_new_queries").input("cloud")
         _click(at, "bf_cat_add_btn")
+        _click(at, "bf_cat_add_btn")
+        stored = env.read(env.watch)
+        assert list(stored) == ["custom", "custom_2"]
+        assert stored["custom"]["name"] == stored["custom_2"]["name"] == "云安全"
+
+    def test_new_category_feeds_other_tabs(self, env):
+        at = _open("watch")
+        at.text_input(key="bf_cat_new_name").input("云安全")
+        at.text_area(key="bf_cat_new_queries").input("cloud")
+        _click(at, "bf_cat_add_btn")
+        new_cid = next(iter(env.read(env.watch)))
         open_tab(at, "sources")
+        at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
         assert "云安全" in at.selectbox(key="bf_source_category_selector").options
         open_tab(at, "subs")
-        assert _has(at.checkbox, "bf_cat_cloud_sec")
+        assert _has(at.checkbox, f"bf_cat_{new_cid}")
 
     def test_disabled_builtin_is_hidden_and_can_be_restored(self, env):
         """刷新后的稳态：已停用的内置关注点不出现，并在恢复区可一键恢复。"""
@@ -1154,7 +1301,7 @@ class TestWatchTab:
         assert after["name"] == "漏洞情报" and after["search_queries"] == ["cve", "exploit"]
         assert after["section"] == before["section"]  # 未编辑的默认字段保留
         assert "● **漏洞情报**" in _text(at)
-        assert "cyber_vuln · 2 条查询" in _text(at)
+        assert "2 条查询" in _text(at)
 
     def test_edit_with_empty_name_leaves_record_untouched(self, env):
         at = _open("watch")
@@ -1220,6 +1367,7 @@ class TestWatchTab:
         assert not _has(at.toggle, "bf_toggle_cat_cloud_sec")
         assert _has(at.button, "bf_restore_cat_cloud_sec")
         assert _has_expander(at, T("restore_defaults"))
+        assert "云安全" in _text(at)   # 恢复区显示名称而不是内部 ID
         _click(at, "bf_restore_cat_cloud_sec")
         assert _has(at.toggle, "bf_toggle_cat_cloud_sec")
         assert not _has(at.button, "bf_restore_cat_cloud_sec")
@@ -1230,7 +1378,6 @@ class TestWatchTab:
 
     def test_add_category_with_whitespace_queries_is_rejected(self, env):
         at = _open("watch")
-        at.text_input(key="bf_cat_new_id").input("cloud_sec")
         at.text_input(key="bf_cat_new_name").input("云安全")
         at.text_area(key="bf_cat_new_queries").input("  \n\n")
         _click(at, "bf_cat_add_btn")
@@ -1539,6 +1686,7 @@ class TestCrossTab:
         at = _open("watch")
         assert not _has(at.toggle, "bf_toggle_cat_cyber_vuln")
         open_tab(at, "sources")
+        at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
         assert WATCH_CATEGORIES["cyber_vuln"]["name"] not in \
             at.selectbox(key="bf_source_category_selector").options
         open_tab(at, "subs")

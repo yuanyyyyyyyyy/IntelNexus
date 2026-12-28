@@ -121,21 +121,29 @@ def topic_to_category_map() -> Dict[str, dict]:
     return {t.id: t.to_category_dict() for t in get_enabled_topics()}
 
 
+def _norm_query(text) -> str:
+    """规范化文本用于匹配：去首尾空白 + casefold；非字符串按空串处理。"""
+    return text.strip().casefold() if isinstance(text, str) else ""
+
+
 def find_by_query(query: str) -> Optional[Topic]:
-    """根据查询文本查找已存在的Topic"""
-    if not query:
+    """根据查询文本查找已存在的 Topic（规范化后整串相等，不做子串包含）。
+
+    历史实现用 ``query in topic.name`` 做子串包含：短查询（如 "AI"）会被任意
+    名称含该子串的 Topic 误命中，而比 Topic 名更长的标题反而不命中、被重复
+    建题。这里统一为 strip + casefold 后整串相等：名称 / search_queries /
+    中英文关键词任一命中即返回，避免误报与漏报。
+    """
+    q = _norm_query(query)
+    if not q:
         return None
-    query_lower = query.lower()
     for topic in get_all_topics():
-        # 精确匹配搜索查询
-        if query in topic.search_queries:
+        if q in {_norm_query(x) for x in topic.search_queries}:
             return topic
-        # 模糊匹配名称
-        if query_lower in topic.name.lower():
+        if q == _norm_query(topic.name):
             return topic
-        # 匹配关键词
-        if query_lower in [kw.lower() for kw in topic.keywords_zh]:
+        if q in {_norm_query(kw) for kw in topic.keywords_zh}:
             return topic
-        if query_lower in [kw.lower() for kw in topic.keywords_en]:
+        if q in {_norm_query(kw) for kw in topic.keywords_en}:
             return topic
     return None

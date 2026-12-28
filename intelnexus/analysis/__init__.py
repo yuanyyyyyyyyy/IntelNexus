@@ -1,6 +1,8 @@
+import gc
 import threading
 import os
 import sys
+import time
 
 from intelnexus.core.logger import get_logger
 
@@ -8,6 +10,17 @@ logger = get_logger(__name__)
 
 _shared_model = None
 _model_load_lock = threading.Lock()
+
+# 空闲卸载（2026-12-28，可选低内存模式，**默认关闭**）：
+# 模型常驻约 0.8GB RSS / 2.2GB 提交内存。答辩演示要的是「随时搜索都很快」，
+# 所以默认不卸载；显式设 EMBED_IDLE_UNLOAD_SECONDS（如 600）才启用：
+# 加载后持续空闲超过阈值，看门狗线程把模型权重卸掉（torch 模块本身仍驻留
+# 约 480MB，无法安全卸载），下次搜索/分析按需重载（本地权重约 4-6s）。
+_MODEL_IDLE_UNLOAD_DEFAULT = 0.0  # 0=关闭（默认，答辩演示友好）
+_UNLOAD_CHECK_INTERVAL = 30.0
+_last_model_use = 0.0
+_watchdog_started = False
+_watchdog_start_lock = threading.Lock()
 # 模型加载超时（秒）：超过则本次搜索降级，避免首次使用长时间挂起。
 # 实测：import sentence_transformers ≈14s + 本地模型构造 ≈2.5s，冷启动合计
 # ~17s——15s 窗口会让「本地缓存直载」也偶发超时降级，故放宽到 30s。
@@ -215,6 +228,80 @@ def _build_sentence_model():
     return SentenceTransformer(local_dir)
 
 
+def _model_idle_unload_seconds() -> float:
+    """空闲卸载阈值（秒）；环境变量 EMBED_IDLE_UNLOAD_SECONDS 覆盖，0/负数=关闭。"""
+    raw = os.getenv("EMBED_IDLE_UNLOAD_SECONDS")
+    if raw is None or not str(raw).strip():
+        return _MODEL_IDLE_UNLOAD_DEFAULT
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return _MODEL_IDLE_UNLOAD_DEFAULT
+
+
+def _touch_model_use() -> None:
+    """记录最近一次使用时间（供空闲卸载判定）。"""
+    global _last_model_use
+    _last_model_use = time.monotonic()
+
+
+def _ensure_idle_watchdog() -> None:
+    """首次加载模型后启动空闲卸载看门狗（进程内单例，daemon 线程）。"""
+    global _watchdog_started
+    if _watchdog_started:
+        return
+    with _watchdog_start_lock:
+        if _watchdog_started:
+            return
+        _watchdog_started = True
+
+    def _loop():
+        while True:
+            time.sleep(_UNLOAD_CHECK_INTERVAL)
+            try:
+                unload_sentence_model_if_idle()
+            except Exception:
+                logger.debug("语义模型空闲卸载检查失败", exc_info=True)
+
+    threading.Thread(target=_loop, daemon=True, name="embed-idle-unload").start()
+
+
+def unload_sentence_model_if_idle(now=None, idle_seconds=None) -> bool:
+    """语义模型空闲卸载；返回是否真的卸掉了。
+
+    未加载 / 未超时 / 阈值关闭（默认关闭）/ 正有线程在加载 时返回 False。
+    """
+    global _shared_model
+    if _shared_model is None:
+        return False
+    if idle_seconds is None:
+        idle_seconds = _model_idle_unload_seconds()
+    if idle_seconds <= 0:
+        return False  # 关闭空闲卸载
+    if now is None:
+        now = time.monotonic()
+    # _last_model_use <= 0（从未记录）视作空闲，允许回收
+    if _last_model_use > 0 and (now - _last_model_use) < idle_seconds:
+        return False
+    if _model_load_lock.locked():
+        return False  # 有线程正在加载，别插手
+    with _model_load_lock:
+        if _shared_model is None:
+            return False
+        model = _shared_model
+        _shared_model = None
+    # 清空嵌入缓存：释放 numpy 数组，也避免旧缓存与新模型混用
+    try:
+        from intelnexus.analysis import embed_cache
+        embed_cache.clear_cache()
+    except Exception:
+        pass
+    del model
+    gc.collect()
+    logger.info("语义模型空闲超 %.0f 秒，已卸载释放内存（下次按需重载）", idle_seconds)
+    return True
+
+
 def load_sentence_model():
     """Load the shared SentenceTransformer model (lazy singleton).
 
@@ -223,6 +310,7 @@ def load_sentence_model():
 
     历史：曾因 HuggingFace 主站被墙导致加载超时 20+ 分钟而整体默认禁用，
     造成语义排序静默失效；现以 ModelScope 离线下载兜底，恢复默认启用。
+    2026-12-28：修复首载自锁（此前必卡 60s→None）；空闲卸载为可选（默认关闭）。
     """
     global _shared_model
 
@@ -231,11 +319,18 @@ def load_sentence_model():
         return None
 
     if _shared_model is not None:
+        _touch_model_use()
+        _ensure_idle_watchdog()
         return _shared_model
 
-    with _model_load_lock:
-        # 双检锁：避免重复触发加载
+    # 单飞：另一个线程正在加载时最多等 _MODEL_LOAD_TIMEOUT 秒；等不到本次降级
+    if not _model_load_lock.acquire(timeout=_MODEL_LOAD_TIMEOUT):
+        return None
+    try:
+        # 双检锁：等锁期间可能已由前一个持有者加载完成
         if _shared_model is not None:
+            _touch_model_use()
+            _ensure_idle_watchdog()
             return _shared_model
 
         result = {}
@@ -244,15 +339,17 @@ def load_sentence_model():
             # R13（2026-10-20）：后台加载成功后必须写回全局单例——原实现只写
             # 局部 dict，超时返回后结果被丢弃，导致「冷加载超时一次 → 本进程
             # 相关性排序永久降级」（注释宣称的自愈从未真正生效）。
+            # 2026-12-28：这里**不得**再拿 _model_load_lock——调用方在 join 期间
+            # 持有该非重入锁，子线程重入会让首次加载必卡满 60s 超时并返回
+            # None（实测首次调用恒为 60.0s→None，模型 60s 后才可用）。
             global _shared_model
             try:
                 m = _build_sentence_model()
             except Exception as e:
                 result["error"] = e
                 return
-            with _model_load_lock:
-                if _shared_model is None:
-                    _shared_model = m
+            if m is not None and _shared_model is None:
+                _shared_model = m  # 属主线程尚未返回时也算数（超时后的自愈）
             result["model"] = m
 
         t = threading.Thread(target=_do_load, daemon=True)
@@ -268,8 +365,15 @@ def load_sentence_model():
             logger.warning("语义模型加载失败，相关性排序降级: %s: %s",
                            type(result["error"]).__name__, result["error"])
             return None
-        _shared_model = result.get("model")
+        model = result.get("model")
+        if model is not None:
+            if _shared_model is None:
+                _shared_model = model
+            _touch_model_use()
+            _ensure_idle_watchdog()
         return _shared_model
+    finally:
+        _model_load_lock.release()
 
 
 def warm_up_models():
@@ -281,3 +385,15 @@ def warm_up_models():
         load_sentence_model()
     except Exception:
         pass
+
+
+def warm_up_models_async():
+    """后台线程预热语义模型并立即返回（搜索入口调用）。
+
+    与 ``warm_up_models`` 的区别是不在调用线程里等加载完成：加载与查询改写、
+    抓取并行进行，后续真正用到语义编码的分析步骤调用 ``load_sentence_model``
+    时会等它完成并复用同一单例。
+    """
+    if sentence_transformer_disabled() or _shared_model is not None:
+        return
+    threading.Thread(target=warm_up_models, daemon=True, name="embed-warmup").start()

@@ -22,6 +22,57 @@ from intelnexus.config.paths import get_data_dir
 
 SOURCES_FILE = os.path.join(get_data_dir(), "sources.json")
 
+#: 用途标签：一条数据源可以参与「情报搜索」和/或用于「简报订阅」
+PURPOSE_SEARCH = "search"
+PURPOSE_BRIEFING = "briefing"
+_ALL_PURPOSES = (PURPOSE_SEARCH, PURPOSE_BRIEFING)
+
+#: 网页搜索模板必须带 {query} 占位符（UserSource._fetch_web_engine 依赖它拼查询）
+_QUERY_PLACEHOLDER = "{query}"
+
+
+def _clean_purposes(purposes) -> Optional[List[str]]:
+    """规范化用途标签：只保留合法值并按固定顺序去重；空/非法返回 None。"""
+    if purposes is None:
+        return None
+    if isinstance(purposes, str):
+        purposes = [purposes]
+    try:
+        wanted = set(purposes)
+    except TypeError:
+        return None
+    cleaned = [p for p in _ALL_PURPOSES if p in wanted]
+    return cleaned or None
+
+
+def source_purposes(source: Dict, bucket: Optional[str] = None) -> List[str]:
+    """读取一条源的用途标签（search / briefing）。
+
+    兼容没有 purposes 字段的旧数据：按存储段位推断——
+    ``custom_sources`` 段 = 参与检索（历史语义：该段本就被 registry 读取），
+    其它（``subscription_sources``）= 仅简报。
+    """
+    cleaned = _clean_purposes(source.get("purposes"))
+    if cleaned:
+        return cleaned
+    if bucket == "custom_sources":
+        return [PURPOSE_SEARCH]
+    return [PURPOSE_BRIEFING]
+
+
+def _bucket_for(purposes: List[str]) -> str:
+    """用途决定存储段位：含「检索」→ custom_sources（registry 只读这段），否则 subscription_sources。"""
+    return "custom_sources" if PURPOSE_SEARCH in purposes else "subscription_sources"
+
+
+def _search_template_ok(url: str, fetch_type: str, purposes: List[str]) -> bool:
+    """勾选「检索」的网页模板源必须含 {query}，否则检索时永远空结果。"""
+    if PURPOSE_SEARCH not in purposes:
+        return True
+    if fetch_type != "web_engine":
+        return True
+    return _QUERY_PLACEHOLDER in (url or "")
+
 
 def _ensure_sources_file():
     """确保数据源配置文件存在"""
@@ -45,18 +96,26 @@ def get_all_sources() -> Dict[str, List[Dict]]:
 
 
 def get_sources_by_category(category: str) -> List[Dict]:
-    """按类别获取数据源"""
+    """按类别获取数据源（仅返回含「简报」用途的源）。
+
+    简报采集也读 custom_sources（含检索用途的源），因此必须按用途过滤：
+    否则标了「仅检索」的源会被简报当网页内容抓取（且模板 URL 会抓出错误页）。
+    """
     all_sources = get_all_sources()
     result = []
-    for source_type in ["subscription_sources", "custom_sources"]:
-        for source in all_sources.get(source_type, []):
-            if source.get("category") == category and source.get("enabled", True):
-                result.append(source)
+    for bucket in ("subscription_sources", "custom_sources"):
+        for source in all_sources.get(bucket, []):
+            if source.get("category") != category or not source.get("enabled", True):
+                continue
+            if PURPOSE_BRIEFING not in source_purposes(source, bucket):
+                continue
+            result.append(source)
     return result
 
 
 def add_source(source_type: str, name: str, url: str, category: str,
-               fetch_type: str = None) -> bool:
+               fetch_type: str = None, purposes: List[str] = None,
+               requires_proxy: bool = None, auth: Dict = None) -> bool:
     """
     添加数据源
 
@@ -67,6 +126,11 @@ def add_source(source_type: str, name: str, url: str, category: str,
         category: 分类（简报业务类，如 ai_gov_usage；搜索源类别由 fetch_type 决定）
         fetch_type: 抓取方式（rss / web_engine / onion）。为 None 时按 source_type 推断：
                     rss -> rss，web -> web_engine。
+        purposes: 用途标签列表（search / briefing）。为 None 时沿用旧推断：
+                  rss -> 仅简报，web -> 仅检索。含 search 的源写入 custom_sources
+                  （registry 只读该段），仅简报的源写入 subscription_sources。
+        requires_proxy: 是否走代理；onion 类型默认 True。
+        auth: onion 站点认证配置（basic / cookie），原样写入源配置。
 
     Returns:
         bool: 是否添加成功
@@ -74,6 +138,23 @@ def add_source(source_type: str, name: str, url: str, category: str,
     _ensure_sources_file()
 
     if not name or not url:
+        return False
+
+    # fetch_type / 用途推断：None 时保持旧行为（rss→仅简报、web→仅检索）
+    if fetch_type is None:
+        fetch_type = "rss" if source_type == "rss" else "web_engine"
+    if purposes is None:
+        purposes = [PURPOSE_BRIEFING] if source_type == "rss" else [PURPOSE_SEARCH]
+    else:
+        raw_purposes = purposes
+        purposes = _clean_purposes(raw_purposes)
+        if not purposes:
+            logger.warning(f"数据源用途无效: {raw_purposes}")
+            return False
+
+    # 勾选检索的网页搜索模板必须带 {query}
+    if not _search_template_ok(url, fetch_type, purposes):
+        logger.warning(f"网页搜索模板缺少 {_QUERY_PLACEHOLDER} 占位符: {url}")
         return False
 
     # 统一安全校验（SSRF 防御）：拒绝非法协议与内网/回环/链路本地目标。
@@ -110,22 +191,22 @@ def add_source(source_type: str, name: str, url: str, category: str,
     if not data:
         data = {"subscription_sources": [], "custom_sources": []}
 
-    # URL 归一化去重（忽略大小写/末尾斜杠/查询串），避免同一源被重复添加后重复抓取
+    # URL 归一化去重（忽略大小写/末尾斜杠/查询串），避免同一源被重复添加后重复抓取。
+    # 模板 URL（含 {query}）例外：保留 query 串——`?q={query}` 正是模板语义本身，
+    # 丢掉它会把 bing 模板与任何 bing 页面判重，也让两个不同模板撞车。
     from urllib.parse import urlunparse
 
     def _norm_url(u: str) -> str:
-        p = urlparse(u or "")
-        return urlunparse((p.scheme.lower(), p.netloc.lower(), (p.path or "").rstrip("/"), "", "", ""))
+        raw = u or ""
+        p = urlparse(raw)
+        query = p.query if _QUERY_PLACEHOLDER in raw else ""
+        return urlunparse((p.scheme.lower(), p.netloc.lower(), (p.path or "").rstrip("/"), "", query, ""))
 
     norm_new = _norm_url(url)
     for existing in data.get("subscription_sources", []) + data.get("custom_sources", []):
         if _norm_url(existing.get("url", "")) == norm_new:
             logger.warning(f"重复数据源，取消添加: {url}")
             return False
-
-    # fetch_type 推断：rss 源用 rss，web 源默认 web_engine
-    if fetch_type is None:
-        fetch_type = "rss" if source_type == "rss" else "web_engine"
 
     new_source = {
         "id": f"src_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
@@ -135,13 +216,15 @@ def add_source(source_type: str, name: str, url: str, category: str,
         "category": category,
         "enabled": True,
         "fetch_type": fetch_type,
+        "purposes": list(purposes),
         "added_at": datetime.now().isoformat()
     }
+    if fetch_type == "onion" or requires_proxy is not None:
+        new_source["requires_proxy"] = True if requires_proxy is None else bool(requires_proxy)
+    if auth:
+        new_source["auth"] = auth
 
-    if source_type == "rss":
-        data.setdefault("subscription_sources", []).append(new_source)
-    else:
-        data.setdefault("custom_sources", []).append(new_source)
+    data.setdefault(_bucket_for(purposes), []).append(new_source)
 
     return safe_write_json(SOURCES_FILE, data)
 
@@ -178,19 +261,23 @@ def remove_source(source_id: str) -> bool:
 
 def update_source(source_id: str, updates: Dict) -> bool:
     """
-    更新数据源
+    更新数据源（支持用途变更跨段迁移）
 
     Args:
         source_id: 数据源ID
-        updates: 要更新的字段
+        updates: 要更新的字段（可含 purposes：用途变更时在
+                 subscription_sources / custom_sources 两段间迁移，id 不变）
 
     Returns:
-        bool: 是否更新成功（updates 含非法 url 时拒绝并返回 False）
+        bool: 是否更新成功（非法 url / 非法用途 / 检索用途网页模板缺 {query} 时拒绝）
     """
     _ensure_sources_file()
 
+    if not isinstance(updates, dict):
+        return False
+
     # url 字段变更走与新增同款的入库安全校验；校验器不可用时放行原流程（仅记日志）
-    new_url = updates.get("url") if isinstance(updates, dict) else None
+    new_url = updates.get("url")
     if new_url:
         try:
             from intelnexus.core.security.url_guard import validate_external_url
@@ -201,24 +288,64 @@ def update_source(source_id: str, updates: Dict) -> bool:
         except Exception as e:
             logger.warning(f"URL 校验器不可用，跳过校验: {e}")
 
-    data = safe_read_json(SOURCES_FILE)
+    # 读-改-写：必须能区分「读取失败」与「空表」，否则一次失败的读+成功的写会抹掉整表
+    data = read_for_update(SOURCES_FILE)
+    if data is None:
+        logger.warning("读取 sources.json 失败，放弃更新数据源（防止已有源被覆盖）")
+        return False
     if not data:
         return False
 
-    found = False
-    for source_type in ["subscription_sources", "custom_sources"]:
-        for source in data.get(source_type, []):
-            if source["id"] == source_id:
-                source.update(updates)
-                found = True
+    found_bucket, target = None, None
+    for bucket in ("subscription_sources", "custom_sources"):
+        for source in data.get(bucket, []):
+            if source.get("id") == source_id:
+                found_bucket, target = bucket, source
                 break
-        if found:
+        if target is not None:
             break
-
-    if not found:
+    if target is None:
         return False
 
+    merged = {**target, **updates}
+    purposes = source_purposes(merged, found_bucket)
+    if "purposes" in updates:
+        cleaned = _clean_purposes(updates.get("purposes"))
+        if not cleaned:
+            logger.warning(f"数据源用途无效: {updates.get('purposes')}")
+            return False
+        purposes = cleaned
+
+    # 更新后仍须满足「检索用途的网页模板必须有 {query}」
+    if not _search_template_ok(merged.get("url", ""), merged.get("fetch_type", "web_engine"), purposes):
+        logger.warning(f"网页搜索模板缺少 {_QUERY_PLACEHOLDER} 占位符: {merged.get('url')}")
+        return False
+
+    target.update(updates)
+    if "purposes" in updates:
+        target["purposes"] = list(purposes)
+
+    new_bucket = _bucket_for(purposes)
+    if new_bucket != found_bucket:
+        data[found_bucket] = [s for s in data.get(found_bucket, []) if s.get("id") != source_id]
+        data.setdefault(new_bucket, []).append(target)
+
     return safe_write_json(SOURCES_FILE, data)
+
+
+def record_test_result(source_id: str, success: bool, latency_ms: float = 0,
+                       message: str = "") -> bool:
+    """记录一次手动「测试」结果到源条目的 last_test 字段。
+
+    独立于搜索健康表（健康表白名单只含参与检索的源）：简报源也能留下
+    上次测试痕迹，供数据源列表展示。
+    """
+    return update_source(source_id, {"last_test": {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "success": bool(success),
+        "latency_ms": int(latency_ms or 0),
+        "message": str(message or "")[:200],
+    }})
 
 
 def toggle_source(source_id: str, enabled: bool) -> bool:
@@ -244,6 +371,22 @@ def get_enabled_sources() -> List[Dict]:
             if source.get("enabled", True):
                 result.append(source)
     return result
+
+
+def _proxy_reachable(proxy_url: str, timeout: float = 1.2) -> bool:
+    """TCP 探测代理端口是否在监听：连接被拒/超时都视为不可用。"""
+    import socket
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(proxy_url)
+        host = p.hostname or ""
+        port = p.port or (443 if p.scheme == "https" else 80)
+        if not host or not port:
+            return False
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 10) -> Dict:
@@ -283,6 +426,15 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
     except Exception:
         proxies = None
 
+    # 代理端口没在监听（代理软件没开/端口变了）时，所有请求都会 ConnectionError，
+    # 连国内源也会被一起判死；这里先探测 TCP，代理不可用就改直连并在结果里点明。
+    proxy_note = ""
+    if proxies:
+        _purl = str(proxies.get("https") or proxies.get("http") or "")
+        if _purl and not _proxy_reachable(_purl):
+            proxy_note = f"代理 {_purl} 无法连接（请确认代理软件已启动且端口正确）"
+            proxies = None
+
     header_sets = [
         {"User-Agent": "IntelNexus/1.0"},
         {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -294,27 +446,39 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
         h = text_head[:300].lstrip().lower()
         return h.startswith("<?xml") or "<rss" in h or "<feed" in h
 
+    # 模板 URL（含 {query}）探测前替换成样例词：
+    # 否则字面量 {query} 会被 HTTP 层编码成 %7Bquery%7D，搜索页多半仍返回 200
+    # 错误页，被误判为「网页可达」。
+    probe_url = source_url
+    if _QUERY_PLACEHOLDER in probe_url:
+        from urllib.parse import quote
+        probe_url = probe_url.replace(_QUERY_PLACEHOLDER, quote("test"))
+
     last_msg = "测试失败"
     for headers in header_sets:
         try:
             start = time.time()
             # 批次F4：统一出口层 explicit policy——显式代理权威（trust_env=False，
             # 不再可能被 env 压掉）；proxies 为 None 时等价直连。
-            resp = http_get(source_url, timeout=timeout, headers=headers,
+            resp = http_get(probe_url, timeout=timeout, headers=headers,
                             policy="explicit", proxies=proxies)
             elapsed = int((time.time() - start) * 1000)
             if fetch_type == "rss":
                 if resp.status_code == 200 and _looks_like_feed(resp.text):
-                    return {"success": True, "latency_ms": elapsed,
-                            "message": f"RSS 源可用 ({elapsed}ms)"}
+                    msg = f"RSS 源可用 ({elapsed}ms)"
+                    if proxy_note:
+                        msg += f"；{proxy_note}，本次直连"
+                    return {"success": True, "latency_ms": elapsed, "message": msg}
                 if resp.status_code == 200:
                     # 内容确定不是 feed，换 UA 也无意义，直接返回
                     return {"success": False, "latency_ms": elapsed,
                             "message": "响应 200 但内容不是 RSS/Atom 格式"}
             else:
                 if resp.status_code == 200:
-                    return {"success": True, "latency_ms": elapsed,
-                            "message": f"网页可达 ({elapsed}ms)"}
+                    msg = f"网页可达 ({elapsed}ms)"
+                    if proxy_note:
+                        msg += f"；{proxy_note}，本次直连"
+                    return {"success": True, "latency_ms": elapsed, "message": msg}
             if resp.status_code in (401, 403):
                 last_msg = f"HTTP {resp.status_code}（站点拒绝访问），尝试浏览器 UA 重试…"
             else:
@@ -326,6 +490,8 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
         except Exception as e:
             last_msg = f"测试失败: {type(e).__name__}"
 
+    if proxy_note:
+        last_msg = f"{proxy_note}；{last_msg}"
     return {"success": False, "latency_ms": 0, "message": last_msg}
 
 

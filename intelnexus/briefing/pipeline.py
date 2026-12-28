@@ -67,6 +67,7 @@ def run_briefing_pipeline(
             "pushed": 成功推送人数,
             "elapsed": 耗时(秒, 浮点),
             "categories": [实际采集的分类],
+            "kb_hits": [检索命中并注入 prompt 的知识库条目摘要],
         }
     """
     start = time.time()
@@ -234,6 +235,13 @@ def run_briefing_pipeline(
         on_progress("push_skipped", "已跳过推送", 1.0)
 
     elapsed = round(time.time() - start, 1)
+    # 本期简报参考了哪些历史收藏：轻量摘要供 UI 透明化展示（不含正文/元数据）
+    try:
+        from intelnexus.knowledge.retrieval import summarize_hits
+        kb_hits = summarize_hits(analyzer.kb_hits)
+    except Exception as e:
+        logger.warning(f"Could not summarize knowledge base hits: {e}")
+        kb_hits = []
     return {
         "md": md,
         "md_annotated": md_annotated,
@@ -244,6 +252,7 @@ def run_briefing_pipeline(
         "pushed": pushed,
         "elapsed": elapsed,
         "categories": list(all_collected.keys()),
+        "kb_hits": kb_hits,
     }
 
 

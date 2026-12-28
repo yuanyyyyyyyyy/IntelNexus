@@ -401,23 +401,27 @@ def _render_search_service_settings():
             key="newsapi_key_input",
             placeholder=get_text("newsapi_key_placeholder"),
         )
-        col_save, col_clear = st.columns([1, 1])
-        with col_save:
+        _news_save = _news_clear = False
+        with st.container(horizontal=True, gap="small"):
             if st.button(get_text("save_changes"), key="newsapi_save_btn"):
-                if new_key.strip() and save_search_settings({"news_api_key": new_key.strip()}):
-                    st.success(get_text("newsapi_saved"))
-                    from intelnexus.ui._caches import cached_registry
-                    cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
-                    st.rerun()
-                else:
-                    st.error(get_text("fill_fields"))
-        with col_clear:
+                _news_save = True
             if current and st.button(get_text("newsapi_clear"), key="newsapi_clear_btn"):
-                if save_search_settings({"news_api_key": ""}):
-                    st.success(get_text("newsapi_cleared"))
-                    from intelnexus.ui._caches import cached_registry
-                    cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
-                    st.rerun()
+                _news_clear = True
+        # 提示渲染在按钮行之外、占满整行宽度：不再挤进 1/2 窄列
+        if _news_save:
+            if new_key.strip() and save_search_settings({"news_api_key": new_key.strip()}):
+                st.success(get_text("newsapi_saved"))
+                from intelnexus.ui._caches import cached_registry
+                cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
+                st.rerun()
+            else:
+                st.error(get_text("fill_fields"))
+        if _news_clear:
+            if save_search_settings({"news_api_key": ""}):
+                st.success(get_text("newsapi_cleared"))
+                from intelnexus.ui._caches import cached_registry
+                cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
+                st.rerun()
 
         # ---- 站内检索后端（小红书等 SiteScopedSource 的取数依赖）----
         st.markdown("---")
@@ -484,52 +488,56 @@ def _render_search_service_settings():
                 key="brave_api_key_input",
                 placeholder=get_text("site_search_key_placeholder"))
 
-            col_sec_save, col_sec_clear = st.columns([1, 1])
-            with col_sec_save:
+            _sec_save = _sec_clear = False
+            _has_sec_creds = any(sec_cfg.get(k) for k in
+                                 ("bocha_api_key", "google_cse_api_key",
+                                  "google_cse_id", "brave_api_key"))
+            with st.container(horizontal=True, gap="small"):
                 if st.button(get_text("save_changes"), key="site_search_save_btn"):
-                    updates = {"site_search_provider": _options[_labels.index(_sel)][0]}
-                    if _new_bc_key.strip():
-                        updates["bocha_api_key"] = _new_bc_key.strip()
-                    if _new_g_key.strip():
-                        updates["google_cse_api_key"] = _new_g_key.strip()
-                    if _new_g_cx.strip():
-                        updates["google_cse_id"] = _new_g_cx.strip()
-                    if _new_b_key.strip():
-                        updates["brave_api_key"] = _new_b_key.strip()
-                    if save_search_settings(updates):
-                        reset_site_search_backend()  # 凭证已变，重建后端实例
-                        # 凭证更新前的失败（未配置/不可达）已成陈旧信号，不清掉
-                        # 会让源继续挂在 degraded，用户明明修好了却仍取不到数据
-                        _reset_site_scoped_health()
-                        from intelnexus.ui._caches import cached_registry
-                        cached_registry.clear()
-                        st.success(get_text("site_search_saved"))
-                        st.rerun()
-                    else:
-                        # 此处只可能是写盘失败（updates 恒含 provider），
-                        # 不应提示「请填写所有必填字段」
-                        st.error(get_text("site_search_save_failed"))
-            with col_sec_clear:
-                if any(sec_cfg.get(k) for k in
-                       ("bocha_api_key", "google_cse_api_key", "google_cse_id",
-                        "brave_api_key")):
-                    if st.button(get_text("site_search_clear"), key="site_search_clear_btn"):
-                        if save_search_settings({"bocha_api_key": "",
-                                                 "google_cse_api_key": "",
-                                                 "google_cse_id": "",
-                                                 "brave_api_key": ""}):
-                            reset_site_search_backend()
-                            # 与保存路径对称：清掉陈旧的健康状态与上一次的结论。
-                            # 否则界面会一直显示「连接正常」，而凭证其实已被清除
-                            # ——陈旧的成功结论比没有结论更危险。
-                            _reset_site_scoped_health()
-                            for _k in ("site_search_probe_result",
-                                       "site_search_trial_result"):
-                                st.session_state.pop(_k, None)
-                            from intelnexus.ui._caches import cached_registry
-                            cached_registry.clear()
-                            st.success(get_text("site_search_cleared"))
-                            st.rerun()
+                    _sec_save = True
+                if _has_sec_creds and st.button(get_text("site_search_clear"),
+                                                key="site_search_clear_btn"):
+                    _sec_clear = True
+            if _sec_save:
+                updates = {"site_search_provider": _options[_labels.index(_sel)][0]}
+                if _new_bc_key.strip():
+                    updates["bocha_api_key"] = _new_bc_key.strip()
+                if _new_g_key.strip():
+                    updates["google_cse_api_key"] = _new_g_key.strip()
+                if _new_g_cx.strip():
+                    updates["google_cse_id"] = _new_g_cx.strip()
+                if _new_b_key.strip():
+                    updates["brave_api_key"] = _new_b_key.strip()
+                if save_search_settings(updates):
+                    reset_site_search_backend()  # 凭证已变，重建后端实例
+                    # 凭证更新前的失败（未配置/不可达）已成陈旧信号，不清掉
+                    # 会让源继续挂在 degraded，用户明明修好了却仍取不到数据
+                    _reset_site_scoped_health()
+                    from intelnexus.ui._caches import cached_registry
+                    cached_registry.clear()
+                    st.success(get_text("site_search_saved"))
+                    st.rerun()
+                else:
+                    # 此处只可能是写盘失败（updates 恒含 provider），
+                    # 不应提示「请填写所有必填字段」
+                    st.error(get_text("site_search_save_failed"))
+            if _sec_clear:
+                if save_search_settings({"bocha_api_key": "",
+                                         "google_cse_api_key": "",
+                                         "google_cse_id": "",
+                                         "brave_api_key": ""}):
+                    reset_site_search_backend()
+                    # 与保存路径对称：清掉陈旧的健康状态与上一次的结论。
+                    # 否则界面会一直显示「连接正常」，而凭证其实已被清除
+                    # ——陈旧的成功结论比没有结论更危险。
+                    _reset_site_scoped_health()
+                    for _k in ("site_search_probe_result",
+                               "site_search_trial_result"):
+                        st.session_state.pop(_k, None)
+                    from intelnexus.ui._caches import cached_registry
+                    cached_registry.clear()
+                    st.success(get_text("site_search_cleared"))
+                    st.rerun()
 
             # ---- 连通性自检：只回答「后端能不能通、Key 有没有效」----
             # 不做端到端召回验证（那是下方「试搜」的职责，成本更高）。
@@ -630,8 +638,7 @@ def _render_search_service_settings():
         st.markdown("---")
         try:
             from intelnexus.config.search_settings import (
-                get_source_toggles, save_source_toggles)
-            import config as _app_cfg
+                get_source_toggles, save_source_toggles, apply_source_toggles)
             toggles = get_source_toggles()
             st.caption(get_text("source_toggles_hint"))
             labels = {
@@ -653,12 +660,8 @@ def _render_search_service_settings():
                     key=f"src_toggle_{key}")
             if st.button(get_text("source_toggles_save"), key="src_toggles_save_btn"):
                 if save_source_toggles(new_toggles):
-                    for k, v in new_toggles.items():
-                        setattr(_app_cfg, k, v)
-                    from intelnexus.core.search.registry import reset_registry_cache
-                    from intelnexus.ui._caches import cached_registry
-                    reset_registry_cache()
-                    cached_registry.clear()  # 源开关已变，刷新注册表缓存
+                    # 同步 config/registry 常量 + 清注册表缓存：与数据源列表行内开关同一路径
+                    apply_source_toggles(new_toggles)
                     st.success(get_text("source_toggles_saved"))
                     st.rerun()
         except Exception as e:
@@ -823,6 +826,10 @@ def _render_custom_models():
                     st.markdown(f"**{mname}** ` `{mtype}` `")
 
                     # 按钮行：等宽 columns + stretch 按钮，保证三按钮宽度一致、间隔严格相等（单层，不嵌套）
+                    # 提示消息一律收集后在按钮行下方整行渲染：侧边栏里 1/2、1/3 宽的按钮列
+                    # 会把「模型已存在」这类提示折成竖条（与网络代理/订阅者卡片同一口径）
+                    _row_msg = None
+                    _test_clicked = False
                     if is_editing:
                         btn_save, btn_cancel = st.columns(2, gap="small")
                         with btn_save:
@@ -835,14 +842,14 @@ def _render_custom_models():
                                 new_type = st.session_state.get(f"edit_type_{mname}", mtype)
                                 new_display_name = st.session_state.get(f"edit_display_name_{mname}", "").strip()
                                 if new_display_name and new_display_name != mname and new_display_name in get_custom_model_names():
-                                    st.error(get_text("model_exists"))
+                                    _row_msg = ("error", get_text("model_exists"))
                                 elif update_custom_model(mname, new_type, new_config, new_name=new_display_name):
                                     st.success(get_text("model_update_success"))
                                     cached_model_choices.clear()  # 模型选项已变，刷新缓存
                                     st.session_state[editing_key] = False
                                     st.rerun()
                                 else:
-                                    st.error(get_text("error"))
+                                    _row_msg = ("error", get_text("error"))
                         with btn_cancel:
                             if st.button(get_text("cancel_edit"), key=f"cancel_{mname}", width="stretch"):
                                 st.session_state[editing_key] = False
@@ -863,23 +870,29 @@ def _render_custom_models():
                                 st.rerun()
                         with btn_test:
                             if st.button(get_text("test_connection"), key=f"test_{mname}", width="stretch"):
-                                mconfig = get_model_config(mname)
-                                if mconfig:
-                                    with st.spinner(get_text("testing_connection")):
-                                        ok, msg = test_model_connection(
-                                            mconfig.get("type", ""),
-                                            mconfig.get("config", {}),
-                                        )
-                                        if ok:
-                                            st.success(get_text("connection_success"))
-                                        else:
-                                            st.error(localize_llm_test_error(msg))
+                                _test_clicked = True
                         with btn_del:
                             if st.button(get_text("delete"), key=f"delete_{mname}", width="stretch"):
                                 if remove_custom_model(mname):
                                     st.success(get_text("deleted"))
                                     cached_model_choices.clear()  # 模型选项已变，刷新缓存
                                     st.rerun()
+
+                    # 连接测试与保存报错在按钮行下方整行显示（加载圈也不再挤在 1/3 窄列里）
+                    if _test_clicked:
+                        mconfig = get_model_config(mname)
+                        if mconfig:
+                            with st.spinner(get_text("testing_connection")):
+                                ok, msg = test_model_connection(
+                                    mconfig.get("type", ""),
+                                    mconfig.get("config", {}),
+                                )
+                            if ok:
+                                st.success(get_text("connection_success"))
+                            else:
+                                st.error(localize_llm_test_error(msg))
+                    if _row_msg:
+                        getattr(st, _row_msg[0])(_row_msg[1])
 
                 # 编辑表单（展开在模型条目下方，同样归入容器保持条目分组一致）
                 if is_editing:
@@ -982,8 +995,10 @@ def _render_custom_models():
         api_key = st.text_input(get_text("api_key"), type="password", key="add_model_api_key")
         model_id = st.text_input(get_text("model_id"), key="add_model_id")
 
-        btn_add, btn_cancel, btn_test = st.columns(3)
-        with btn_add:
+        # 三个按钮横排按内容宽度排列；提示统一放到按钮行下方整行渲染
+        _add_msg = None
+        _test_clicked = False
+        with st.container(horizontal=True, gap="small"):
             if st.button(get_text("add_model"), type="primary"):
                 if custom_model_name and model_id and base_url:
                     config = {"model_name": model_id, "base_url": base_url, "api_key": api_key}
@@ -992,25 +1007,28 @@ def _render_custom_models():
                         cached_model_choices.clear()  # 模型选项已变，刷新缓存
                         st.rerun()
                     else:
-                        st.error(get_text("model_exists"))
+                        _add_msg = ("error", get_text("model_exists"))
                 else:
-                    st.error(get_text("fill_fields"))
-        with btn_cancel:
+                    _add_msg = ("error", get_text("fill_fields"))
             if st.button(get_text("cancel_add")):
                 st.session_state["show_add_model"] = False
                 st.rerun()
-        with btn_test:
             if st.button(get_text("test_connection"), key="test_new_model"):
-                if model_id and base_url:
-                    with st.spinner(get_text("testing_connection")):
-                        config = {"model_name": model_id, "base_url": base_url, "api_key": api_key}
-                        ok, msg = test_model_connection(model_type.lower(), config)
-                        if ok:
-                            st.success(msg)
-                        else:
-                            st.error(localize_llm_test_error(msg))
+                _test_clicked = True
+
+        if _add_msg:
+            getattr(st, _add_msg[0])(_add_msg[1])
+        if _test_clicked:
+            if model_id and base_url:
+                with st.spinner(get_text("testing_connection")):
+                    config = {"model_name": model_id, "base_url": base_url, "api_key": api_key}
+                    ok, msg = test_model_connection(model_type.lower(), config)
+                if ok:
+                    st.success(msg)
                 else:
-                    st.error(get_text("fill_fields"))
+                    st.error(localize_llm_test_error(msg))
+            else:
+                st.error(get_text("fill_fields"))
 
     # ---- 自定义供应商 ----
     _render_custom_providers()
@@ -1045,6 +1063,9 @@ def _render_custom_providers():
                     st.markdown(display_text)
 
                     # 按钮行：等宽 columns + stretch 按钮，保证三按钮宽度一致、间隔严格相等
+                    # 提示消息收集后在按钮行下方整行渲染（与模型列表同一口径）
+                    _row_msg = None
+                    _test_clicked = False
                     if is_editing:
                         btn_save, btn_cancel, btn_test = st.columns(3, gap="small")
                         with btn_save:
@@ -1062,22 +1083,14 @@ def _render_custom_providers():
                                     st.session_state[editing_key] = False
                                     st.rerun()
                                 else:
-                                    st.error(get_text("error"))
+                                    _row_msg = ("error", get_text("error"))
                         with btn_cancel:
                             if st.button(get_text("cancel_edit"), key=f"cancel_provider_{pname}", width="stretch"):
                                 st.session_state[editing_key] = False
                                 st.rerun()
                         with btn_test:
                             if st.button(get_text("test_connection"), key=f"test_provider_{pname}", width="stretch"):
-                                test_url = st.session_state.get(f"edit_provider_url_{pname}", "")
-                                test_key = st.session_state.get(f"edit_provider_api_key_{pname}", "")
-                                test_format = st.session_state.get(f"edit_provider_api_format_{pname}", "openai")
-                                with st.spinner(get_text("testing_connection")):
-                                    ok, msg = test_provider_connection(test_url, test_key, test_format)
-                                    if ok:
-                                        st.success(msg)
-                                    else:
-                                        st.error(msg)
+                                _test_clicked = True
                     else:
                         btn_edit, btn_del, btn_test = st.columns(3, gap="small")
                         with btn_edit:
@@ -1099,17 +1112,27 @@ def _render_custom_providers():
                                     st.rerun()
                         with btn_test:
                             if st.button(get_text("test_connection"), key=f"test_provider_list_{pname}", width="stretch"):
-                                with st.spinner(get_text("testing_connection")):
-                                    pconfig = get_provider_config(pname)
-                                    ok, msg = test_provider_connection(
-                                        pconfig.get("base_url", "") if pconfig else provider.get("base_url", ""),
-                                        pconfig.get("api_key", "") if pconfig else "",
-                                        pconfig.get("api_format", "openai") if pconfig else provider.get("api_format", "openai"),
-                                    )
-                                    if ok:
-                                        st.success(msg)
-                                    else:
-                                        st.error(msg)
+                                _test_clicked = True
+
+                    # 连接测试与保存报错在按钮行下方整行显示
+                    if _test_clicked:
+                        if is_editing:
+                            test_url = st.session_state.get(f"edit_provider_url_{pname}", "")
+                            test_key = st.session_state.get(f"edit_provider_api_key_{pname}", "")
+                            test_format = st.session_state.get(f"edit_provider_api_format_{pname}", "openai")
+                        else:
+                            pconfig = get_provider_config(pname)
+                            test_url = pconfig.get("base_url", "") if pconfig else provider.get("base_url", "")
+                            test_key = pconfig.get("api_key", "") if pconfig else ""
+                            test_format = pconfig.get("api_format", "openai") if pconfig else provider.get("api_format", "openai")
+                        with st.spinner(get_text("testing_connection")):
+                            ok, msg = test_provider_connection(test_url, test_key, test_format)
+                        if ok:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
+                    if _row_msg:
+                        getattr(st, _row_msg[0])(_row_msg[1])
 
                 # 编辑表单（归入容器保持条目分组一致）
                 if is_editing:
@@ -1213,8 +1236,10 @@ def _render_custom_providers():
                 value="Authorization",
             )
 
-        btn_add, btn_cancel, btn_test = st.columns(3)
-        with btn_add:
+        # 三个按钮横排按内容宽度排列；提示统一放到按钮行下方整行渲染
+        _add_msg = None
+        _test_clicked = False
+        with st.container(horizontal=True, gap="small"):
             if st.button(get_text("add_provider"), type="primary"):
                 if provider_name:
                     if add_custom_provider(
@@ -1229,21 +1254,24 @@ def _render_custom_providers():
                         st.success(get_text("provider_added"))
                         st.rerun()
                     else:
-                        st.error(get_text("provider_exists"))
+                        _add_msg = ("error", get_text("provider_exists"))
                 else:
-                    st.error(get_text("fill_fields"))
-        with btn_cancel:
+                    _add_msg = ("error", get_text("fill_fields"))
             if st.button(get_text("cancel_add"), key="cancel_add_provider"):
                 st.session_state["show_add_provider"] = False
                 st.rerun()
-        with btn_test:
             if st.button(get_text("test_connection"), key="test_new_provider"):
-                with st.spinner(get_text("testing_connection")):
-                    ok, msg = test_provider_connection(provider_url, provider_api_key, provider_api_format)
-                    if ok:
-                        st.success(msg)
-                    else:
-                        st.error(msg)
+                _test_clicked = True
+
+        if _add_msg:
+            getattr(st, _add_msg[0])(_add_msg[1])
+        if _test_clicked:
+            with st.spinner(get_text("testing_connection")):
+                ok, msg = test_provider_connection(provider_url, provider_api_key, provider_api_format)
+            if ok:
+                st.success(msg)
+            else:
+                st.error(msg)
 
 
 def _render_proxy_settings():
@@ -1301,33 +1329,40 @@ def _render_proxy_settings():
         )
         st.caption(get_text("proxy_manual_hint"))
 
-        # 操作按钮
-        col_save, col_test, col_clear = st.columns([1, 1, 1])
-        with col_save:
+        # 操作按钮：横向容器按内容宽度排布（等宽三等分会把按钮拉开、把测试结果
+        # 挤进 1/3 窄列折成竖条，已按此口径统一）
+        _save_clicked = _test_clicked = _clear_clicked = False
+        with st.container(horizontal=True, gap="small"):
             if st.button(get_text("proxy_save_btn"), key="proxy_save_btn"):
-                save_proxy_settings({
-                    "proxy_url": manual_url.strip(),
-                    "auto_detect": auto_detect,
-                })
-                st.success(get_text("proxy_saved"))
-                st.rerun()
-        with col_test:
-            test_url = _normalize_proxy_url(manual_url.strip()) if manual_url.strip() else current_url
+                _save_clicked = True
             if st.button(get_text("proxy_test_btn"), key="proxy_test_btn"):
-                if test_url:
-                    with st.spinner(get_text("proxy_testing")):
-                        ok, msg = test_proxy_connection(test_url)
-                    if ok:
-                        st.success(f"{get_text('proxy_test_ok')}: {msg}")
-                    else:
-                        st.error(f"{get_text('proxy_test_fail')}: {msg}")
-                else:
-                    st.warning(get_text("proxy_source_none"))
-        with col_clear:
+                _test_clicked = True
             if st.button(get_text("proxy_clear_btn"), key="proxy_clear_btn"):
-                save_proxy_settings({"proxy_url": "", "auto_detect": auto_detect})
-                st.info(get_text("proxy_cleared"))
-                st.rerun()
+                _clear_clicked = True
+
+        # 测试结果占满整行宽度，不再被按钮列挤成窄框
+        if _save_clicked:
+            save_proxy_settings({
+                "proxy_url": manual_url.strip(),
+                "auto_detect": auto_detect,
+            })
+            st.success(get_text("proxy_saved"))
+            st.rerun()
+        if _test_clicked:
+            test_url = _normalize_proxy_url(manual_url.strip()) if manual_url.strip() else current_url
+            if test_url:
+                with st.spinner(get_text("proxy_testing")):
+                    ok, msg = test_proxy_connection(test_url)
+                if ok:
+                    st.success(f"{get_text('proxy_test_ok')}: {msg}")
+                else:
+                    st.error(f"{get_text('proxy_test_fail')}: {msg}")
+            else:
+                st.warning(get_text("proxy_source_none"))
+        if _clear_clicked:
+            save_proxy_settings({"proxy_url": "", "auto_detect": auto_detect})
+            st.info(get_text("proxy_cleared"))
+            st.rerun()
 
 
 def _render_task_status_indicator():

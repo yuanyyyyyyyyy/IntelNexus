@@ -14,6 +14,7 @@ AI简报LLM提示词
   9. 风险提醒（程序化）
   10. 推荐关注 Topic（程序化）
 """
+from intelnexus.core.llm.prompt_guard import wrap_kb_block, wrap_untrusted_block
 
 
 # ========== TOP3 重点情报 ==========
@@ -393,14 +394,23 @@ def get_prompt(prompt_name: str, **kwargs) -> str:
 
     kb_context = kwargs.pop("kb_context", "")
     prompt = prompts.get(prompt_name, "")
+    # 搜索结果列表与可信度摘要由外部网页标题 / 来源名拼成：先用「不可信资料」
+    # 界定符 + 声明包起来，再进模板，避免网页内容伪造指令或来源。
+    for untrusted_key in ("search_results", "credibility_summary"):
+        value = kwargs.get(untrusted_key)
+        if isinstance(value, str) and value.strip():
+            kwargs[untrusted_key] = wrap_untrusted_block(value)
     if prompt and kwargs:
         # 缺失占位符回退为空串：个别调用方未传 credibility_summary 等可选
         # 字段时降级而不是让整个简报生成崩溃（KeyError 曾致多个板块失败）
         prompt = prompt.format_map(_SafeFormatDict(kwargs))
     if prompt and kb_context:
+        # 收藏的标题/摘要来自外部网页：用界定符 + 「仅作参考」声明包起来，
+        # 否则收藏一次就能持久化注入之后每一期简报
         prompt += (
             "\n\n=== 用户历史知识库收藏（关联参考） ===\n"
-            "如果本期内容与下列历史收藏相关，请在相应条目中标注「📚 关联历史收藏」；"
-            "无关则忽略，不要生搬硬套：\n" + kb_context + "\n"
+            + wrap_kb_block(kb_context)
+            + "\n如果本期内容与上述历史收藏相关，请在相应条目中标注「📚 关联历史收藏」；"
+              "无关则忽略，不要生搬硬套。\n"
         )
     return prompt

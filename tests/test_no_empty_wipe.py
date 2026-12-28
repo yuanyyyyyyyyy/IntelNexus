@@ -13,7 +13,7 @@ API key 配置，且函数返回「成功」，用户毫无感知。实测读失
 
 修复：新增 ``read_for_update``——读取失败返回 None，调用方必须放弃写回。
 
-本文件对**全部 21 个读-改-写入口**做参数化回归：mock 掉读取失败，断言
+本文件对**全部 25 个读-改-写入口**做参数化回归：mock 掉读取失败，断言
 (a) 函数拒绝执行，(b) 磁盘上的文件字节未被改写。
 
 两个必须显式处理的坑：
@@ -34,7 +34,7 @@ from intelnexus.core.settings.file_lock import JsonReadError, read_for_update
 # 模块 → (模块对象, 该模块涉及的全部文件路径常量)
 # models 有两个常量，都要隔离，否则没 patch 的那个会指向真实 data/
 from intelnexus.config import (  # noqa: E402
-    briefing_drafts, email_settings, proxy_settings, search_settings,
+    briefing_drafts, email_settings, knowledge_base, proxy_settings, search_settings,
     sources, subscriptions, watch_categories,
 )
 from intelnexus.core.llm import models  # noqa: E402
@@ -53,6 +53,7 @@ MODULES = {
     "subscriptions": (subscriptions, ["SUBSCRIPTIONS_FILE"]),
     "models": (models, ["CUSTOM_MODELS_FILE", "CUSTOM_PROVIDERS_FILE"]),
     "health": (health, ["HEALTH_FILE"]),
+    "kb": (knowledge_base, ["KB_FILE"]),
 }
 
 # 每个模块用到的文件名 → 常量名
@@ -68,6 +69,7 @@ CONST_BY_FILENAME = {
     "models": {"custom_models.json": "CUSTOM_MODELS_FILE",
                "custom_providers.json": "CUSTOM_PROVIDERS_FILE"},
     "health": {"source_health.json": "HEALTH_FILE"},
+    "kb": {"knowledge_base.json": "KB_FILE"},
 }
 
 
@@ -119,13 +121,17 @@ class TestReadForUpdateContract:
 
 
 # ---------------------------------------------------------------------------
-# 21 个读-改-写入口的参数化防抹除表
+# 25 个读-改-写入口的参数化防抹除表
 # ---------------------------------------------------------------------------
+
+# 知识库种子条目：带一个标签，让 remove_tag / update_item 的 happy path 都能改到文件
+_KB_SEED = {"id": "kb_seed", "type": "note", "title": "既有笔记", "url": "",
+            "tags": ["旧标签"], "metadata": {}}
 
 
 def _build_cases():
     from intelnexus.config import (
-        briefing_drafts, email_settings, proxy_settings, search_settings,
+        briefing_drafts, email_settings, knowledge_base, proxy_settings, search_settings,
         sources, subscriptions, watch_categories,
     )
     from intelnexus.core.llm import models
@@ -193,6 +199,16 @@ def _build_cases():
          lambda: health.update_health("SecRSS", 3, 100.0), False),
         ("health.apply_health_updates", "health", "source_health.json",
          lambda: health.apply_health_updates([("SecRSS", 3, 100.0, None, False)]), 0),
+
+        # ---- knowledge_base.py：4 个 RMW 入口（2026-12-27 审计补登记）----
+        ("kb.add_item", "kb", "knowledge_base.json",
+         lambda: knowledge_base.add_item("note", "新", content="c"), None),
+        ("kb.update_item", "kb", "knowledge_base.json",
+         lambda: knowledge_base.update_item("kb_seed", {"title": "改名"}), False),
+        ("kb.remove_item", "kb", "knowledge_base.json",
+         lambda: knowledge_base.remove_item("kb_seed"), False),
+        ("kb.remove_tag", "kb", "knowledge_base.json",
+         lambda: knowledge_base.remove_tag("旧标签"), False),
     ]
 
 
@@ -238,6 +254,11 @@ SEEDS = {
                                                 "CISA_KEV": {"source_name": "CISA_KEV",
                                                              "status": "healthy"}},
                                     "updated_at": "x"},
+
+    "kb.add_item": {"items": [dict(_KB_SEED)], "tags": ["旧标签"]},
+    "kb.update_item": {"items": [dict(_KB_SEED)], "tags": ["旧标签"]},
+    "kb.remove_item": {"items": [dict(_KB_SEED)], "tags": ["旧标签"]},
+    "kb.remove_tag": {"items": [dict(_KB_SEED)], "tags": ["旧标签"]},
 }
 
 

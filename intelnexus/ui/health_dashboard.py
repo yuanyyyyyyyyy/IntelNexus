@@ -464,6 +464,117 @@ def render_health_compact(snapshot) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 简报订阅源（仅简报用途，不进检索健康表）
+# ---------------------------------------------------------------------------
+
+def _briefing_only_sources() -> list:
+    """仅简报用途的源（不含「参与检索」）——不经过检索管线，不在健康表白名单。"""
+    try:
+        from intelnexus.config.sources import get_all_sources, source_purposes
+        data = get_all_sources() or {}
+    except Exception as e:
+        logger.warning(f"健康面板：读取简报源失败: {e}")
+        return []
+    out = []
+    for bucket in ("subscription_sources", "custom_sources"):
+        for s in data.get(bucket, []) or []:
+            ps = source_purposes(s, bucket)
+            if "briefing" in ps and "search" not in ps:
+                out.append(s)
+    return out
+
+
+def _briefing_cat_label(cat_id: str) -> str:
+    """关注点 id → 中文名（缺失时退回 id 本身）。"""
+    try:
+        from intelnexus.config.watch_categories import get_all_categories
+        return get_all_categories().get(cat_id, {}).get("name", cat_id or "—")
+    except Exception:
+        return cat_id or "—"
+
+
+def _briefing_last_test_html(src: dict) -> str:
+    """简报源「上次测试」状态点 + 文案（来自条目 last_test 字段）。"""
+    last = src.get("last_test")
+    if not isinstance(last, dict) or not last.get("ts"):
+        return (f'<span class="status-dot muted"></span> '
+                f'{get_text("source_never_tested")}')
+    ts = str(last.get("ts", ""))[:16].replace("T", " ")
+    if last.get("success"):
+        return ('<span class="status-dot active"></span> '
+                + get_text("source_last_test").format(
+                    ts=ts, status=get_text("source_ok"),
+                    latency=int(last.get("latency_ms") or 0)))
+    fail_text = get_text("source_last_test_fail").format(
+        ts=ts, status=get_text("source_fail"))
+    reason = str(last.get("message") or "").strip()
+    if reason:
+        fail_text += " · " + html.escape(reason[:60])
+    return '<span class="status-dot error"></span> ' + fail_text
+
+
+def _render_briefing_sources_section() -> None:
+    """健康检查页的「简报订阅源」小节：列表 + 一键测试（结果写回 last_test）。"""
+    sources = _briefing_only_sources()
+    if not sources:
+        return
+
+    st.markdown(f"**{get_text('health_briefing_title')}（{len(sources)}）**")
+    st.caption(get_text("health_briefing_scope_note"))
+
+    if st.button(get_text("health_briefing_test_all"), key="hc_briefing_test_all"):
+        ok = 0
+        with st.spinner(get_text("health_briefing_testing")):
+            try:
+                from intelnexus.config.sources import test_source, record_test_result
+            except Exception as e:
+                logger.warning(f"健康面板：测试简报源不可用: {e}")
+                test_source = record_test_result = None
+            if test_source is not None:
+                for s in sources:
+                    try:
+                        r = test_source(s.get("url", ""),
+                                        s.get("fetch_type", "rss"), timeout=10)
+                    except Exception as e:
+                        r = {"success": False, "latency_ms": 0, "message": str(e)}
+                    success = bool(r.get("success"))
+                    ok += 1 if success else 0
+                    try:
+                        record_test_result(
+                            s.get("id", ""), success,
+                            float(r.get("latency_ms") or 0),
+                            str(r.get("message") or ""))
+                    except Exception as e:
+                        logger.warning(f"健康面板：写入测试结果失败: {e}")
+        st.success(get_text("health_briefing_test_summary").format(
+            total=len(sources), ok=ok, bad=len(sources) - ok))
+        # 重读磁盘让下方行立即显示刚写入的 last_test（不走 rerun，保留提示）
+        sources = _briefing_only_sources()
+
+    cols = st.columns([2.4, 1.2, 2.4])
+    labels = [
+        "health_briefing_col_source",
+        "health_briefing_col_category",
+        "health_briefing_col_last",
+    ]
+    for col, key in zip(cols, labels):
+        with col:
+            st.caption(f"**{get_text(key)}**")
+
+    for s in sources:
+        c1, c2, c3 = st.columns([2.4, 1.2, 2.4])
+        with c1:
+            st.markdown(
+                f"**{html.escape(str(s.get('name', '')))}**",
+                unsafe_allow_html=True)
+        with c2:
+            st.caption(html.escape(
+                _briefing_cat_label(str(s.get("category", "")))))
+        with c3:
+            st.markdown(_briefing_last_test_html(s), unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
 # 简报中心完整版
 # ---------------------------------------------------------------------------
 
@@ -481,6 +592,7 @@ def render_health_overview():
     ''', unsafe_allow_html=True)
 
     _rule_caption()
+    st.caption(get_text("health_scope_note"))
 
     # ---- 操作层：重新读取（清僵尸 + 失效缓存 + rerun，绝不发起网络探测）----
     _reload_button("hc", snapshot)
@@ -512,6 +624,7 @@ def render_health_overview():
         st.markdown(
             f"<p class='bf-hint'>{get_text('health_empty')}</p>",
             unsafe_allow_html=True)
+        _render_briefing_sources_section()
         st.markdown('</div>', unsafe_allow_html=True)
         return
 
@@ -521,6 +634,10 @@ def render_health_overview():
     _render_table_header()
     for entry in snapshot.entries:
         _render_table_row(entry)
+
+    # ---- 简报订阅源：不走检索健康表，独立小节展示上次测试 ----
+    st.markdown("")
+    _render_briefing_sources_section()
 
     st.markdown('</div>', unsafe_allow_html=True)
 

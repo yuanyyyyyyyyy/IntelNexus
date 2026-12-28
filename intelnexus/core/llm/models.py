@@ -382,7 +382,47 @@ def test_model_connection(model_type: str, config: Dict) -> tuple:
         return False, f"连接失败: {translated}\n{error_msg}"
 
 
-def test_provider_connection(base_url: str, api_key: str = "", api_format: str = "openai") -> tuple:
+def _resolve_provider_test_model(base_url: str, api_format: str, model_name: str = "") -> tuple:
+    """为供应商连通性测试挑一个模型名，返回 (模型名, 是否取自该地址下已配置的模型)。
+
+    专属部署端点（如阿里云百炼 maas 域名）只认自己部署的模型名，拿通用的
+    qwen-turbo 去测会被判成「模型不存在」404；所以优先用同一 base_url 下用户
+    已配置的模型名。
+    """
+    if model_name and model_name.strip():
+        return model_name.strip(), True
+    target = (base_url or "").strip().rstrip("/").lower()
+    if target:
+        try:
+            for m in get_custom_models():
+                cfg = m.get("config") or {}
+                other = (cfg.get("base_url") or "").strip().rstrip("/").lower()
+                # 允许 /v1 之类后缀差异：同一 hosts 下互为前缀即视为同一端点
+                if other and (target == other
+                              or target.startswith(other + "/")
+                              or other.startswith(target + "/")):
+                    name = (cfg.get("model_name") or "").strip()
+                    if name:
+                        return name, True
+        except Exception:
+            pass
+    if api_format == "anthropic":
+        return "claude-3-haiku-20240307", False
+    return "qwen-turbo", False
+
+
+def _is_model_not_found_body(body: str) -> bool:
+    """判断 404 响应体是不是「模型不存在」而不是「地址不存在」。"""
+    low = (body or "").lower()
+    if "model_not_found" in low or "model not exist" in low or "model not found" in low:
+        return True
+    if "模型不存在" in (body or ""):
+        return True
+    return '"code":"model' in low.replace(" ", "")
+
+
+def test_provider_connection(base_url: str, api_key: str = "", api_format: str = "openai",
+                             model_name: str = "") -> tuple:
     """
     测试供应商连接速度和可用性。
 
@@ -390,6 +430,7 @@ def test_provider_connection(base_url: str, api_key: str = "", api_format: str =
         base_url: 供应商 API 端点
         api_key: API 密钥（可选）
         api_format: API 格式 (openai/anthropic/custom)
+        model_name: 测试用模型名（可选；留空时自动取同一地址下已配置的模型名）
 
     Returns:
         tuple: (success: bool, message: str)
@@ -418,11 +459,11 @@ def test_provider_connection(base_url: str, api_key: str = "", api_format: str =
 
         logger.info("[PROVIDER TEST] 请求头: %s", {k: v[:20] + "..." if len(v) > 20 else v for k, v in headers.items()})
 
-        # 使用真实模型名称进行测试（"test" 模型在大多数 API 中不存在）
-        if api_format == "anthropic":
-            test_model = "claude-3-haiku-20240307"
-        else:
-            test_model = "qwen-turbo"
+        # 使用真实模型名称进行测试（"test" 模型在大多数 API 中不存在）。
+        # 优先用同一地址下用户已配置的模型名：专属部署端点只认自己的模型名。
+        test_model, model_from_config = _resolve_provider_test_model(base_url, api_format, model_name)
+        logger.info("[PROVIDER TEST] 测试模型: %s (%s)", test_model,
+                    "取自已配置模型" if model_from_config else "通用兜底模型")
         test_payload = {"model": test_model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
         logger.info("[PROVIDER TEST] 请求体: %s", test_payload)
 
@@ -473,6 +514,18 @@ def test_provider_connection(base_url: str, api_key: str = "", api_format: str =
                     logger.warning("[PROVIDER TEST] 访问被拒绝 (403)")
                     return False, f"访问被拒绝 (403)"
                 elif response.status_code == 404:
+                    body = response.text or ""
+                    if _is_model_not_found_body(body):
+                        if model_from_config:
+                            last_error = (f"模型不存在 (404)：该地址下没有模型「{test_model}」。"
+                                          f"请核对模型配置里的 Model 名称是否与部署一致")
+                        else:
+                            last_error = (f"模型不存在 (404)：地址和密钥可用，但通用测试模型「{test_model}」"
+                                          f"在该地址下不存在。该地址需要填专属部署的模型名，"
+                                          f"请先添加模型并填对 Model 名称")
+                        logger.warning("[PROVIDER TEST] 模型不存在 (404) model=%s: %s",
+                                       test_model, body[:200])
+                        break  # 模型名不对，换 URL 也没用
                     last_error = f"地址不存在 (404)"
                     logger.warning("[PROVIDER TEST] URL %d 返回 404，尝试下一个", idx)
                     continue  # 尝试下一个 URL
