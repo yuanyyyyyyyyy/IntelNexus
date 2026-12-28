@@ -189,10 +189,14 @@ if not onboarding_active:
     # 激活页计算：优先消费一次性跳转旗标（取证深查等编程式跳页）。
     # radio 选项值直接用 tab 键（显示标签由 format_func 按 i18n 映射），
     # 保证 session_state.main_nav_radio 存的始终是键而非标签文本。
-    active = main_tabs.resolve_active_tab(
-        st.session_state.get("main_nav_radio") or main_tabs.TAB_HOME,
-        st.session_state,
-    )
+    # 刷新恢复：F5 会清空 session_state，此时从 URL ?tab= 读回当前页，而不是掉回首页。
+    try:
+        _qp = st.query_params
+    except Exception:
+        _qp = None
+    _initial_tab = main_tabs.resolve_initial_tab(
+        st.session_state.get("main_nav_radio"), _qp)
+    active = main_tabs.resolve_active_tab(_initial_tab, st.session_state)
 
     # 导航锁：任务运行期间锁定在当前 Tab（不允许切换到其他页面）
     if _any_task_running:
@@ -214,6 +218,19 @@ if not onboarding_active:
     # 被编程跳转改写时，在下一次渲染前同步 radio 选中态（不传 index，避免每次 rerun 重置）
     if st.session_state.get("main_nav_radio") != active:
         st.session_state.main_nav_radio = active
+
+    # 地址栏镜像当前页（?tab=）：F5 刷新 / 书签 / 复制链接都能回到这一页。
+    # home 不写参数（地址栏保持干净）；只在值变化时写，避免每次 rerun 都发 URL 更新。
+    try:
+        if _qp is not None:
+            _cur_q = _qp.get(main_tabs.QUERY_KEY)
+            if active == main_tabs.TAB_HOME:
+                if _cur_q is not None:
+                    del _qp[main_tabs.QUERY_KEY]
+            elif _cur_q != active:
+                _qp[main_tabs.QUERY_KEY] = active
+    except Exception:
+        pass
 
     # 隐藏 marker：供 CSS 把导航 radio 渲染成横向 tab 外观（见 styles.py）
     st.markdown('<div class="main-nav-marker" style="display:none"></div>', unsafe_allow_html=True)

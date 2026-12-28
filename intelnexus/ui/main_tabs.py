@@ -26,6 +26,38 @@ SWITCH_FLAG = "switch_to_search"
 # 通用跳转旗标：值为目标 tab 键，一次性消费
 REQUEST_FLAG = "request_tab"
 
+# 当前页在 URL 里的 query 参数名：?tab=search / briefing / kb（home 不写，地址栏保持干净）。
+# Streamlit 刷新（F5）= 断 WebSocket + 新 session，session_state 全清；只有 URL 能跨刷新存活。
+QUERY_KEY = "tab"
+
+
+def tab_from_query(query_params) -> "str | None":
+    """从 URL query 参数读取页键；缺失 / 非法 / 读取异常一律返回 None。
+
+    Args:
+        query_params: st.query_params 或任意 Mapping（dict 亦可）。
+    """
+    if query_params is None:
+        return None
+    try:
+        value = query_params.get(QUERY_KEY)
+    except Exception:
+        return None
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    return value if value in _VALID_TABS else None
+
+
+def resolve_initial_tab(session_tab, query_params) -> str:
+    """刷新 / 新会话时的起始页：本会话已选值优先，其次 URL 参数，最后首页。
+
+    会话内已有合法值时以会话为准（用户刚点的页不必等 URL 往返）；
+    F5 后 session_state 为空（None），此时由 URL 的 ?tab= 恢复当前页。
+    """
+    if session_tab in _VALID_TABS:
+        return session_tab
+    return tab_from_query(query_params) or TAB_HOME
+
 
 def request_tab(session_state, tab_key: str) -> None:
     """写入一次性跳转旗标：下一次渲染时激活 ``tab_key``。

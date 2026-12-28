@@ -93,3 +93,56 @@ def test_request_tab_roundtrip_with_resolve():
     request_tab(state, TAB_KB)
     assert resolve_active_tab(TAB_HOME, state) == TAB_KB
     assert REQUEST_FLAG not in state
+
+
+# ---------- URL 恢复（刷新 / 书签 / 分享链接） ----------
+
+from intelnexus.ui.main_tabs import (  # noqa: E402
+    QUERY_KEY,
+    resolve_initial_tab,
+    tab_from_query,
+)
+
+
+def test_tab_from_query_reads_valid_value():
+    assert QUERY_KEY == "tab"
+    for tab in (TAB_HOME, TAB_SEARCH, TAB_BRIEFING, TAB_KB):
+        assert tab_from_query({"tab": tab}) == tab
+
+
+def test_tab_from_query_rejects_missing_or_invalid():
+    assert tab_from_query({}) is None
+    assert tab_from_query({"tab": "bogus"}) is None
+    assert tab_from_query({"tab": ""}) is None
+    assert tab_from_query(None) is None
+    assert tab_from_query({"tab": None}) is None
+
+    class _Boom:
+        def get(self, key):
+            raise RuntimeError("no query params")
+
+    assert tab_from_query(_Boom()) is None
+
+
+def test_tab_from_query_accepts_list_value():
+    assert tab_from_query({"tab": [TAB_KB, TAB_HOME]}) == TAB_KB
+    assert tab_from_query({"tab": []}) is None
+
+
+def test_resolve_initial_tab_prefers_session_over_url():
+    assert resolve_initial_tab(TAB_SEARCH, {"tab": TAB_BRIEFING}) == TAB_SEARCH
+
+
+def test_resolve_initial_tab_uses_url_when_session_empty():
+    # F5 刷新：session_state 清空 → 从 URL ?tab= 恢复当前页
+    assert resolve_initial_tab(None, {"tab": TAB_BRIEFING}) == TAB_BRIEFING
+    assert resolve_initial_tab(None, {"tab": TAB_SEARCH}) == TAB_SEARCH
+    assert resolve_initial_tab(None, {"tab": TAB_KB}) == TAB_KB
+
+
+def test_resolve_initial_tab_falls_back_to_home():
+    assert resolve_initial_tab(None, {}) == TAB_HOME
+    assert resolve_initial_tab(None, None) == TAB_HOME
+    assert resolve_initial_tab("bogus", {"tab": "also-bogus"}) == TAB_HOME
+    # session 里的脏值不遮住合法的 URL 参数
+    assert resolve_initial_tab("bogus", {"tab": TAB_SEARCH}) == TAB_SEARCH
