@@ -35,6 +35,9 @@ _QUERY_PLACEHOLDER = "{query}"
 #: 站内检索域名源的抓取方式（经全局站内检索后端做 site: 限定）
 SITE_SCOPED_FETCH_TYPE = "site_scoped"
 
+#: 开放 JSON 接口源的抓取方式（URL 模板 + 结果数组路径 + 字段路径）
+JSON_API_FETCH_TYPE = "json_api"
+
 #: 域名合法性：至少两级标签；各标签字母/数字/连字符，首尾不为连字符；TLD 至少两个字母
 _DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _DOMAIN_RE = re.compile(
@@ -114,10 +117,10 @@ def _bucket_for(purposes: List[str]) -> str:
 
 
 def _search_template_ok(url: str, fetch_type: str, purposes: List[str]) -> bool:
-    """勾选「检索」的网页模板源必须含 {query}，否则检索时永远空结果。"""
+    """勾选「检索」的模板源必须含 {query}，否则检索时永远空结果。"""
     if PURPOSE_SEARCH not in purposes:
         return True
-    if fetch_type != "web_engine":
+    if fetch_type not in ("web_engine", JSON_API_FETCH_TYPE):
         return True
     return _QUERY_PLACEHOLDER in (url or "")
 
@@ -163,7 +166,8 @@ def get_sources_by_category(category: str) -> List[Dict]:
 
 def add_source(source_type: str, name: str, url: str, category: str,
                fetch_type: str = None, purposes: List[str] = None,
-               requires_proxy: bool = None, auth: Dict = None) -> bool:
+               requires_proxy: bool = None, auth: Dict = None,
+               extra_fields: Dict = None) -> bool:
     """
     添加数据源
 
@@ -271,6 +275,9 @@ def add_source(source_type: str, name: str, url: str, category: str,
         new_source["requires_proxy"] = True if requires_proxy is None else bool(requires_proxy)
     if auth:
         new_source["auth"] = auth
+    if isinstance(extra_fields, dict):
+        # 各类型源的附加字段（如 JSON 接口的字段路径）：只做透传
+        new_source.update(extra_fields)
 
     data.setdefault(_bucket_for(purposes), []).append(new_source)
 
@@ -336,6 +343,41 @@ def add_domain_source(name: str, domain: str) -> bool:
     }
     data.setdefault("custom_sources", []).append(new_source)
     return safe_write_json(SOURCES_FILE, data)
+
+
+def add_json_source(name: str, url: str, items: str = "", title: str = "title",
+                    url_field: str = "url", summary: str = "", date: str = "",
+                    token: str = "") -> bool:
+    """添加开放 JSON 接口源（URL 模板 + 结果数组路径 + 字段路径）。
+
+    用户只需填「显示名 + URL 模板（含 {query}）+ 字段路径」；令牌可选，
+    仅当填写时附带 ``Authorization: Bearer <token>``，不写入日志。
+    仅用于情报搜索（简报采集不识别该 fetch_type）；安全校验与去重复用
+    ``add_source``，写盘失败不覆盖已有数据。
+    """
+    clean_name = str(name or "").strip()
+    clean_url = str(url or "").strip()
+    clean_url_field = str(url_field or "").strip() or "url"
+    if not clean_name or not clean_url:
+        return False
+    if _QUERY_PLACEHOLDER not in clean_url:
+        logger.warning("JSON 接口 URL 模板缺少 {query} 占位符")
+        return False
+
+    extra = {
+        "json_items": str(items or "").strip(),
+        "json_title": str(title or "").strip() or "title",
+        "json_url": clean_url_field,
+        "json_summary": str(summary or "").strip(),
+        "json_date": str(date or "").strip(),
+    }
+    clean_token = str(token or "").strip()
+    if clean_token:
+        extra["json_token"] = clean_token
+
+    return add_source("web", clean_name, clean_url, "custom",
+                      fetch_type=JSON_API_FETCH_TYPE,
+                      purposes=[PURPOSE_SEARCH], extra_fields=extra)
 
 
 def remove_source(source_id: str) -> bool:
@@ -498,7 +540,8 @@ def _proxy_reachable(proxy_url: str, timeout: float = 1.2) -> bool:
         return False
 
 
-def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 10) -> Dict:
+def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 10,
+                json_cfg: Optional[Dict] = None) -> Dict:
     """
     测试数据源是否可用（与采集链路同款网络策略）
 
@@ -507,8 +550,9 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
 
     Args:
         source_url: 数据源URL
-        fetch_type: 抓取方式 (rss / web_engine)
+        fetch_type: 抓取方式 (rss / web_engine / json_api / site_scoped)
         timeout: 超时时间(秒)
+        json_cfg: json_api 源的字段映射（json_items 等），用于验证结果数组可解析
 
     Returns:
         dict: {"success": bool, "latency_ms": int, "message": str}
@@ -602,6 +646,25 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
                     # 内容确定不是 feed，换 UA 也无意义，直接返回
                     return {"success": False, "latency_ms": elapsed,
                             "message": "响应 200 但内容不是 RSS/Atom 格式"}
+            elif fetch_type == JSON_API_FETCH_TYPE:
+                if resp.status_code == 200:
+                    from intelnexus.core.json_path import extract_json_items
+                    try:
+                        payload = resp.json()
+                    except Exception:
+                        return {"success": False, "latency_ms": elapsed,
+                                "message": "响应 200 但内容不是有效 JSON"}
+                    cfg = json_cfg if isinstance(json_cfg, dict) else {}
+                    items = extract_json_items(payload, cfg.get("json_items", ""))
+                    if items is None:
+                        _ip = str(cfg.get("json_items") or "").strip()
+                        return {"success": False, "latency_ms": elapsed,
+                                "message": (f"JSON 结果数组路径未匹配到数组: {_ip}"
+                                            if _ip else "响应 JSON 不是数组，请填写结果数组路径")}
+                    msg = f"JSON 接口可用（{len(items)} 条，{elapsed}ms）"
+                    if proxy_note:
+                        msg += f"；{proxy_note}，本次直连"
+                    return {"success": True, "latency_ms": elapsed, "message": msg}
             else:
                 if resp.status_code == 200:
                     msg = f"网页可达 ({elapsed}ms)"

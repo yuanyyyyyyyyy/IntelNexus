@@ -908,6 +908,7 @@ def render_data_sources_panel():
         _type_labels = [
             get_text("source_type_rss"),
             get_text("source_type_web"),
+            get_text("source_type_json_api"),
             get_text("source_type_site_scoped"),
             get_text("source_type_onion"),
         ]
@@ -918,17 +919,20 @@ def render_data_sources_panel():
         )
         _is_onion = source_type == get_text("source_type_onion")
         _is_site_scoped = source_type == get_text("source_type_site_scoped")
-        if _is_site_scoped:
-            # 站内检索域名源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
+        _is_json_api = source_type == get_text("source_type_json_api")
+        if _is_site_scoped or _is_json_api:
+            # 站内检索 / JSON 接口源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
             _p_search, _p_brief = True, False
-            st.caption(get_text("source_site_scoped_purpose_note"))
-            try:
-                from intelnexus.config.search_settings import get_site_search_config
-                from intelnexus.core.search.sitesearch import available_providers
-                if not available_providers(get_site_search_config()):
-                    st.caption(get_text("builtin_row_needs_site_search"))
-            except Exception:
-                pass
+            st.caption(get_text("source_json_purpose_note") if _is_json_api
+                       else get_text("source_site_scoped_purpose_note"))
+            if _is_site_scoped:
+                try:
+                    from intelnexus.config.search_settings import get_site_search_config
+                    from intelnexus.core.search.sitesearch import available_providers
+                    if not available_providers(get_site_search_config()):
+                        st.caption(get_text("builtin_row_needs_site_search"))
+                except Exception:
+                    pass
         else:
             # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
             # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
@@ -942,12 +946,45 @@ def render_data_sources_panel():
         _url_ph = {
             get_text("source_type_rss"): get_text("source_url_ph_rss"),
             get_text("source_type_web"): get_text("source_url_ph_web"),
+            get_text("source_type_json_api"): get_text("source_json_url_ph"),
             get_text("source_type_site_scoped"): get_text("source_domain_ph"),
             get_text("source_type_onion"): get_text("source_url_ph_onion"),
         }.get(source_type, "")
+        _url_label = get_text("source_url")
+        if _is_site_scoped:
+            _url_label = get_text("source_domain")
+        elif _is_json_api:
+            _url_label = get_text("source_json_url_template")
         source_url = st.text_input(
-            get_text("source_domain") if _is_site_scoped else get_text("source_url"),
-            key="bf_source_url_input", placeholder=_url_ph)
+            _url_label, key="bf_source_url_input", placeholder=_url_ph)
+
+        # JSON 接口字段映射：结果数组路径 + 每条结果的字段路径（点号嵌套）
+        _json_items = _json_title = _json_url_field = ""
+        _json_summary = _json_date = _json_token = ""
+        if _is_json_api:
+            st.caption(get_text("source_json_path_hint"))
+            _json_items = st.text_input(
+                get_text("source_json_items"), key="bf_source_json_items",
+                placeholder=get_text("source_json_items_ph"))
+            _jc1, _jc2 = st.columns(2)
+            with _jc1:
+                _json_title = st.text_input(
+                    get_text("source_json_title"), value="title",
+                    key="bf_source_json_title")
+                _json_summary = st.text_input(
+                    get_text("source_json_summary"), key="bf_source_json_summary",
+                    placeholder="summary")
+            with _jc2:
+                _json_url_field = st.text_input(
+                    get_text("source_json_url_field"), value="url",
+                    key="bf_source_json_url_field")
+                _json_date = st.text_input(
+                    get_text("source_json_date"), key="bf_source_json_date",
+                    placeholder="published_at")
+            _json_token = st.text_input(
+                get_text("source_json_token"), type="password",
+                key="bf_source_json_token",
+                placeholder=get_text("source_json_token_ph"))
 
         # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
         categories = _watch_category_options()
@@ -1038,6 +1075,30 @@ def render_data_sources_panel():
                         _flash_then_rerun(get_text("source_added"))
                     else:
                         st.error(get_text("source_domain_add_failed"))
+            elif _is_json_api:
+                # JSON 接口源：URL 模板（含 {query}）+ 字段路径，凭证走可选令牌
+                from intelnexus.config.sources import add_json_source
+                if "{query}" not in source_url:
+                    st.error(get_text("source_json_query_required"))
+                elif not _json_url_field.strip():
+                    st.error(get_text("source_json_invalid"))
+                else:
+                    try:
+                        from intelnexus.core.security.url_guard import validate_external_url
+                        _url_ok, _url_reason = validate_external_url(source_url)
+                    except Exception:
+                        _url_ok, _url_reason = True, ""
+                    if not _url_ok:
+                        st.error(get_text(f"sec_url_{_url_reason}"))
+                    elif add_json_source(
+                            source_name, source_url, items=_json_items,
+                            title=_json_title, url_field=_json_url_field,
+                            summary=_json_summary, date=_json_date,
+                            token=_json_token):
+                        _invalidate_source_caches()
+                        _flash_then_rerun(get_text("source_added"))
+                    else:
+                        st.error(get_text("source_json_add_failed"))
             else:
                 _ft = (
                     "rss" if source_type == get_text("source_type_rss")
@@ -1328,6 +1389,7 @@ def render_data_sources_panel():
                     _type_label = {
                         "rss": "RSS",
                         "onion": get_text("source_type_onion"),
+                        "json_api": get_text("source_type_json_api"),
                         "site_scoped": get_text("source_type_site_scoped"),
                     }.get(_ft_now, get_text("source_type_web"))
                     _cat_label = categories.get(source.get("category", ""), source.get("category", "—"))
@@ -1346,7 +1408,11 @@ def render_data_sources_panel():
                         if st.button(get_text("test_source_btn"), key=f"bf_test_{source['id']}",
                                      help=get_text("test_source_help")):
                             fetch_type = source.get("fetch_type", "web_engine")
-                            _test_result = test_source(source['url'], fetch_type)
+                            if fetch_type == "json_api":
+                                _test_result = test_source(
+                                    source['url'], fetch_type, json_cfg=source)
+                            else:
+                                _test_result = test_source(source['url'], fetch_type)
                             try:
                                 record_test_result(
                                     source['id'], bool(_test_result.get("success")),
@@ -1396,6 +1462,9 @@ def render_data_sources_panel():
                         st.caption(get_text("edit_label"))
                         edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
                         _edit_scoped = source.get("fetch_type") == "site_scoped"
+                        _edit_json = source.get("fetch_type") == "json_api"
+                        _je_items = _je_title = _je_url_field = ""
+                        _je_summary = _je_date = _je_token = ""
                         if _edit_scoped:
                             edit_url = st.text_input(
                                 get_text("source_domain"),
@@ -1403,6 +1472,45 @@ def render_data_sources_panel():
                                 key=f"bf_edit_url_{source['id']}")
                             edit_search, edit_brief = True, False
                             st.caption(get_text("source_site_scoped_purpose_note"))
+                        elif _edit_json:
+                            edit_url = st.text_input(
+                                get_text("source_json_url_template"),
+                                value=source['url'],
+                                key=f"bf_edit_url_{source['id']}")
+                            st.caption(get_text("source_json_path_hint"))
+                            _je_items = st.text_input(
+                                get_text("source_json_items"),
+                                value=source.get("json_items", ""),
+                                key=f"bf_edit_json_items_{source['id']}",
+                                placeholder=get_text("source_json_items_ph"))
+                            _je_c1, _je_c2 = st.columns(2)
+                            with _je_c1:
+                                _je_title = st.text_input(
+                                    get_text("source_json_title"),
+                                    value=source.get("json_title", "title"),
+                                    key=f"bf_edit_json_title_{source['id']}")
+                                _je_summary = st.text_input(
+                                    get_text("source_json_summary"),
+                                    value=source.get("json_summary", ""),
+                                    key=f"bf_edit_json_summary_{source['id']}",
+                                    placeholder="summary")
+                            with _je_c2:
+                                _je_url_field = st.text_input(
+                                    get_text("source_json_url_field"),
+                                    value=source.get("json_url", "url"),
+                                    key=f"bf_edit_json_url_{source['id']}")
+                                _je_date = st.text_input(
+                                    get_text("source_json_date"),
+                                    value=source.get("json_date", ""),
+                                    key=f"bf_edit_json_date_{source['id']}",
+                                    placeholder="published_at")
+                            _je_token = st.text_input(
+                                get_text("source_json_token"), value="",
+                                type="password",
+                                key=f"bf_edit_json_token_{source['id']}",
+                                placeholder=get_text("source_json_token_keep"))
+                            edit_search, edit_brief = True, False
+                            st.caption(get_text("source_json_purpose_note"))
                         else:
                             edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
                             _ec1, _ec2 = st.columns(2)
@@ -1452,6 +1560,10 @@ def render_data_sources_panel():
                                       and PURPOSE_SEARCH in _new_purposes
                                       and "{query}" not in url):
                                     _save_err = ("error", get_text("source_query_required"))
+                                elif _edit_json and "{query}" not in url:
+                                    _save_err = ("error", get_text("source_json_query_required"))
+                                elif _edit_json and not _je_url_field.strip():
+                                    _save_err = ("error", get_text("source_json_invalid"))
                                 elif _edit_scoped:
                                     # 站内检索域名源：域名归一 + 用途固定为检索
                                     from intelnexus.config.sources import normalize_site_domain
@@ -1467,6 +1579,26 @@ def render_data_sources_panel():
                                         st.rerun()
                                     else:
                                         _save_err = ("error", get_text("source_domain_add_failed"))
+                                elif _edit_json:
+                                    # JSON 接口源：字段映射随编辑更新；令牌留空保持现有
+                                    _jupd = {
+                                        "name": name, "url": url,
+                                        "category": "custom",
+                                        "purposes": [PURPOSE_SEARCH],
+                                        "json_items": _je_items.strip(),
+                                        "json_title": _je_title.strip() or "title",
+                                        "json_url": _je_url_field.strip() or "url",
+                                        "json_summary": _je_summary.strip(),
+                                        "json_date": _je_date.strip(),
+                                    }
+                                    if _je_token.strip():
+                                        _jupd["json_token"] = _je_token.strip()
+                                    if update_source(source['id'], _jupd):
+                                        _invalidate_source_caches()
+                                        st.session_state[f"editing_source_{source['id']}"] = False
+                                        st.rerun()
+                                    else:
+                                        _save_err = ("error", get_text("source_json_add_failed"))
                                 # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
                                 elif update_source(source['id'], {
                                         "name": name, "url": url,

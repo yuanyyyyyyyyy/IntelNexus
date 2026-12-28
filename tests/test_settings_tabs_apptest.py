@@ -556,6 +556,49 @@ class TestSourcesTab:
         assert _alert(at, "error", T("source_domain_invalid"))
         assert env.all_sources() == []
 
+    def test_add_json_api_source(self, env, monkeypatch):
+        """用户填「URL 模板 + 字段路径」即可加 JSON 接口源：默认标题/链接字段、只用于检索。"""
+        from intelnexus.core.security import url_guard
+        monkeypatch.setattr(url_guard, "validate_external_url",
+                            lambda url, **kw: (True, "ok"))
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_json_api")).run()
+        at.text_input(key="bf_source_name_input").input("演练接口")
+        at.text_input(key="bf_source_url_input").input(
+            "https://api.example.com/search?q={query}")
+        at.text_input(key="bf_source_json_items").input("data.items")
+        at.text_input(key="bf_source_json_url_field").input("link")
+        at.text_input(key="bf_source_json_summary").input("summary")
+        at.text_input(key="bf_source_json_date").input("published_at")
+        _click(at, "bf_add_source_btn")
+        assert not at.exception, _exceptions(at)
+        rec = env.read(env.sources)["custom_sources"][0]
+        assert rec["name"] == "演练接口"
+        assert rec["fetch_type"] == "json_api"
+        assert rec["purposes"] == ["search"]
+        assert rec["json_items"] == "data.items"
+        assert rec["json_url"] == "link"
+        assert rec["json_summary"] == "summary"
+        assert rec["json_date"] == "published_at"
+        assert rec["json_title"] == "title"          # 默认值
+        assert "json_token" not in rec
+        # 列表出现新源并标出类型，用途勾选框隐藏（固定检索）
+        assert "**演练接口**" in _text(at)
+        assert T("source_type_json_api") in _text(at)
+        assert not _has(at.checkbox, "bf_source_purpose_briefing")
+
+    def test_add_json_api_requires_query_placeholder(self, env, monkeypatch):
+        from intelnexus.core.security import url_guard
+        monkeypatch.setattr(url_guard, "validate_external_url",
+                            lambda url, **kw: (True, "ok"))
+        at = _open("sources")
+        at.selectbox(key="bf_source_type_selector").select(T("source_type_json_api")).run()
+        at.text_input(key="bf_source_name_input").input("缺占位符")
+        at.text_input(key="bf_source_url_input").input("https://api.example.com/search")
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "error", T("source_json_query_required"))
+        assert env.all_sources() == []
+
     def test_search_filters_by_name_and_url(self, env):
         env.seed_sources(
             _source("Alpha", "https://alpha.example.com/rss"),

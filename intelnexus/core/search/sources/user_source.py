@@ -2,9 +2,10 @@
 用户自定义搜索源
 ================
 由 data/sources.json（custom_sources 段，由 intel-briefing/src/config/sources.py 管理）
-驱动的统一搜索源。支持三种抓取方式：
+驱动的统一搜索源。支持四种抓取方式：
   - rss        : RSS/Atom feed（支持 {query} 模板）
   - web_engine : 通用网页搜索 URL 模板（含 {query}）
+  - json_api   : 开放 JSON 接口（URL 模板 + 结果数组路径 + 字段路径）
   - onion      : .onion 站点搜索（走 Tor 代理，支持 basic/cookie 认证）
 
 设计：UserSource 不负责持久化读写，registry 从 sources.py 读配置后构造实例，
@@ -18,6 +19,7 @@ from urllib.parse import quote, urljoin
 
 from bs4 import BeautifulSoup
 
+from intelnexus.core.json_path import extract_json_items, resolve_json_path
 from intelnexus.core.logger import get_logger
 from intelnexus.core.net import make_session  # 批次F3：统一 HTTP 出口层
 from intelnexus.core.search import USER_AGENTS, get_http_proxies_for, get_tor_proxy_port, \
@@ -28,6 +30,9 @@ from intelnexus.core.search.source import BaseSearchSource, CATEGORY_CUSTOM
 logger = get_logger(__name__)
 
 RSS_TIMEOUT = 10
+JSON_API_TIMEOUT = 12
+#: 单次响应体上限：用户配置的接口可能返回超大 JSON，先截停再解析
+JSON_API_MAX_BYTES = 2 * 1024 * 1024
 
 
 class UserSource(BaseSearchSource):
@@ -66,6 +71,8 @@ class UserSource(BaseSearchSource):
                 raw = self._fetch_rss(query, max_results)
             elif self.fetch_type == "web_engine":
                 raw = self._fetch_web_engine(query, max_results)
+            elif self.fetch_type == "json_api":
+                raw = self._fetch_json_api(query, max_results)
             elif self.fetch_type == "onion":
                 raw = self._fetch_onion(query, max_results)
             else:
@@ -150,6 +157,77 @@ class UserSource(BaseSearchSource):
             title = a.get_text(strip=True)
             if href.startswith("http") and len(title) > 2:
                 results.append({"title": title[:150], "url": href})
+            if len(results) >= max_results:
+                break
+        return results
+
+    # ------------------------------------------------------------------
+    # 开放 JSON 接口（URL 模板 + 结果数组路径 + 字段路径）
+    # ------------------------------------------------------------------
+    def _fetch_json_api(self, query, max_results: int) -> List[Dict]:
+        template = str(self.url or "")
+        if "{query}" not in template:
+            # 防御：旧数据/手工编辑漏了占位符时不要把字面量 {query} 发出去
+            self.last_error = "json_api: URL 模板缺少 {query}"
+            return []
+        url = template.replace("{query}", quote(str(query), safe=""))
+        headers = {
+            "User-Agent": random.choice(USER_AGENTS),
+            "Accept": "application/json",
+        }
+        # 可选访问令牌：仅当用户填写时附带，且绝不写入日志/错误文本
+        token = str(self.config.get("json_token") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        resp = get_session(self.get_proxies()).get(
+            url, headers=headers, timeout=JSON_API_TIMEOUT)
+        if resp.status_code != 200:
+            self.last_error = f"json_api: HTTP {resp.status_code}"
+            return []
+        body = getattr(resp, "content", b"") or b""
+        if len(body) > JSON_API_MAX_BYTES:
+            self.last_error = "json_api: 响应体过大"
+            return []
+        try:
+            payload = resp.json()
+        except Exception:
+            self.last_error = "json_api: 响应不是有效 JSON"
+            return []
+
+        items = extract_json_items(payload, self.config.get("json_items", ""))
+        if items is None:
+            self.last_error = "json_api: 结果数组路径未匹配到数组"
+            return []
+
+        title_path = str(self.config.get("json_title") or "title")
+        url_path = str(self.config.get("json_url") or "url")
+        summary_path = str(self.config.get("json_summary") or "")
+        date_path = str(self.config.get("json_date") or "")
+
+        results = []
+        for item in items[: max(1, max_results) * 2]:
+            if not isinstance(item, dict):
+                continue
+            link = resolve_json_path(item, url_path)
+            if link is None:
+                continue
+            link = str(link).strip()
+            if not link:
+                continue
+            # 接口常返回相对路径，按请求 URL 补全
+            link = urljoin(url, link)
+
+            title = resolve_json_path(item, title_path)
+            title = str(title).strip() if title is not None else ""
+            summary = resolve_json_path(item, summary_path) if summary_path else None
+            date = resolve_json_path(item, date_path) if date_path else None
+            results.append({
+                "title": (title or link)[:200],
+                "url": link,
+                "description": str(summary).strip()[:300] if summary is not None else "",
+                "published_at": str(date).strip() if date is not None else "",
+            })
             if len(results) >= max_results:
                 break
         return results
