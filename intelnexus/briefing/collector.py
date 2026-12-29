@@ -12,7 +12,9 @@ import random
 from bs4 import BeautifulSoup
 
 from intelnexus.briefing.config import get_all_categories, WATCH_CATEGORIES
-from intelnexus.config.sources import get_enabled_sources, get_sources_by_category
+from intelnexus.config.sources import (
+    PURPOSE_BRIEFING, get_sources_by_category, source_fetch_type, supported_purposes,
+)
 from intelnexus.config.briefing_drafts import consume_drafts
 from intelnexus.core.logger import get_logger
 from intelnexus.topics.store import topic_to_category_map
@@ -63,18 +65,6 @@ class AIBriefingCollector:
 
     def __init__(self):
         """初始化采集器"""
-        self._scrape = None
-
-    def _get_scrape(self):
-        """延迟加载scrape模块"""
-        if self._scrape is None:
-            try:
-                from intelnexus.core.search.scraper import scrape_multiple
-                self._scrape = scrape_multiple
-            except ImportError:
-                logger.warning("scrape module not available")
-                self._scrape = lambda urls, max_workers=5: {}
-        return self._scrape
 
     def collect_for_category(self, category: str, max_results: int = 20) -> List[Dict]:
         """
@@ -94,38 +84,35 @@ class AIBriefingCollector:
         
         cat_config = categories[category]
         all_results = []
-        
-        # 1. 使用关键词搜索（web + news + 暗网）
+
+        # 先确定本关注点要直采的简报源：其 id 从关键词搜索里排除，
+        # 避免双用途源（检索+简报）被 registry 与本路径各抓一遍（query数+1 次）
+        briefing_sources = get_sources_by_category(category)
+        direct_ids = {s.get("id") for s in briefing_sources if s.get("id")}
+
+        # 1. 使用关键词搜索（web + news + 暗网 + 检索用途用户源）
         search_results = self._search_by_keywords(
             cat_config.get("search_queries", []),
-            max_results
+            max_results,
+            exclude_source_ids=direct_ids,
         )
         all_results.extend(search_results)
-        
-        # 2. 采集自定义源：RSS 按 <item> 解析成文章条目；网页/洋葱源才走正文抓取
-        custom_urls = get_sources_by_category(category)
-        if custom_urls:
-            rss_sources = [s for s in custom_urls if s.get("fetch_type") == "rss"]
-            web_sources = [s for s in custom_urls if s.get("fetch_type") != "rss"]
+
+        # 2. 直采简报源：只有能力矩阵允许「简报」用途的抓取方式才收（当前仅 RSS，
+        #    按 <item> 解析成文章条目）；历史脏数据（网页模板/洋葱勾了简报）记日志跳过，
+        #    绝不再把模板 URL 原样抓页或丢掉洋葱认证配置
+        if briefing_sources:
+            rss_sources = []
+            for source in briefing_sources:
+                ft = source_fetch_type(source)
+                if PURPOSE_BRIEFING in supported_purposes(ft) and ft == "rss":
+                    rss_sources.append(source)
+                else:
+                    logger.warning(
+                        f"跳过不支持简报用途的数据源: {source.get('name')} (fetch_type={ft})")
             if rss_sources:
                 all_results.extend(self._collect_rss_sources(rss_sources))
-            if web_sources:
-                url_results = self._scrape_custom_urls(web_sources)
-                for url, content in url_results.items():
-                    if content and len(content) > 100:
-                        # 找到对应的源信息
-                        source_info = next(
-                            (s for s in web_sources if s["url"] == url),
-                            {"name": url, "url": url}
-                        )
-                        all_results.append({
-                            "title": source_info.get("name", url[:50]),
-                            "url": url,
-                            "content": content,
-                            "description": content[:200],
-                            "source": source_info.get("name", "Custom Source")
-                        })
-        
+
         # 3. 合并收藏草稿（高优：置顶该关注点）
         drafts = consume_drafts([category]).get(category, [])
         for d in drafts:
@@ -192,7 +179,8 @@ class AIBriefingCollector:
 
         return results
     
-    def _search_by_keywords(self, queries: List[str], max_results: int = 10) -> List[Dict]:
+    def _search_by_keywords(self, queries: List[str], max_results: int = 10,
+                            exclude_source_ids=None) -> List[Dict]:
         """
         使用关键词进行搜索（通过 Registry 统一调度）。
 
@@ -206,6 +194,8 @@ class AIBriefingCollector:
         Returns:
             List[Dict]: 搜索结果
         """
+        if not queries:
+            return []
         from intelnexus.core.search.registry import get_registry
 
         try:
@@ -226,7 +216,8 @@ class AIBriefingCollector:
                     query=query,
                     max_results=max_results,
                     threads=5,
-                    global_timeout=40  # 从60s降至40s，RSS源通常<5s响应
+                    global_timeout=40,  # 从60s降至40s，RSS源通常<5s响应
+                    exclude_source_ids=exclude_source_ids,
                 )
                 return [{
                     "title": r.get("title", ""),
@@ -319,34 +310,6 @@ class AIBriefingCollector:
             })
         return items
 
-    def _scrape_custom_urls(self, urls: List[Dict]) -> Dict[str, str]:
-        """
-        抓取自定义URL的内容
-        
-        Args:
-            urls: URL列表，每项包含url字段
-        
-        Returns:
-            Dict[str, str]: {url: content}
-        """
-        scrape = self._get_scrape()
-        
-        urls_data = []
-        for source in urls:
-            urls_data.append({
-                "url": source["url"],
-                "title": source.get("name", source["url"][:50])
-            })
-        
-        if not urls_data:
-            return {}
-        
-        try:
-            return scrape(urls_data, max_workers=5)
-        except Exception as e:
-            logger.warning(f"Scrape error: {e}")
-            return {}
-    
     def _deduplicate_results(self, results: List[Dict]) -> List[Dict]:
         """
         去重：基于URL去重

@@ -109,19 +109,20 @@ class TestFetchRssItems:
 
 
 class TestCollectForCategoryRouting:
-    """collect_for_category：RSS 源走解析、网页源走抓取，互不串线。"""
+    """collect_for_category：RSS 直采解析；不支持简报的抓取方式跳过。"""
 
-    def test_rss_sources_parsed_and_web_sources_scraped(self):
+    def test_rss_sources_parsed_and_unsupported_web_skipped(self):
         collector = AIBriefingCollector()
         sources = [
-            {"name": "CyberScoop", "url": "https://cyberscoop.com/feed/",
-             "fetch_type": "rss", "category": "cyber_vuln", "enabled": True},
-            {"name": "Security Blog", "url": "https://blog.example/post",
-             "fetch_type": "web_engine", "category": "cyber_vuln", "enabled": True},
+            {"id": "src_rss", "name": "CyberScoop", "url": "https://cyberscoop.com/feed/",
+             "fetch_type": "rss", "category": "cyber_vuln", "enabled": True,
+             "purposes": ["briefing"]},
+            {"id": "src_web", "name": "Security Blog", "url": "https://blog.example/post",
+             "fetch_type": "web_engine", "category": "cyber_vuln", "enabled": True,
+             "purposes": ["briefing"]},
         ]
         session = MagicMock()
         session.get.return_value = _fake_response(RSS_XML)
-        scraped = {"https://blog.example/post": "x" * 200}
 
         with patch("intelnexus.briefing.collector._resolve_categories",
                    return_value={"cyber_vuln": {"search_queries": []}}), \
@@ -129,8 +130,6 @@ class TestCollectForCategoryRouting:
                       return_value=sources), \
                 patch("intelnexus.briefing.collector.consume_drafts", return_value={}), \
                 patch.object(AIBriefingCollector, "_search_by_keywords", return_value=[]), \
-                patch.object(AIBriefingCollector, "_scrape_custom_urls",
-                             return_value=scraped) as mock_scrape, \
                 patch("intelnexus.core.search.get_session", return_value=session), \
                 patch("intelnexus.core.search.get_http_proxies_for", return_value=None):
             results = collector.collect_for_category("cyber_vuln")
@@ -138,7 +137,43 @@ class TestCollectForCategoryRouting:
         urls = [r["url"] for r in results]
         assert "https://cyberscoop.com/exposed-servers-ai-agents/" in urls
         assert "https://cyberscoop.com/feed/" not in urls
-        assert "https://blog.example/post" in urls
-        # 网页源仍走正文抓取，且只把非 RSS 源交给它
-        mock_scrape.assert_called_once()
-        assert [s["name"] for s in mock_scrape.call_args[0][0]] == ["Security Blog"]
+        assert "https://blog.example/post" not in urls
+
+
+class TestBriefingDedup:
+    """双用途（检索+简报）RSS：本关注点直采源从关键词搜索中排除，不重复抓。"""
+
+    def test_collect_excludes_direct_sources_from_keyword_search(self):
+        collector = AIBriefingCollector()
+        sources = [{"id": "src_dual", "name": "Dual", "url": "https://example.com/feed.xml",
+                    "fetch_type": "rss", "category": "cyber_vuln", "enabled": True,
+                    "purposes": ["search", "briefing"]}]
+        with patch("intelnexus.briefing.collector._resolve_categories",
+                   return_value={"cyber_vuln": {"search_queries": ["q1", "q2"]}}), \
+                patch("intelnexus.briefing.collector.get_sources_by_category",
+                      return_value=sources), \
+                patch("intelnexus.briefing.collector.consume_drafts", return_value={}), \
+                patch.object(AIBriefingCollector, "_search_by_keywords",
+                             return_value=[]) as mock_search, \
+                patch.object(AIBriefingCollector, "_collect_rss_sources",
+                             return_value=[]):
+            collector.collect_for_category("cyber_vuln")
+        assert mock_search.call_args.kwargs["exclude_source_ids"] == {"src_dual"}
+
+    def test_search_by_keywords_passes_exclude_ids_to_registry(self):
+        collector = AIBriefingCollector()
+        fake_registry = MagicMock()
+        fake_registry.collect.return_value = []
+        with patch("intelnexus.core.search.registry.get_registry",
+                   return_value=fake_registry), \
+                patch("intelnexus.briefing.collector.NEWS_API_KEY", return_value=None):
+            assert collector._search_by_keywords(
+                ["q1"], 10, exclude_source_ids={"src_dual"}) == []
+        assert fake_registry.collect.call_args.kwargs["exclude_source_ids"] == {"src_dual"}
+        assert fake_registry.collect.call_args.kwargs["mode"] == "all"
+
+    def test_empty_queries_returns_empty_without_registry(self):
+        collector = AIBriefingCollector()
+        with patch("intelnexus.core.search.registry.get_registry") as mock_get:
+            assert collector._search_by_keywords([], 10) == []
+        mock_get.assert_not_called()

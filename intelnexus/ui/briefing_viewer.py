@@ -10,6 +10,7 @@ Design: Intelligence Workbench (cold-gray industrial)
 """
 
 import html
+import json
 import re
 
 import os
@@ -860,38 +861,6 @@ def _provider_ready(kind: str) -> bool:
         return False
 
 
-def _builtin_channel_rows() -> list:
-    """内置检索通道行数据：完全由 ``source_specs()`` 生成。
-
-    每行字段：name（源短名/健康表键）/ label（展示名）/ category / toggle_key
-    （None=常开无开关）/ enabled / requires_provider / requires_ready。
-    新增一个 ``sources/<x>.py``（导出 SOURCE）即自动多一行，无需改本文件。
-    """
-    try:
-        from intelnexus.config.search_settings import get_source_toggles
-        from intelnexus.core.search.spec import source_specs
-        lang = st.session_state.get("lang", "zh")
-        toggles = get_source_toggles()
-        rows = []
-        for spec in source_specs():
-            key = spec.toggle_key or None
-            rows.append({
-                "name": spec.name,
-                "label": spec.label.resolve(lang),
-                "category": spec.category,
-                "toggle_key": key,
-                # 有开关的按开关值；常开的无开关，恒为启用
-                "enabled": (bool(toggles.get(key, spec.default_enabled))
-                            if key else True),
-                "requires_provider": spec.requires_provider,
-                "requires_ready": _provider_ready(spec.requires_provider),
-            })
-        return rows
-    except Exception as e:
-        logger.debug(f"内置检索通道读取失败: {e}")
-        return []
-
-
 def _last_test_text(source_model: dict) -> str:
     """列表行的「上次测试」文案（手动测试落盘的 last_test 字段）。"""
     last = source_model.get("last_test")
@@ -909,8 +878,997 @@ def _last_test_text(source_model: dict) -> str:
     return text
 
 
+# ============================================================================
+# 数据源管理：声明辅助 / 弹窗体 / 列表分页（2026-12-28 交互重构）
+# ============================================================================
+
+#: 添加数据源类型：稳定的技术与存储值（界面显示由 format_func 按语言翻译）
+_SOURCE_TYPE_IDS = ("rss", "web_engine", "json_api", "css_list", "site_scoped", "onion")
+_SOURCE_TYPE_LABEL_KEYS = {
+    "rss": "source_type_rss",
+    "web_engine": "source_type_web",
+    "json_api": "source_type_json_api",
+    "css_list": "source_type_css_list",
+    "site_scoped": "source_type_site_scoped",
+    "onion": "source_type_onion",
+}
+
+#: 列表每页条数（数据源很多时限制单次渲染的控件数量）
+_SRC_PAGE_SIZE = 20
+
+#: 单条添加表单涉及的 session_state 键（保存成功后清空，避免误重复提交）
+_ADD_FORM_KEYS = (
+    "bf_source_name_input", "bf_source_url_input", "bf_source_preview_query",
+    "bf_source_json_items", "bf_source_json_title", "bf_source_json_url_field",
+    "bf_source_json_summary", "bf_source_json_date", "bf_source_json_token",
+    "bf_source_css_item", "bf_source_css_title", "bf_source_css_link",
+    "bf_source_css_summary", "bf_source_css_date", "bf_source_css_candidate",
+    "bf_source_css_use_candidate", "bf_source_template_pick",
+    "bf_source_purpose_search", "bf_source_purpose_briefing",
+    "bf_source_category_selector", "bf_source_proxy", "bf_source_auth_type",
+    "bf_source_auth_user", "bf_source_auth_pass", "bf_source_auth_cookie",
+    "bf_source_type_selector",
+)
+
+
+def _source_type_label(type_id: str) -> str:
+    return get_text(_SOURCE_TYPE_LABEL_KEYS.get(type_id, "source_type_web"))
+
+
+def _adapter_of(rec):
+    """记录 → 适配器声明（预置/自建统一入口）；未知类型返回 None。"""
+    try:
+        from intelnexus.core.search.adapters import adapter_spec
+        return adapter_spec(str(rec.get("type") or rec.get("fetch_type") or ""))
+    except Exception:
+        return None
+
+
+def _source_is_abnormal(rec, health_map: dict) -> bool:
+    """源是否处于需关注状态：健康表降级/不可用/过期，或上次手动测试失败。"""
+    name = str(rec.get("name") or "")
+    he = (health_map or {}).get(name)
+    if he is not None:
+        try:
+            from intelnexus.ui.health_view import PROBLEM_STATUSES, status_of
+            if status_of(he) in PROBLEM_STATUSES:
+                return True
+        except Exception:
+            pass
+    lt = rec.get("last_test")
+    if isinstance(lt, dict) and lt.get("success") is False:
+        return True
+    return False
+
+
+def _clear_add_form_state() -> None:
+    for k in list(_ADD_FORM_KEYS) + [
+        "bf_src_preview", "bf_src_css_detect",
+    ]:
+        st.session_state.pop(k, None)
+    st.session_state["bf_source_type_selector"] = _SOURCE_TYPE_IDS[0]
+    st.session_state["bf_source_purpose_search"] = True
+    st.session_state["bf_source_purpose_briefing"] = False
+
+
+def _finish_source_added() -> None:
+    """添加成功：标记下轮开头清空表单并重绘；未勾「保存后继续添加」时关闭弹窗。"""
+    keep_open = bool(st.session_state.get("bf_source_add_continue"))
+    # 不能在控件实例化之后改它们的 session_state 键，延迟到下一次渲染开头清空
+    st.session_state["bf_add_form_reset_pending"] = True
+    if keep_open:
+        # 弹窗保持打开：提示放在弹窗内（弹窗内重绘不一定经过页面级 flash 渲染点）
+        st.session_state["bf_add_success_msg"] = get_text("source_added")
+        st.rerun()
+    st.session_state["bf_show_add_dialog"] = False
+    _flash_then_rerun(get_text("source_added"))
+
+
+def _open_add_dialog_cb(mode: str) -> None:
+    """打开「添加数据源」弹窗并选中指定页签（单条 / OPML）。"""
+    st.session_state["bf_show_add_dialog"] = True
+    st.session_state["bf_add_dialog_mode"] = mode
+
+
+def _set_presets_visible_cb(show: bool) -> None:
+    st.session_state["bf_src_show_presets"] = bool(show)
+
+
+def _page_step_cb(delta: int) -> None:
+    try:
+        cur = int(st.session_state.get("bf_src_page") or 1)
+    except (TypeError, ValueError):
+        cur = 1
+    st.session_state["bf_src_page"] = max(1, cur + int(delta))
+
+
+def _close_edit_dialog() -> None:
+    st.session_state.pop("bf_editing_source_id", None)
+
+
+def _render_add_source_body():
+    from intelnexus.config.sources import (
+        add_source, source_fetch_type, supported_purposes,
+        PURPOSE_SEARCH, PURPOSE_BRIEFING,
+    )
+
+    if st.session_state.pop("bf_add_form_reset_pending", False):
+        _clear_add_form_state()
+    _add_msg = st.session_state.pop("bf_add_success_msg", None)
+    if _add_msg:
+        st.success(_add_msg)
+    # 从示例填充（可选）：只预填下面的表单字段，不直接入库——仍须走试抓预览 → 保存
+    try:
+        from intelnexus.config.source_templates import list_templates as _list_tpls
+        _tpls = _list_tpls()
+    except Exception:
+        _tpls = []
+    if _tpls:
+        def _apply_template_pick():
+            try:
+                _idx = int(st.session_state.get("bf_source_template_pick") or 0)
+            except (TypeError, ValueError):
+                _idx = 0
+            if _idx <= 0 or _idx > len(_tpls):
+                return
+            _pl = _tpls[_idx - 1]["payload"]
+            _ft = _pl.get("fetch_type", "web_engine")
+            st.session_state["bf_source_name_input"] = _pl.get("name", "")
+            st.session_state["bf_source_type_selector"] = (
+                _ft if _ft in _SOURCE_TYPE_IDS else "web_engine")
+            st.session_state["bf_source_url_input"] = (
+                _pl.get("site_domain", "") if _ft == "site_scoped"
+                else _pl.get("url", ""))
+            st.session_state["bf_source_json_items"] = _pl.get("json_items", "")
+            st.session_state["bf_source_json_title"] = _pl.get("json_title", "title")
+            st.session_state["bf_source_json_url_field"] = _pl.get("json_url", "url")
+            st.session_state["bf_source_json_summary"] = _pl.get("json_summary", "")
+            st.session_state["bf_source_json_date"] = _pl.get("json_date", "")
+            for _fk in ("css_item", "css_title", "css_link", "css_summary", "css_date"):
+                st.session_state[f"bf_source_{_fk}"] = _pl.get(_fk, "")
+            # 预填内容变了，上一份试抓 / CSS 探测结果作废
+            st.session_state.pop("bf_src_preview", None)
+            st.session_state.pop("bf_src_css_detect", None)
+
+        st.selectbox(
+            get_text("source_template_pick"),
+            options=list(range(len(_tpls) + 1)),
+            format_func=lambda i: (get_text("source_template_placeholder")
+                                   if i == 0 else _tpls[i - 1]["label"]),
+            key="bf_source_template_pick",
+            on_change=_apply_template_pick,
+        )
+        _tp_i = st.session_state.get("bf_source_template_pick") or 0
+        if (isinstance(_tp_i, int) and 0 < _tp_i <= len(_tpls)
+                and _tpls[_tp_i - 1].get("note")):
+            st.caption(_tpls[_tp_i - 1]["note"])
+    source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
+    if st.session_state.get("bf_source_type_selector") not in _SOURCE_TYPE_IDS:
+        st.session_state["bf_source_type_selector"] = _SOURCE_TYPE_IDS[0]
+    source_type = st.selectbox(
+        get_text("source_type"),
+        list(_SOURCE_TYPE_IDS),
+        format_func=_source_type_label,
+        key="bf_source_type_selector",
+    )
+    _is_onion = source_type == "onion"
+    _is_site_scoped = source_type == "site_scoped"
+    _is_json_api = source_type == "json_api"
+    _is_css_list = source_type == "css_list"
+    _is_rss = source_type == "rss"
+    _ft_preview = "rss" if _is_rss else ("onion" if _is_onion else "web_engine")
+    if _is_site_scoped or _is_json_api or _is_css_list:
+        # 站内检索 / JSON 接口 / 网页列表源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
+        _p_search, _p_brief = True, False
+        st.caption(
+            get_text("source_json_purpose_note") if _is_json_api
+            else (get_text("source_css_purpose_note") if _is_css_list
+                  else get_text("source_site_scoped_purpose_note")))
+        if _is_site_scoped:
+            try:
+                from intelnexus.config.search_settings import get_site_search_config
+                from intelnexus.core.search.sitesearch import available_providers
+                if not available_providers(get_site_search_config()):
+                    st.caption(get_text("builtin_row_needs_site_search"))
+            except Exception:
+                pass
+    elif PURPOSE_BRIEFING not in supported_purposes(_ft_preview):
+        # 网页模板 / 洋葱源能力上只支持检索：固定仅检索，不给出会抓错页的简报勾选
+        _p_search, _p_brief = True, False
+        st.caption(get_text("source_search_only_purpose_note"))
+    else:
+        # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
+        # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
+        _pcol1, _pcol2 = st.columns(2)
+        with _pcol1:
+            _p_search = st.checkbox(get_text("purpose_search"), value=True,
+                                    key="bf_source_purpose_search")
+        with _pcol2:
+            _p_brief = st.checkbox(get_text("purpose_briefing"), value=False,
+                                   key="bf_source_purpose_briefing")
+    _url_ph = {
+        "rss": get_text("source_url_ph_rss"),
+        "web_engine": get_text("source_url_ph_web"),
+        "json_api": get_text("source_json_url_ph"),
+        "css_list": get_text("source_css_url_ph"),
+        "site_scoped": get_text("source_domain_ph"),
+        "onion": get_text("source_url_ph_onion"),
+    }.get(source_type, "")
+    _url_label = get_text("source_url")
+    if _is_site_scoped:
+        _url_label = get_text("source_domain")
+    elif _is_json_api:
+        _url_label = get_text("source_json_url_template")
+    elif _is_css_list:
+        _url_label = get_text("source_css_url_label")
+    source_url = st.text_input(
+        _url_label, key="bf_source_url_input", placeholder=_url_ph)
+
+    # 试抓关键词：URL 模板里的 {query} 用它替换（站内域名源 / onion 不试抓）
+    _preview_query = get_text("source_preview_query_default")
+    if not (_is_site_scoped or _is_onion):
+        _preview_query = st.text_input(
+            get_text("source_preview_query"), value=_preview_query,
+            key="bf_source_preview_query") or get_text("source_preview_query_default")
+
+    # JSON 接口字段映射：结果数组路径 + 每条结果的字段路径（点号嵌套）
+    _json_items = _json_title = _json_url_field = ""
+    _json_summary = _json_date = _json_token = ""
+    if _is_json_api:
+        st.caption(get_text("source_json_path_hint"))
+        _json_items = st.text_input(
+            get_text("source_json_items"), key="bf_source_json_items",
+            placeholder=get_text("source_json_items_ph"))
+        _jc1, _jc2 = st.columns(2)
+        with _jc1:
+            _json_title = st.text_input(
+                get_text("source_json_title"), value="title",
+                key="bf_source_json_title")
+            _json_summary = st.text_input(
+                get_text("source_json_summary"), key="bf_source_json_summary",
+                placeholder="summary")
+        with _jc2:
+            _json_url_field = st.text_input(
+                get_text("source_json_url_field"), value="url",
+                key="bf_source_json_url_field")
+            _json_date = st.text_input(
+                get_text("source_json_date"), key="bf_source_json_date",
+                placeholder="published_at")
+        _json_token = st.text_input(
+            get_text("source_json_token"), type="password",
+            key="bf_source_json_token",
+            placeholder=get_text("source_json_token_ph"))
+
+    # 网页列表 CSS 选择器：先自动探测（可选），再手填/使用候选
+    _css_item = _css_title = _css_link = _css_summary = _css_date = ""
+    _css_use_cand = False
+    if _is_css_list:
+        st.caption(get_text("source_css_hint"))
+        if st.button(get_text("source_css_detect_btn"), key="bf_detect_css_btn"):
+            if not source_url.strip():
+                st.warning(get_text("fill_fields"))
+            else:
+                st.session_state["bf_src_css_detect"] = _detect_css_selectors(
+                    source_url.strip(), _preview_query)
+        _css_det = st.session_state.get("bf_src_css_detect")
+        if isinstance(_css_det, dict) and not _css_det.get("success"):
+            st.error(str(_css_det.get("message") or ""))
+        _css_cands = (list(_css_det.get("candidates") or [])
+                      if isinstance(_css_det, dict) and _css_det.get("success") else [])
+        if _css_cands:
+            st.success(str(_css_det.get("message") or ""))
+            _css_ci = st.selectbox(
+                get_text("source_css_candidate"),
+                options=list(range(len(_css_cands))),
+                format_func=lambda i: get_text("source_css_candidate_label").format(
+                    selector=_css_cands[i].get("selector", ""),
+                    count=_css_cands[i].get("count", 0)),
+                key="bf_source_css_candidate")
+            _css_use_cand = st.checkbox(
+                get_text("source_css_use_candidate"), value=True,
+                key="bf_source_css_use_candidate")
+            if _css_use_cand:
+                _cand = _css_cands[_css_ci]
+                _css_item = str(_cand.get("selector") or "")
+                _css_title = str(_cand.get("title_selector") or "")
+                _css_link = str(_cand.get("link_selector") or "")
+        if not _css_use_cand:
+            _css_item = st.text_input(
+                get_text("source_css_item"), key="bf_source_css_item",
+                placeholder=get_text("source_css_item_ph"))
+            _css_c1, _css_c2 = st.columns(2)
+            with _css_c1:
+                _css_title = st.text_input(
+                    get_text("source_css_title"), key="bf_source_css_title")
+                _css_summary = st.text_input(
+                    get_text("source_css_summary"), key="bf_source_css_summary")
+            with _css_c2:
+                _css_link = st.text_input(
+                    get_text("source_css_link"), key="bf_source_css_link",
+                    placeholder=get_text("source_css_link_ph"))
+                _css_date = st.text_input(
+                    get_text("source_css_date"), key="bf_source_css_date")
+
+    # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
+    categories = _watch_category_options()
+    if _p_brief:
+        # 关注点只在勾了简报时出现，且必选（不预选）：它决定源进哪份关注点简报；
+        # collector 只遍历真实关注点 id，空归属会被静默丢弃、永远不会被采集
+        source_category = st.selectbox(
+            get_text("source_category"),
+            list(categories.keys()),
+            index=None,
+            placeholder=get_text("source_category_placeholder"),
+            format_func=lambda x: categories[x],
+            key="bf_source_category_selector"
+        ) if categories else None
+    else:
+        # 仅检索的源不归属关注点（搜索侧按源类别 custom 参与，不看关注点）
+        source_category = "custom"
+
+    _requires_proxy, _auth = None, None
+    if _is_onion:
+        with st.expander(get_text("source_advanced")):
+            _requires_proxy = st.checkbox(
+                get_text("source_requires_proxy"), value=True, key="bf_source_proxy")
+            _auth_none, _auth_basic, _auth_cookie = (
+                get_text("source_auth_none"),
+                get_text("source_auth_basic"),
+                get_text("source_auth_cookie"),
+            )
+            _auth_sel = st.selectbox(
+                get_text("source_auth_type"),
+                [_auth_none, _auth_basic, _auth_cookie],
+                key="bf_source_auth_type",
+            )
+            if _auth_sel == _auth_basic:
+                _au = st.text_input(get_text("source_auth_user"),
+                                    key="bf_source_auth_user").strip()
+                _ap = st.text_input(get_text("source_auth_pass"), type="password",
+                                    key="bf_source_auth_pass")
+                if _au and _ap:
+                    import base64 as _b64
+                    # 与 UserSource._fetch_onion 的读取约定一致：密码存 base64
+                    _auth = {
+                        "type": "basic", "username": _au,
+                        "password": _b64.b64encode(_ap.encode("utf-8")).decode("utf-8"),
+                    }
+            elif _auth_sel == _auth_cookie:
+                _ac = st.text_input(get_text("source_auth_cookie"),
+                                    placeholder=get_text("source_auth_cookie_ph"),
+                                    key="bf_source_auth_cookie")
+                _cookies = {}
+                for _part in _ac.split(";"):
+                    if "=" in _part:
+                        _ck, _cv = _part.split("=", 1)
+                        if _ck.strip():
+                            _cookies[_ck.strip()] = _cv.strip()
+                if _cookies:
+                    _auth = {"type": "cookie", "cookies": _cookies}
+
+    # 试抓预览：可试抓类型先预览 3 条，成功且表单未改才允许保存（防填错白忙）
+    _preview_enabled = not (_is_site_scoped or _is_onion)
+    _pv_fp = repr((
+        source_type, source_url.strip(), _preview_query,
+        _json_items.strip(), _json_title.strip(), _json_url_field.strip(),
+        _json_summary.strip(), _json_date.strip(), _json_token.strip(),
+        _css_item.strip(), _css_title.strip(), _css_link.strip(),
+        _css_summary.strip(), _css_date.strip(),
+    ))
+    if _preview_enabled:
+        if st.button(get_text("source_preview_btn"), key="bf_preview_source_btn"):
+            _pv_cfg = {
+                "name": source_name.strip() or "preview",
+                "url": source_url.strip(),
+                "fetch_type": ("rss" if _is_rss else
+                               ("json_api" if _is_json_api else
+                                ("css_list" if _is_css_list else "web_engine"))),
+                "json_items": _json_items.strip(),
+                "json_title": _json_title.strip(),
+                "json_url": _json_url_field.strip(),
+                "json_summary": _json_summary.strip(),
+                "json_date": _json_date.strip(),
+                "css_item": _css_item.strip(),
+                "css_title": _css_title.strip(),
+                "css_link": _css_link.strip(),
+                "css_summary": _css_summary.strip(),
+                "css_date": _css_date.strip(),
+            }
+            if _is_json_api and _json_token.strip():
+                _pv_cfg["json_token"] = _json_token.strip()
+            _pv_res = _preview_user_source(_pv_cfg, _preview_query)
+            st.session_state["bf_src_preview"] = {**_pv_res, "fp": _pv_fp}
+        _saved_pv = st.session_state.get("bf_src_preview")
+        if isinstance(_saved_pv, dict) and _saved_pv.get("fp") == _pv_fp:
+            if _saved_pv.get("success"):
+                _pv_items = _saved_pv.get("items") or []
+                st.success(get_text("source_preview_ok").format(count=len(_pv_items)))
+                for _idx, _it in enumerate(_pv_items, 1):
+                    st.markdown(
+                        f"{_idx}. **{html.escape(str(_it.get('title', '')))}**  \n"
+                        f"   {html.escape(str(_it.get('url', '')))}")
+            else:
+                st.error(str(_saved_pv.get("message") or get_text("source_preview_failed")))
+
+    def _preview_passed() -> bool:
+        _pv = st.session_state.get("bf_src_preview")
+        return (isinstance(_pv, dict) and _pv.get("fp") == _pv_fp
+                and bool(_pv.get("success")))
+
+    st.checkbox(get_text("source_add_continue"), value=False,
+                key="bf_source_add_continue",
+                help=get_text("source_add_continue_help"))
+    if st.button(get_text("add_source"), key="bf_add_source_btn"):
+        source_name, source_url = source_name.strip(), source_url.strip()
+        _purposes = []
+        if _p_search:
+            _purposes.append(PURPOSE_SEARCH)
+        if _p_brief:
+            _purposes.append(PURPOSE_BRIEFING)
+        if not source_name or not source_url:
+            st.warning(get_text("fill_fields"))
+        elif not _purposes:
+            st.warning(get_text("purpose_required"))
+        elif _p_brief and not source_category:
+            st.error(get_text("source_category_required"))
+        elif _is_site_scoped:
+            # 站内检索域名源：用户只填「显示名 + 域名」，后端与 Key 走全局搜索服务设置
+            from intelnexus.config.sources import normalize_site_domain, add_domain_source
+            _host = normalize_site_domain(source_url)
+            if not _host:
+                st.error(get_text("source_domain_invalid"))
+            else:
+                try:
+                    from intelnexus.core.security.url_guard import validate_external_url
+                    _url_ok, _url_reason = validate_external_url(f"https://{_host}")
+                except Exception:
+                    _url_ok, _url_reason = True, ""
+                if not _url_ok:
+                    st.error(get_text(f"sec_url_{_url_reason}"))
+                elif add_domain_source(source_name, _host):
+                    _invalidate_source_caches()
+                    _finish_source_added()
+                else:
+                    st.error(get_text("source_domain_add_failed"))
+        elif _is_json_api:
+            # JSON 接口源：URL 模板（含 {query}）+ 字段路径，凭证走可选令牌
+            from intelnexus.config.sources import add_json_source
+            if "{query}" not in source_url:
+                st.error(get_text("source_json_query_required"))
+            elif not _json_url_field.strip():
+                st.error(get_text("source_json_invalid"))
+            else:
+                try:
+                    from intelnexus.core.security.url_guard import validate_external_url
+                    _url_ok, _url_reason = validate_external_url(source_url)
+                except Exception:
+                    _url_ok, _url_reason = True, ""
+                if not _url_ok:
+                    st.error(get_text(f"sec_url_{_url_reason}"))
+                elif not _preview_passed():
+                    st.error(get_text("source_preview_required"))
+                elif add_json_source(
+                        source_name, source_url, items=_json_items,
+                        title=_json_title, url_field=_json_url_field,
+                        summary=_json_summary, date=_json_date,
+                        token=_json_token):
+                    _invalidate_source_caches()
+                    _finish_source_added()
+                else:
+                    st.error(get_text("source_json_add_failed"))
+        elif _is_css_list:
+            # 网页列表源：页面地址 + 列表项选择器（其余字段选择器可选）
+            from intelnexus.config.sources import add_css_source
+            if not _css_item.strip():
+                st.error(get_text("source_css_invalid"))
+            else:
+                try:
+                    from intelnexus.core.security.url_guard import validate_external_url
+                    _url_ok, _url_reason = validate_external_url(source_url)
+                except Exception:
+                    _url_ok, _url_reason = True, ""
+                if not _url_ok:
+                    st.error(get_text(f"sec_url_{_url_reason}"))
+                elif not _preview_passed():
+                    st.error(get_text("source_preview_required"))
+                elif add_css_source(
+                        source_name, source_url, item=_css_item,
+                        title=_css_title, link=_css_link,
+                        summary=_css_summary, date=_css_date):
+                    _invalidate_source_caches()
+                    _finish_source_added()
+                else:
+                    st.error(get_text("source_css_add_failed"))
+        else:
+            _ft = _ft_preview
+            _stype = "rss" if _ft == "rss" else "web"
+            if (_ft == "web_engine" and PURPOSE_SEARCH in _purposes
+                    and "{query}" not in source_url):
+                # 勾选检索的网页模板必须带 {query}，否则检索时永远空结果
+                st.error(get_text("source_query_required"))
+            else:
+                # 入库前 URL 安全校验；校验器不可用时放行原流程（库层 add_source 内仍有兜底校验）
+                try:
+                    from intelnexus.core.security.url_guard import validate_external_url
+                    _url_ok, _url_reason = validate_external_url(source_url)
+                except Exception:
+                    _url_ok, _url_reason = True, ""
+                if not _url_ok:
+                    st.error(get_text(f"sec_url_{_url_reason}"))
+                elif _preview_enabled and not _preview_passed():
+                    st.error(get_text("source_preview_required"))
+                elif add_source(_stype, source_name, source_url,
+                                source_category or "custom", fetch_type=_ft,
+                                purposes=_purposes, requires_proxy=_requires_proxy,
+                                auth=_auth):
+                    _invalidate_source_caches()
+                    _finish_source_added()
+                else:
+                    st.error(get_text("source_add_failed"))
+
+def _opml_reason_text(reason: str) -> str:
+    """把 OPML 预检原因转成当前语言文案；未知原因原样返回。"""
+    _known = {
+        "duplicate": "opml_reason_duplicate",
+        "purpose_unsupported": "opml_reason_purpose_unsupported",
+        "invalid_scheme": "opml_reason_invalid_scheme",
+        "internal": "opml_reason_internal",
+        "rejected": "opml_reason_rejected",
+    }
+    if reason in _known:
+        return get_text(_known[reason])
+    key = f"sec_url_{reason}"
+    txt = get_text(key)
+    return txt if txt != key else reason
+
+
+def _render_opml_import_body():
+    """批量导入 OPML：上传 → 解析预览（可导入/重复/无效明细）→ 选用途 → 确认导入。"""
+    from intelnexus.config.sources import (
+        OPML_MAX_BYTES, OPML_MAX_ENTRIES, decode_opml_bytes,
+        import_sources_opml, preview_opml_import,
+    )
+
+    st.caption(get_text("opml_limit_hint").format(
+        mb=OPML_MAX_BYTES // (1024 * 1024), max=OPML_MAX_ENTRIES))
+    opml_file = st.file_uploader(
+        get_text("opml_upload"), type=["opml", "xml"], key="bf_opml_uploader")
+    if opml_file is None:
+        return
+    raw = opml_file.getvalue()
+    if len(raw) > OPML_MAX_BYTES:
+        st.error(get_text("opml_too_large").format(mb=OPML_MAX_BYTES // (1024 * 1024)))
+        return
+
+    content = decode_opml_bytes(raw)
+    _cats_now = _watch_category_options()
+    _purpose_id = st.radio(
+        get_text("opml_purpose"),
+        ["search", "briefing"],
+        format_func=lambda x: get_text(
+            "opml_purpose_search" if x == "search" else "opml_purpose_briefing"),
+        horizontal=True,
+        key="bf_opml_purpose",
+    )
+    _purposes = ["search"] if _purpose_id == "search" else ["briefing"]
+    if _purpose_id == "search":
+        st.caption(get_text("opml_purpose_hint_search"))
+        opml_cat = "custom"
+    else:
+        st.caption(get_text("opml_purpose_hint_briefing"))
+        if not _cats_now:
+            st.info(get_text("no_watch_categories"))
+            return
+        opml_cat = st.selectbox(
+            get_text("source_category"),
+            list(_cats_now.keys()),
+            format_func=lambda x: _cats_now[x],
+            key="bf_opml_category",
+        )
+
+    pv = preview_opml_import(content, purposes=_purposes)
+    if pv.get("parse_error") == "parse":
+        st.error(get_text("opml_parse_failed"))
+        return
+    if pv.get("parse_error") == "too_many":
+        st.error(get_text("opml_too_many").format(max=OPML_MAX_ENTRIES))
+        return
+    if pv.get("total", 0) == 0:
+        st.warning(get_text("opml_no_feeds"))
+        return
+
+    st.caption(get_text("opml_preview_summary").format(
+        total=pv["total"], ok=pv["importable"],
+        dup=pv["duplicates"], invalid=pv["invalid"]))
+    _items = pv.get("items") or []
+    _status_lbl = {
+        "ok": get_text("opml_status_ok"),
+        "duplicate": get_text("opml_status_duplicate"),
+        "invalid": get_text("opml_status_invalid"),
+    }
+    with st.expander(get_text("opml_preview_section"), expanded=pv["importable"] > 0):
+        for _it in _items[:5]:
+            st.caption(f"{_status_lbl.get(_it['status'], '')} · {_it['name']} — {_it['url']}")
+        _bad = [i for i in _items if i["status"] == "invalid"][:5]
+        for _it in _bad:
+            st.caption(get_text("opml_invalid_reason").format(
+                name=_it["name"], reason=_opml_reason_text(_it.get("reason") or "")))
+        if len(_items) > 5:
+            st.caption(get_text("opml_preview_more").format(rest=len(_items) - 5))
+
+    if pv["importable"] <= 0:
+        st.info(get_text("opml_nothing_to_import"))
+        return
+
+    if st.button(get_text("opml_import_confirm").format(n=pv["importable"]),
+                 key="bf_opml_import_btn", type="primary"):
+        if _purpose_id == "briefing" and not opml_cat:
+            st.error(get_text("source_category_required"))
+            return
+        r = import_sources_opml(content, opml_cat, purposes=_purposes)
+        if r.get("invalid") == -1:
+            st.error(get_text("opml_parse_failed"))
+            return
+        _invalidate_source_caches()
+        st.session_state["bf_show_add_dialog"] = False
+        _flash_then_rerun(get_text("opml_import_result").format(
+            ok=r["imported"], dup=r["duplicates"], invalid=r["invalid"]))
+
+
+def _render_source_edit_body(source, categories, _lang):
+    """编辑数据源表单（在弹窗中渲染；保存/取消后关闭弹窗）。"""
+    from intelnexus.config.sources import (
+        PURPOSE_SEARCH, PURPOSE_BRIEFING, source_fetch_type, source_purposes,
+        supported_purposes, update_source,
+    )
+    _sid = source.get("id", "")
+    _is_preset = source.get("origin") == "preset"
+    _ps = source_purposes(source)
+
+    if _is_preset:
+        _ad = _adapter_of(source)
+        _cfg_old = (source.get("config")
+                    if isinstance(source.get("config"), dict) else {})
+        _cfg_fields = (tuple(getattr(_ad, "config_fields", ()) or ())
+                       if _ad else ())
+        edit_name = st.text_input(
+            get_text("name_label"), value=source.get("name", ""),
+            key=f"bf_edit_name_{_sid}")
+        # 适配器声明的可编辑配置字段：文本/URL/密钥 → 输入框；
+        # 列表/映射（feeds、categories）→ JSON 文本域
+        _cfg_inputs = {}
+        _cfg_clear = {}
+        for _cf in _cfg_fields:
+            _cur = _cfg_old.get(_cf.key, _cf.default)
+            _fk = f"bf_edit_cfg_{_sid}_{_cf.key}"
+            _fl = _cf.label.resolve(_lang)
+            if _cf.kind == "secret":
+                _cfg_inputs[_cf.key] = st.text_input(
+                    _fl, value="", type="password", key=_fk,
+                    placeholder=get_text("source_json_token_keep"))
+                if str(_cfg_old.get(_cf.key) or "").strip():
+                    _cfg_clear[_cf.key] = st.checkbox(
+                        get_text("preset_config_clear_secret"),
+                        value=False,
+                        key=f"bf_edit_cfg_clear_{_sid}_{_cf.key}")
+            elif _cf.kind in ("json", "list"):
+                _cfg_inputs[_cf.key] = st.text_area(
+                    _fl,
+                    value=json.dumps(_cur, ensure_ascii=False, indent=2),
+                    key=_fk, height=160)
+            else:
+                _cfg_inputs[_cf.key] = st.text_input(
+                    _fl, value="" if _cur is None else str(_cur),
+                    key=_fk)
+            if _cf.help.zh:
+                st.caption(_cf.help.resolve(_lang))
+        # 依赖站内检索服务的源（小红书等）：凭证入口只在这里
+        # （由 ProviderSpec 渲染，界面不认识具体厂商；凭证多源共用一份）
+        if getattr(_ad, "requires_provider", "") == "site_search":
+            from intelnexus.ui.site_search_settings import (
+                render_site_search_config)
+            render_site_search_config(f"bf_ss_{_sid}")
+        st.caption(get_text("preset_edit_note"))
+        _pecol1, _pecol2 = st.columns(2)
+        _psave_err = None
+        with _pecol1:
+            if st.button(get_text("save"), key=f"bf_save_{_sid}"):
+                _nm = edit_name.strip()
+                if not _nm:
+                    _psave_err = ("warning", get_text("fill_fields"))
+                else:
+                    _new_cfg = dict(_cfg_old)
+                    _cfg_err = None
+                    for _cf in _cfg_fields:
+                        _raw = _cfg_inputs.get(_cf.key)
+                        if _cf.kind == "secret":
+                            # 密钥留空保持现有；勾选「清除」显式清空
+                            if _cfg_clear.get(_cf.key):
+                                _new_cfg[_cf.key] = ""
+                            elif str(_raw or "").strip():
+                                _new_cfg[_cf.key] = str(_raw).strip()
+                            continue
+                        if _cf.kind in ("json", "list"):
+                            try:
+                                _new_cfg[_cf.key] = json.loads(_raw)
+                            except Exception:
+                                _cfg_err = get_text(
+                                    "preset_config_json_invalid"
+                                ).format(field=_cf.label.resolve(_lang))
+                                break
+                        else:
+                            _new_cfg[_cf.key] = str(_raw or "").strip()
+                    if _cfg_err:
+                        _psave_err = ("error", _cfg_err)
+                    elif update_source(
+                            _sid, {"name": _nm, "config": _new_cfg}):
+                        _invalidate_source_caches()
+                        _close_edit_dialog()
+                        st.rerun()
+                    else:
+                        _psave_err = (
+                            "error", get_text("source_update_failed"))
+        with _pecol2:
+            if st.button(get_text("cancel"), key=f"bf_cancel_{_sid}"):
+                _close_edit_dialog()
+                st.rerun()
+        if _psave_err:
+            getattr(st, _psave_err[0])(_psave_err[1])
+        return
+    edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
+    _edit_scoped = source.get("fetch_type") == "site_scoped"
+    _edit_json = source.get("fetch_type") == "json_api"
+    _edit_css = source.get("fetch_type") == "css_list"
+    _je_items = _je_title = _je_url_field = ""
+    _je_summary = _je_date = _je_token = ""
+    _ce_item = _ce_title = _ce_link = _ce_summary = _ce_date = ""
+    if _edit_scoped:
+        edit_url = st.text_input(
+            get_text("source_domain"),
+            value=source.get("site_domain") or source['url'],
+            key=f"bf_edit_url_{source['id']}")
+        edit_search, edit_brief = True, False
+        st.caption(get_text("source_site_scoped_purpose_note"))
+        # 站内检索源取数依赖的凭证入口：就在本源编辑框里
+        from intelnexus.ui.site_search_settings import (
+            render_site_search_config)
+        render_site_search_config(f"bf_ss_{source['id']}")
+    elif _edit_json:
+        edit_url = st.text_input(
+            get_text("source_json_url_template"),
+            value=source['url'],
+            key=f"bf_edit_url_{source['id']}")
+        st.caption(get_text("source_json_path_hint"))
+        _je_items = st.text_input(
+            get_text("source_json_items"),
+            value=source.get("json_items", ""),
+            key=f"bf_edit_json_items_{source['id']}",
+            placeholder=get_text("source_json_items_ph"))
+        _je_c1, _je_c2 = st.columns(2)
+        with _je_c1:
+            _je_title = st.text_input(
+                get_text("source_json_title"),
+                value=source.get("json_title", "title"),
+                key=f"bf_edit_json_title_{source['id']}")
+            _je_summary = st.text_input(
+                get_text("source_json_summary"),
+                value=source.get("json_summary", ""),
+                key=f"bf_edit_json_summary_{source['id']}",
+                placeholder="summary")
+        with _je_c2:
+            _je_url_field = st.text_input(
+                get_text("source_json_url_field"),
+                value=source.get("json_url", "url"),
+                key=f"bf_edit_json_url_{source['id']}")
+            _je_date = st.text_input(
+                get_text("source_json_date"),
+                value=source.get("json_date", ""),
+                key=f"bf_edit_json_date_{source['id']}",
+                placeholder="published_at")
+        _je_token = st.text_input(
+            get_text("source_json_token"), value="",
+            type="password",
+            key=f"bf_edit_json_token_{source['id']}",
+            placeholder=get_text("source_json_token_keep"))
+        edit_search, edit_brief = True, False
+        st.caption(get_text("source_json_purpose_note"))
+    elif _edit_css:
+        edit_url = st.text_input(
+            get_text("source_css_url_label"),
+            value=source['url'],
+            key=f"bf_edit_url_{source['id']}")
+        st.caption(get_text("source_css_hint"))
+        _ce_item = st.text_input(
+            get_text("source_css_item"),
+            value=source.get("css_item", ""),
+            key=f"bf_edit_css_item_{source['id']}",
+            placeholder=get_text("source_css_item_ph"))
+        _ce_c1, _ce_c2 = st.columns(2)
+        with _ce_c1:
+            _ce_title = st.text_input(
+                get_text("source_css_title"),
+                value=source.get("css_title", ""),
+                key=f"bf_edit_css_title_{source['id']}")
+            _ce_summary = st.text_input(
+                get_text("source_css_summary"),
+                value=source.get("css_summary", ""),
+                key=f"bf_edit_css_summary_{source['id']}")
+        with _ce_c2:
+            _ce_link = st.text_input(
+                get_text("source_css_link"),
+                value=source.get("css_link", ""),
+                key=f"bf_edit_css_link_{source['id']}")
+            _ce_date = st.text_input(
+                get_text("source_css_date"),
+                value=source.get("css_date", ""),
+                key=f"bf_edit_css_date_{source['id']}")
+        edit_search, edit_brief = True, False
+        st.caption(get_text("source_css_purpose_note"))
+    else:
+        edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
+        if PURPOSE_BRIEFING in supported_purposes(source_fetch_type(source)):
+            _ec1, _ec2 = st.columns(2)
+            with _ec1:
+                edit_search = st.checkbox(
+                    get_text("purpose_search"),
+                    value=PURPOSE_SEARCH in _ps,
+                    key=f"bf_edit_search_{source['id']}")
+            with _ec2:
+                edit_brief = st.checkbox(
+                    get_text("purpose_briefing"),
+                    value=PURPOSE_BRIEFING in _ps,
+                    key=f"bf_edit_brief_{source['id']}")
+        else:
+            # 能力上仅支持检索：固定仅检索，历史脏数据保存后自然收敛
+            edit_search, edit_brief = True, False
+            st.caption(get_text("source_search_only_purpose_note"))
+    # 关注点随「用于简报订阅」显隐：纯检索源不显示、保存时不改归属
+    # （此前无论用途都显示且保存时无条件写入，给纯检索源改个名字
+    # 会被静默改成第一个关注点）；勾了简报则必选（预填原归属）
+    _cat_ids = list(categories.keys())
+    edit_cat = source.get("category", "")
+    if edit_brief and _cat_ids:
+        edit_cat = st.selectbox(
+            get_text("source_category"),
+            _cat_ids,
+            index=(_cat_ids.index(source.get("category"))
+                   if source.get("category") in _cat_ids else None),
+            placeholder=get_text("source_category_placeholder"),
+            format_func=lambda x: categories[x],
+            key=f"bf_edit_cat_{source['id']}"
+        )
+    ecol1, ecol2 = st.columns(2)
+    _save_err = None
+    with ecol1:
+        if st.button(get_text("save"), key=f"bf_save_{source['id']}"):
+            # 先归一化再判空：只输入空格的名称/URL 不是有效输入
+            name, url = edit_name.strip(), edit_url.strip()
+            _new_purposes = []
+            if edit_search:
+                _new_purposes.append(PURPOSE_SEARCH)
+            if edit_brief:
+                _new_purposes.append(PURPOSE_BRIEFING)
+            if not name or not url:
+                _save_err = ("warning", get_text("fill_fields"))
+            elif not _new_purposes:
+                _save_err = ("warning", get_text("purpose_required"))
+            elif edit_brief and not edit_cat:
+                _save_err = ("error", get_text("source_category_required"))
+            elif (source.get("fetch_type") == "web_engine"
+                  and PURPOSE_SEARCH in _new_purposes
+                  and "{query}" not in url):
+                _save_err = ("error", get_text("source_query_required"))
+            elif _edit_json and "{query}" not in url:
+                _save_err = ("error", get_text("source_json_query_required"))
+            elif _edit_json and not _je_url_field.strip():
+                _save_err = ("error", get_text("source_json_invalid"))
+            elif _edit_css and not _ce_item.strip():
+                _save_err = ("error", get_text("source_css_invalid"))
+            elif _edit_scoped:
+                # 站内检索域名源：域名归一 + 用途固定为检索
+                from intelnexus.config.sources import normalize_site_domain
+                _dom = normalize_site_domain(url)
+                if not _dom:
+                    _save_err = ("error", get_text("source_domain_invalid"))
+                elif update_source(source['id'], {
+                        "name": name, "url": f"https://{_dom}",
+                        "site_domain": _dom, "category": "custom",
+                        "purposes": [PURPOSE_SEARCH]}):
+                    _invalidate_source_caches()
+                    _close_edit_dialog()
+                    st.rerun()
+                else:
+                    _save_err = ("error", get_text("source_domain_add_failed"))
+            elif _edit_json:
+                # JSON 接口源：字段映射随编辑更新；令牌留空保持现有
+                _jupd = {
+                    "name": name, "url": url,
+                    "category": "custom",
+                    "purposes": [PURPOSE_SEARCH],
+                    "json_items": _je_items.strip(),
+                    "json_title": _je_title.strip() or "title",
+                    "json_url": _je_url_field.strip() or "url",
+                    "json_summary": _je_summary.strip(),
+                    "json_date": _je_date.strip(),
+                }
+                if _je_token.strip():
+                    _jupd["json_token"] = _je_token.strip()
+                if update_source(source['id'], _jupd):
+                    _invalidate_source_caches()
+                    _close_edit_dialog()
+                    st.rerun()
+                else:
+                    _save_err = ("error", get_text("source_json_add_failed"))
+            elif _edit_css:
+                # 网页列表源：选择器随编辑更新，用途固定为检索
+                _cupd = {
+                    "name": name, "url": url,
+                    "category": "custom",
+                    "purposes": [PURPOSE_SEARCH],
+                    "css_item": _ce_item.strip(),
+                    "css_title": _ce_title.strip(),
+                    "css_link": _ce_link.strip(),
+                    "css_summary": _ce_summary.strip(),
+                    "css_date": _ce_date.strip(),
+                }
+                if update_source(source['id'], _cupd):
+                    _invalidate_source_caches()
+                    _close_edit_dialog()
+                    st.rerun()
+                else:
+                    _save_err = ("error", get_text("source_css_add_failed"))
+            # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
+            elif update_source(source['id'], {
+                    "name": name, "url": url,
+                    "category": edit_cat if edit_brief else "custom",
+                    "purposes": list(_new_purposes)}):
+                _invalidate_source_caches()
+                _close_edit_dialog()
+                st.rerun()
+            else:
+                _save_err = ("error", get_text("sec_url_rejected"))
+    with ecol2:
+        if st.button(get_text("cancel"), key=f"bf_cancel_{source['id']}"):
+            _close_edit_dialog()
+            st.rerun()
+    # 校验提示占满表单宽度：原先在 1/2 宽的按钮列里会折成竖条
+    if _save_err:
+        getattr(st, _save_err[0])(_save_err[1])
+
+
+def _dialog_add_source():
+    """添加数据源弹窗体：单条添加 / 批量导入 OPML 两个页签。"""
+    if st.session_state.get("bf_add_dialog_mode") not in ("single", "opml"):
+        st.session_state["bf_add_dialog_mode"] = "single"
+    if st.session_state.get("bf_source_type_selector") not in _SOURCE_TYPE_IDS:
+        st.session_state["bf_source_type_selector"] = _SOURCE_TYPE_IDS[0]
+    _mode = st.radio(
+        get_text("source_add_mode"),
+        ["single", "opml"],
+        format_func=lambda m: get_text(
+            "source_add_mode_single" if m == "single" else "source_add_mode_opml"),
+        horizontal=True,
+        key="bf_add_dialog_mode",
+        label_visibility="collapsed",
+    )
+    if _mode == "single":
+        _render_add_source_body()
+    else:
+        _render_opml_import_body()
+
+
+def _show_add_dialog():
+    st.dialog(get_text("add_data_source"), width="large")(_dialog_add_source)()
+
+
+def _show_edit_dialog(source, categories, lang):
+    def _body():
+        _render_source_edit_body(source, categories, lang)
+    st.dialog(get_text("edit_source_dialog_title"), width="large")(_body)()
+
+
 def render_data_sources_panel():
-    """数据源管理面板（蓝色标签条）"""
+    """数据源管理面板：列表常驻 + 筛选/分页 + 添加/导入/编辑弹窗。"""
     st.markdown(f'''
     <div class="bf-panel bf-panel--source">
         <div class="bf-label">
@@ -921,8 +1879,9 @@ def render_data_sources_panel():
 
     try:
         from intelnexus.config.sources import (
-            get_all_sources, add_source, remove_source, toggle_source,
-            update_source, test_source, record_test_result, source_purposes,
+            list_source_records, add_source, remove_source, toggle_source,
+            update_source, test_source_record, record_test_result, restore_presets,
+            source_purposes, supported_purposes, source_fetch_type,
             PURPOSE_SEARCH, PURPOSE_BRIEFING,
         )
         SOURCES_AVAILABLE = True
@@ -934,982 +1893,535 @@ def render_data_sources_panel():
         st.markdown('</div>', unsafe_allow_html=True)
         return
 
-    with st.expander(get_text("add_data_source")):
-        # 从示例填充（可选）：只预填下面的表单字段，不直接入库——仍须走试抓预览 → 保存
-        try:
-            from intelnexus.config.source_templates import list_templates as _list_tpls
-            _tpls = _list_tpls()
-        except Exception:
-            _tpls = []
-        if _tpls:
-            def _apply_template_pick():
-                try:
-                    _idx = int(st.session_state.get("bf_source_template_pick") or 0)
-                except (TypeError, ValueError):
-                    _idx = 0
-                if _idx <= 0 or _idx > len(_tpls):
-                    return
-                _pl = _tpls[_idx - 1]["payload"]
-                _ft = _pl.get("fetch_type", "web_engine")
-                _type_by_ft = {
-                    "rss": get_text("source_type_rss"),
-                    "web_engine": get_text("source_type_web"),
-                    "json_api": get_text("source_type_json_api"),
-                    "css_list": get_text("source_type_css_list"),
-                    "site_scoped": get_text("source_type_site_scoped"),
-                }
-                st.session_state["bf_source_name_input"] = _pl.get("name", "")
-                st.session_state["bf_source_type_selector"] = _type_by_ft.get(
-                    _ft, get_text("source_type_web"))
-                st.session_state["bf_source_url_input"] = (
-                    _pl.get("site_domain", "") if _ft == "site_scoped"
-                    else _pl.get("url", ""))
-                st.session_state["bf_source_json_items"] = _pl.get("json_items", "")
-                st.session_state["bf_source_json_title"] = _pl.get("json_title", "title")
-                st.session_state["bf_source_json_url_field"] = _pl.get("json_url", "url")
-                st.session_state["bf_source_json_summary"] = _pl.get("json_summary", "")
-                st.session_state["bf_source_json_date"] = _pl.get("json_date", "")
-                for _fk in ("css_item", "css_title", "css_link", "css_summary", "css_date"):
-                    st.session_state[f"bf_source_{_fk}"] = _pl.get(_fk, "")
-                # 预填内容变了，上一份试抓 / CSS 探测结果作废
-                st.session_state.pop("bf_src_preview", None)
-                st.session_state.pop("bf_src_css_detect", None)
+    # 批量启停等外部改动存储后，行内 toggle 的控件状态已过期（会把值翻回去），
+    # 在控件实例化之前清掉对应 key，让下一轮以存储真实值为准
+    for _tid in st.session_state.pop("bf_pending_toggle_clear", None) or []:
+        st.session_state.pop(f"bf_toggle_{_tid}", None)
 
-            st.selectbox(
-                get_text("source_template_pick"),
-                options=list(range(len(_tpls) + 1)),
-                format_func=lambda i: (get_text("source_template_placeholder")
-                                       if i == 0 else _tpls[i - 1]["label"]),
-                key="bf_source_template_pick",
-                on_change=_apply_template_pick,
-            )
-            _tp_i = st.session_state.get("bf_source_template_pick") or 0
-            if (isinstance(_tp_i, int) and 0 < _tp_i <= len(_tpls)
-                    and _tpls[_tp_i - 1].get("note")):
-                st.caption(_tpls[_tp_i - 1]["note"])
-        source_name = st.text_input(get_text("source_name"), key="bf_source_name_input")
-        _type_labels = [
-            get_text("source_type_rss"),
-            get_text("source_type_web"),
-            get_text("source_type_json_api"),
-            get_text("source_type_css_list"),
-            get_text("source_type_site_scoped"),
-            get_text("source_type_onion"),
-        ]
-        source_type = st.selectbox(
-            get_text("source_type"),
-            _type_labels,
-            key="bf_source_type_selector"
+    records = list_source_records()
+    _user_records = [r for r in records if r.get("origin") != "preset"]
+    _preset_records = [r for r in records if r.get("origin") == "preset"]
+    _lang = st.session_state.get("lang", "zh")
+    categories = _watch_category_options()
+
+    # 搜索源健康点（一次读盘）：仅参与检索的源有健康统计，简报源无
+    try:
+        from intelnexus.core.search.health import get_health_map
+        from intelnexus.ui.health_view import (
+            dot_class as _hv_dot_class, sample_count as _hv_sample_count,
         )
-        _is_onion = source_type == get_text("source_type_onion")
-        _is_site_scoped = source_type == get_text("source_type_site_scoped")
-        _is_json_api = source_type == get_text("source_type_json_api")
-        _is_css_list = source_type == get_text("source_type_css_list")
-        _is_rss = source_type == get_text("source_type_rss")
-        if _is_site_scoped or _is_json_api or _is_css_list:
-            # 站内检索 / JSON 接口 / 网页列表源固定只用于情报搜索：不展示用途勾选（避免选了简报却无处归属）
-            _p_search, _p_brief = True, False
-            st.caption(
-                get_text("source_json_purpose_note") if _is_json_api
-                else (get_text("source_css_purpose_note") if _is_css_list
-                      else get_text("source_site_scoped_purpose_note")))
-            if _is_site_scoped:
-                try:
-                    from intelnexus.config.search_settings import get_site_search_config
-                    from intelnexus.core.search.sitesearch import available_providers
-                    if not available_providers(get_site_search_config()):
-                        st.caption(get_text("builtin_row_needs_site_search"))
-                except Exception:
-                    pass
+        _hn = [str(r.get("name", "")) for r in records
+               if PURPOSE_SEARCH in source_purposes(r)]
+        _health_map = get_health_map(_hn) if _hn else {}
+    except Exception:
+        _health_map, _hv_dot_class, _hv_sample_count = {}, None, None
+
+    # ---- 顶部摘要 + 主操作按钮 ----
+    _abnormal_n = sum(1 for r in records if _source_is_abnormal(r, _health_map))
+    _sum_cols = st.columns([4.2, 1.5, 1.3])
+    with _sum_cols[0]:
+        if records:
+            st.caption(get_text("source_summary").format(
+                total=len(records), user=len(_user_records),
+                preset=len(_preset_records), abnormal=_abnormal_n))
         else:
-            # 默认只勾「参与情报搜索」：数据源管理的主场景是加检索源（网页模板/洋葱/RSS 检索），
-            # 默认勾简报会逼着每条检索源都选一个关注点并被简报再抓一遍
-            _pcol1, _pcol2 = st.columns(2)
-            with _pcol1:
-                _p_search = st.checkbox(get_text("purpose_search"), value=True,
-                                        key="bf_source_purpose_search")
-            with _pcol2:
-                _p_brief = st.checkbox(get_text("purpose_briefing"), value=False,
-                                       key="bf_source_purpose_briefing")
-        _url_ph = {
-            get_text("source_type_rss"): get_text("source_url_ph_rss"),
-            get_text("source_type_web"): get_text("source_url_ph_web"),
-            get_text("source_type_json_api"): get_text("source_json_url_ph"),
-            get_text("source_type_css_list"): get_text("source_css_url_ph"),
-            get_text("source_type_site_scoped"): get_text("source_domain_ph"),
-            get_text("source_type_onion"): get_text("source_url_ph_onion"),
-        }.get(source_type, "")
-        _url_label = get_text("source_url")
-        if _is_site_scoped:
-            _url_label = get_text("source_domain")
-        elif _is_json_api:
-            _url_label = get_text("source_json_url_template")
-        elif _is_css_list:
-            _url_label = get_text("source_css_url_label")
-        source_url = st.text_input(
-            _url_label, key="bf_source_url_input", placeholder=_url_ph)
+            st.caption(get_text("no_sources"))
+    with _sum_cols[1]:
+        st.button(get_text("add_data_source"), key="bf_open_add_dialog",
+                  type="primary", use_container_width=True,
+                  on_click=_open_add_dialog_cb, args=("single",))
+    with _sum_cols[2]:
+        st.button(get_text("import_opml_short"), key="bf_open_opml_dialog",
+                  use_container_width=True,
+                  on_click=_open_add_dialog_cb, args=("opml",))
 
-        # 试抓关键词：URL 模板里的 {query} 用它替换（站内域名源 / onion 不试抓）
-        _preview_query = get_text("source_preview_query_default")
-        if not (_is_site_scoped or _is_onion):
-            _preview_query = st.text_input(
-                get_text("source_preview_query"), value=_preview_query,
-                key="bf_source_preview_query") or get_text("source_preview_query_default")
-
-        # JSON 接口字段映射：结果数组路径 + 每条结果的字段路径（点号嵌套）
-        _json_items = _json_title = _json_url_field = ""
-        _json_summary = _json_date = _json_token = ""
-        if _is_json_api:
-            st.caption(get_text("source_json_path_hint"))
-            _json_items = st.text_input(
-                get_text("source_json_items"), key="bf_source_json_items",
-                placeholder=get_text("source_json_items_ph"))
-            _jc1, _jc2 = st.columns(2)
-            with _jc1:
-                _json_title = st.text_input(
-                    get_text("source_json_title"), value="title",
-                    key="bf_source_json_title")
-                _json_summary = st.text_input(
-                    get_text("source_json_summary"), key="bf_source_json_summary",
-                    placeholder="summary")
-            with _jc2:
-                _json_url_field = st.text_input(
-                    get_text("source_json_url_field"), value="url",
-                    key="bf_source_json_url_field")
-                _json_date = st.text_input(
-                    get_text("source_json_date"), key="bf_source_json_date",
-                    placeholder="published_at")
-            _json_token = st.text_input(
-                get_text("source_json_token"), type="password",
-                key="bf_source_json_token",
-                placeholder=get_text("source_json_token_ph"))
-
-        # 网页列表 CSS 选择器：先自动探测（可选），再手填/使用候选
-        _css_item = _css_title = _css_link = _css_summary = _css_date = ""
-        _css_use_cand = False
-        if _is_css_list:
-            st.caption(get_text("source_css_hint"))
-            if st.button(get_text("source_css_detect_btn"), key="bf_detect_css_btn"):
-                if not source_url.strip():
-                    st.warning(get_text("fill_fields"))
-                else:
-                    st.session_state["bf_src_css_detect"] = _detect_css_selectors(
-                        source_url.strip(), _preview_query)
-            _css_det = st.session_state.get("bf_src_css_detect")
-            if isinstance(_css_det, dict) and not _css_det.get("success"):
-                st.error(str(_css_det.get("message") or ""))
-            _css_cands = (list(_css_det.get("candidates") or [])
-                          if isinstance(_css_det, dict) and _css_det.get("success") else [])
-            if _css_cands:
-                st.success(str(_css_det.get("message") or ""))
-                _css_ci = st.selectbox(
-                    get_text("source_css_candidate"),
-                    options=list(range(len(_css_cands))),
-                    format_func=lambda i: get_text("source_css_candidate_label").format(
-                        selector=_css_cands[i].get("selector", ""),
-                        count=_css_cands[i].get("count", 0)),
-                    key="bf_source_css_candidate")
-                _css_use_cand = st.checkbox(
-                    get_text("source_css_use_candidate"), value=True,
-                    key="bf_source_css_use_candidate")
-                if _css_use_cand:
-                    _cand = _css_cands[_css_ci]
-                    _css_item = str(_cand.get("selector") or "")
-                    _css_title = str(_cand.get("title_selector") or "")
-                    _css_link = str(_cand.get("link_selector") or "")
-            if not _css_use_cand:
-                _css_item = st.text_input(
-                    get_text("source_css_item"), key="bf_source_css_item",
-                    placeholder=get_text("source_css_item_ph"))
-                _css_c1, _css_c2 = st.columns(2)
-                with _css_c1:
-                    _css_title = st.text_input(
-                        get_text("source_css_title"), key="bf_source_css_title")
-                    _css_summary = st.text_input(
-                        get_text("source_css_summary"), key="bf_source_css_summary")
-                with _css_c2:
-                    _css_link = st.text_input(
-                        get_text("source_css_link"), key="bf_source_css_link",
-                        placeholder=get_text("source_css_link_ph"))
-                    _css_date = st.text_input(
-                        get_text("source_css_date"), key="bf_source_css_date")
-
-        # 动态读取关注点配置（含用户自定义）——修复：新关注点无法归属数据源
-        categories = _watch_category_options()
-        if _p_brief:
-            # 关注点只在勾了简报时出现，且必选（不预选）：它决定源进哪份关注点简报；
-            # collector 只遍历真实关注点 id，空归属会被静默丢弃、永远不会被采集
-            source_category = st.selectbox(
-                get_text("source_category"),
-                list(categories.keys()),
-                index=None,
-                placeholder=get_text("source_category_placeholder"),
-                format_func=lambda x: categories[x],
-                key="bf_source_category_selector"
-            ) if categories else None
-        else:
-            # 仅检索的源不归属关注点（搜索侧按源类别 custom 参与，不看关注点）
-            source_category = "custom"
-
-        _requires_proxy, _auth = None, None
-        if _is_onion:
-            with st.expander(get_text("source_advanced")):
-                _requires_proxy = st.checkbox(
-                    get_text("source_requires_proxy"), value=True, key="bf_source_proxy")
-                _auth_none, _auth_basic, _auth_cookie = (
-                    get_text("source_auth_none"),
-                    get_text("source_auth_basic"),
-                    get_text("source_auth_cookie"),
-                )
-                _auth_sel = st.selectbox(
-                    get_text("source_auth_type"),
-                    [_auth_none, _auth_basic, _auth_cookie],
-                    key="bf_source_auth_type",
-                )
-                if _auth_sel == _auth_basic:
-                    _au = st.text_input(get_text("source_auth_user"),
-                                        key="bf_source_auth_user").strip()
-                    _ap = st.text_input(get_text("source_auth_pass"), type="password",
-                                        key="bf_source_auth_pass")
-                    if _au and _ap:
-                        import base64 as _b64
-                        # 与 UserSource._fetch_onion 的读取约定一致：密码存 base64
-                        _auth = {
-                            "type": "basic", "username": _au,
-                            "password": _b64.b64encode(_ap.encode("utf-8")).decode("utf-8"),
-                        }
-                elif _auth_sel == _auth_cookie:
-                    _ac = st.text_input(get_text("source_auth_cookie"),
-                                        placeholder=get_text("source_auth_cookie_ph"),
-                                        key="bf_source_auth_cookie")
-                    _cookies = {}
-                    for _part in _ac.split(";"):
-                        if "=" in _part:
-                            _ck, _cv = _part.split("=", 1)
-                            if _ck.strip():
-                                _cookies[_ck.strip()] = _cv.strip()
-                    if _cookies:
-                        _auth = {"type": "cookie", "cookies": _cookies}
-
-        # 试抓预览：可试抓类型先预览 3 条，成功且表单未改才允许保存（防填错白忙）
-        _preview_enabled = not (_is_site_scoped or _is_onion)
-        _pv_fp = repr((
-            source_type, source_url.strip(), _preview_query,
-            _json_items.strip(), _json_title.strip(), _json_url_field.strip(),
-            _json_summary.strip(), _json_date.strip(), _json_token.strip(),
-            _css_item.strip(), _css_title.strip(), _css_link.strip(),
-            _css_summary.strip(), _css_date.strip(),
-        ))
-        if _preview_enabled:
-            if st.button(get_text("source_preview_btn"), key="bf_preview_source_btn"):
-                _pv_cfg = {
-                    "name": source_name.strip() or "preview",
-                    "url": source_url.strip(),
-                    "fetch_type": ("rss" if _is_rss else
-                                   ("json_api" if _is_json_api else
-                                    ("css_list" if _is_css_list else "web_engine"))),
-                    "json_items": _json_items.strip(),
-                    "json_title": _json_title.strip(),
-                    "json_url": _json_url_field.strip(),
-                    "json_summary": _json_summary.strip(),
-                    "json_date": _json_date.strip(),
-                    "css_item": _css_item.strip(),
-                    "css_title": _css_title.strip(),
-                    "css_link": _css_link.strip(),
-                    "css_summary": _css_summary.strip(),
-                    "css_date": _css_date.strip(),
-                }
-                if _is_json_api and _json_token.strip():
-                    _pv_cfg["json_token"] = _json_token.strip()
-                _pv_res = _preview_user_source(_pv_cfg, _preview_query)
-                st.session_state["bf_src_preview"] = {**_pv_res, "fp": _pv_fp}
-            _saved_pv = st.session_state.get("bf_src_preview")
-            if isinstance(_saved_pv, dict) and _saved_pv.get("fp") == _pv_fp:
-                if _saved_pv.get("success"):
-                    _pv_items = _saved_pv.get("items") or []
-                    st.success(get_text("source_preview_ok").format(count=len(_pv_items)))
-                    for _idx, _it in enumerate(_pv_items, 1):
-                        st.markdown(
-                            f"{_idx}. **{html.escape(str(_it.get('title', '')))}**  \n"
-                            f"   {html.escape(str(_it.get('url', '')))}")
-                else:
-                    st.error(str(_saved_pv.get("message") or get_text("source_preview_failed")))
-
-        def _preview_passed() -> bool:
-            _pv = st.session_state.get("bf_src_preview")
-            return (isinstance(_pv, dict) and _pv.get("fp") == _pv_fp
-                    and bool(_pv.get("success")))
-
-        if st.button(get_text("add_source"), key="bf_add_source_btn"):
-            source_name, source_url = source_name.strip(), source_url.strip()
-            _purposes = []
-            if _p_search:
-                _purposes.append(PURPOSE_SEARCH)
-            if _p_brief:
-                _purposes.append(PURPOSE_BRIEFING)
-            if not source_name or not source_url:
-                st.warning(get_text("fill_fields"))
-            elif not _purposes:
-                st.warning(get_text("purpose_required"))
-            elif _p_brief and not source_category:
-                st.error(get_text("source_category_required"))
-            elif _is_site_scoped:
-                # 站内检索域名源：用户只填「显示名 + 域名」，后端与 Key 走全局搜索服务设置
-                from intelnexus.config.sources import normalize_site_domain, add_domain_source
-                _host = normalize_site_domain(source_url)
-                if not _host:
-                    st.error(get_text("source_domain_invalid"))
-                else:
-                    try:
-                        from intelnexus.core.security.url_guard import validate_external_url
-                        _url_ok, _url_reason = validate_external_url(f"https://{_host}")
-                    except Exception:
-                        _url_ok, _url_reason = True, ""
-                    if not _url_ok:
-                        st.error(get_text(f"sec_url_{_url_reason}"))
-                    elif add_domain_source(source_name, _host):
-                        _invalidate_source_caches()
-                        _flash_then_rerun(get_text("source_added"))
-                    else:
-                        st.error(get_text("source_domain_add_failed"))
-            elif _is_json_api:
-                # JSON 接口源：URL 模板（含 {query}）+ 字段路径，凭证走可选令牌
-                from intelnexus.config.sources import add_json_source
-                if "{query}" not in source_url:
-                    st.error(get_text("source_json_query_required"))
-                elif not _json_url_field.strip():
-                    st.error(get_text("source_json_invalid"))
-                else:
-                    try:
-                        from intelnexus.core.security.url_guard import validate_external_url
-                        _url_ok, _url_reason = validate_external_url(source_url)
-                    except Exception:
-                        _url_ok, _url_reason = True, ""
-                    if not _url_ok:
-                        st.error(get_text(f"sec_url_{_url_reason}"))
-                    elif not _preview_passed():
-                        st.error(get_text("source_preview_required"))
-                    elif add_json_source(
-                            source_name, source_url, items=_json_items,
-                            title=_json_title, url_field=_json_url_field,
-                            summary=_json_summary, date=_json_date,
-                            token=_json_token):
-                        _invalidate_source_caches()
-                        _flash_then_rerun(get_text("source_added"))
-                    else:
-                        st.error(get_text("source_json_add_failed"))
-            elif _is_css_list:
-                # 网页列表源：页面地址 + 列表项选择器（其余字段选择器可选）
-                from intelnexus.config.sources import add_css_source
-                if not _css_item.strip():
-                    st.error(get_text("source_css_invalid"))
-                else:
-                    try:
-                        from intelnexus.core.security.url_guard import validate_external_url
-                        _url_ok, _url_reason = validate_external_url(source_url)
-                    except Exception:
-                        _url_ok, _url_reason = True, ""
-                    if not _url_ok:
-                        st.error(get_text(f"sec_url_{_url_reason}"))
-                    elif not _preview_passed():
-                        st.error(get_text("source_preview_required"))
-                    elif add_css_source(
-                            source_name, source_url, item=_css_item,
-                            title=_css_title, link=_css_link,
-                            summary=_css_summary, date=_css_date):
-                        _invalidate_source_caches()
-                        _flash_then_rerun(get_text("source_added"))
-                    else:
-                        st.error(get_text("source_css_add_failed"))
-            else:
-                _ft = (
-                    "rss" if source_type == get_text("source_type_rss")
-                    else ("onion" if _is_onion else "web_engine")
-                )
-                _stype = "rss" if _ft == "rss" else "web"
-                if (_ft == "web_engine" and PURPOSE_SEARCH in _purposes
-                        and "{query}" not in source_url):
-                    # 勾选检索的网页模板必须带 {query}，否则检索时永远空结果
-                    st.error(get_text("source_query_required"))
-                else:
-                    # 入库前 URL 安全校验；校验器不可用时放行原流程（库层 add_source 内仍有兜底校验）
-                    try:
-                        from intelnexus.core.security.url_guard import validate_external_url
-                        _url_ok, _url_reason = validate_external_url(source_url)
-                    except Exception:
-                        _url_ok, _url_reason = True, ""
-                    if not _url_ok:
-                        st.error(get_text(f"sec_url_{_url_reason}"))
-                    elif _preview_enabled and not _preview_passed():
-                        st.error(get_text("source_preview_required"))
-                    elif add_source(_stype, source_name, source_url,
-                                    source_category or "custom", fetch_type=_ft,
-                                    purposes=_purposes, requires_proxy=_requires_proxy,
-                                    auth=_auth):
-                        _invalidate_source_caches()
-                        _flash_then_rerun(get_text("source_added"))
-                    else:
-                        st.error(get_text("source_add_failed"))
-
-    sources = get_all_sources()
-    # 保留段位信息：无 purposes 字段的旧数据按段位推断用途
-    _entries = []
-    for _bucket in ("subscription_sources", "custom_sources"):
-        for _s in sources.get(_bucket, []):
-            _entries.append((_s, source_purposes(_s, _bucket)))
-    all_sources_list = [s for s, _ in _entries]
-
-    # OPML 批量导入 RSS
-    with st.expander(get_text("import_opml")):
-        opml_file = st.file_uploader(get_text("opml_upload"), type=["opml", "xml"], key="bf_opml_uploader")
-        _cats_now = _watch_category_options()
-        if opml_file is not None and _cats_now:
-            opml_cat = st.selectbox(
-                get_text("source_category"),
-                list(_cats_now.keys()),
-                format_func=lambda x: _cats_now[x],
-                key="bf_opml_category"
-            )
-            if st.button(get_text("opml_import_btn"), key="bf_opml_import_btn"):
-                try:
-                    content = opml_file.getvalue().decode("utf-8", errors="replace")
-                except Exception:
-                    content = ""
-                from intelnexus.config.sources import import_sources_opml
-                r = import_sources_opml(content, opml_cat)
-                if r.get("invalid") == -1:
-                    st.error(get_text("opml_parse_failed"))
-                else:
-                    message = get_text("opml_import_result").format(
-                        ok=r["imported"], dup=r["duplicates"])
-                    if r["imported"]:
-                        _flash_then_rerun(message)
-                    st.success(message)
-        elif opml_file is not None and not _cats_now:
-            st.info(get_text("no_watch_categories"))
-
-    # 内置检索通道（代码注册）与自定义源并入同一张列表：用户视角的「数据源」就是
-    # 自己加的 + 系统自带的检索通道；拆成两处会出现「筛参与检索 0 行、侧边栏却 12 行」
-    builtin_rows = _builtin_channel_rows()
-    if builtin_rows or all_sources_list:
-        with st.expander(get_text("manage_sources")):
-            if builtin_rows:
-                st.caption(get_text("builtin_sources_hint"))
-            # 搜索过滤
-            _src_search = st.text_input(
-                get_text("search_placeholder"),
-                key="bf_src_search",
-                placeholder=get_text("search_placeholder"),
-                label_visibility="collapsed",
-            )
-            _src_query = _src_search.strip().lower()
-            _purpose_all, _purpose_inc, _purpose_exc = (
-                get_text("purpose_all"),
-                get_text("purpose_filter_search"),
-                get_text("purpose_filter_briefing"),
-            )
-            _purpose_filter = st.selectbox(
-                get_text("source_filter_purpose"),
-                [_purpose_all, _purpose_inc, _purpose_exc],
-                key="bf_src_purpose_filter",
-            )
-            _filtered_entries = []
-            for _s, _ps in _entries:
-                if _src_query and not (
-                    _src_query in _s.get("name", "").lower()
-                    or _src_query in _s.get("url", "").lower()
-                ):
-                    continue
-                if _purpose_filter == _purpose_inc and PURPOSE_SEARCH not in _ps:
-                    continue
-                if _purpose_filter == _purpose_exc and PURPOSE_BRIEFING not in _ps:
-                    continue
-                _filtered_entries.append((_s, _ps))
-            _filtered_src = [s for s, _ in _filtered_entries]
-
-            # 内置通道只参与「检索」用途：筛「用于简报」时不出现
-            _filtered_builtin = []
-            if _purpose_filter != _purpose_exc:
-                for _b in builtin_rows:
-                    if _src_query and not (
-                        _src_query in _b["name"].lower()
-                        or _src_query in str(_b.get("label", "")).lower()
-                        or _src_query in _builtin_cat_label(_b["category"]).lower()
-                    ):
-                        continue
-                    _filtered_builtin.append(_b)
-
-            # 搜索源健康点（一次读盘）：仅参与检索的源有健康统计，简报源无
-            try:
-                from intelnexus.core.search.health import get_health_map
-                from intelnexus.ui.health_view import (
-                    dot_class as _hv_dot_class, sample_count as _hv_sample_count,
-                )
-                _hn = [_b["name"] for _b in _filtered_builtin] + [
-                    _s.get("name", "") for _s, _ps in _filtered_entries
-                    if PURPOSE_SEARCH in _ps]
-                _health_map = get_health_map(_hn) if _hn else {}
-            except Exception:
-                _health_map, _hv_dot_class, _hv_sample_count = {}, None, None
-
-            # 批量测试
-            if st.button(get_text("batch_test"), key="bf_src_batch_test"):
-                st.session_state.bf_src_batch_running = True
-            if st.session_state.get("bf_src_batch_running"):
-                # 探测结论写入健康表（侧边栏/状态栏读盘），仅限注册表白名单：
-                # subscription_sources 未注册，写入会被侧边栏 purge_stale_entries 清除。
-                # 传参与侧边栏/其他调用点对齐，复用进程内注册表单例，避免重建第二个实例；
-                # 失败回退空集（不落盘，仅展示）
-                _probe_names = set()
-                try:
-                    from intelnexus.core.search.registry import get_registry
-                    from intelnexus.config.search_settings import get_news_api_key
-                    _probe_names = {s.name for s in get_registry(
-                        news_api_key=get_news_api_key()).all_sources()}
-                except Exception:
-                    pass
-                # st.rerun() 会丢弃本轮所有内联渲染：逐源结果先收集，经 session_state
-                # 持久化，由下方固定渲染点在重绘后重新展示（保留至下次批量测试覆盖）
-                _rows = []
-                try:
-                    with st.spinner(get_text("testing")):
-                        for _bs in _filtered_src:
-                            _ft = _bs.get("fetch_type", "web_engine")
-                            if _ft == "json_api":
-                                _br = test_source(_bs["url"], _ft, timeout=8, json_cfg=_bs)
-                            elif _ft == "css_list":
-                                _br = test_source(_bs["url"], _ft, timeout=8, css_cfg=_bs)
-                            else:
-                                _br = test_source(_bs["url"], _ft, timeout=8)
-                            _rows.append({
-                                "name": _bs.get("name", ""),
-                                "success": bool(_br.get("success")),
-                                "latency_ms": _br.get("latency_ms", "—"),
-                            })
-                            _bcls = "active" if _br["success"] else "error"
-                            _bstatus = get_text("source_ok") if _br["success"] else get_text("source_fail")
-                            st.markdown(
-                                f'<span class="status-dot {_bcls}"></span> '
-                                f'{html.escape(_bs["name"])} — {_bstatus} ({_br.get("latency_ms", "—")}ms)',
-                                unsafe_allow_html=True,
-                            )
-                            # 同步落盘：失败置 degraded（不剔除出搜索管线），成功恢复 healthy；
-                            # 写入失败绝不影响探测展示（全异常兜底）
-                            try:
-                                if _bs.get("name") in _probe_names:
-                                    from intelnexus.core.search.health import record_probe_result
-                                    record_probe_result(
-                                        _bs["name"],
-                                        bool(_br.get("success")),
-                                        float(_br.get("latency_ms") or 0),
-                                        error=None if _br.get("success") else _br.get("message"),
-                                    )
-                            except Exception:
-                                pass
-                            # 所有源（含仅简报）都落一条「上次测试」痕迹
-                            try:
-                                record_test_result(
-                                    _bs.get("id", ""), bool(_br.get("success")),
-                                    float(_br.get("latency_ms") or 0),
-                                    str(_br.get("message") or ""),
-                                )
-                            except Exception:
-                                pass
-                finally:
-                    # 中途异常也不残留旗标、不遗漏缓存失效；部分结果同样持久化。
-                    # 各步独立兜底，单步失败不影响其余清理（RerunException 会跳过后续语句，
-                    # 故旗标复位必须在 st.rerun() 之前）
-                    try:
-                        st.session_state["bf_src_batch_results"] = _rows
-                    except Exception:
-                        pass
-                    try:
-                        st.session_state.bf_src_batch_running = False
-                    except Exception:
-                        pass
-                    try:
-                        from intelnexus.ui.status_metrics import invalidate_status_metrics
-                        invalidate_status_metrics()
-                    except Exception:
-                        pass
-                # 刷新页面：侧边栏明细（读盘）与汇总/状态栏/首页（缓存）下次渲染全部拿到最新口径；
-                # 探测结果由下方固定渲染点重绘，不随 rerun 丢失
-                st.rerun()
-
-            # 批量测试结果固定渲染点：重绘上一轮探测结果（直到下次批量测试覆盖）
-            if st.session_state.get("bf_src_batch_results"):
-                for _row in st.session_state["bf_src_batch_results"]:
-                    _bcls = "active" if _row.get("success") else "error"
-                    _bstatus = get_text("source_ok") if _row.get("success") else get_text("source_fail")
-                    st.markdown(
-                        f'<span class="status-dot {_bcls}"></span> '
-                        f'{html.escape(str(_row.get("name", "")))} — {_bstatus} ({_row.get("latency_ms", "—")}ms)',
-                        unsafe_allow_html=True,
-                    )
-
-            if builtin_rows and not _entries:
-                st.markdown(
-                    f"<p class='bf-hint'>{get_text('no_custom_sources')}</p>",
-                    unsafe_allow_html=True,
-                )
-
-            # ---- 内置检索通道行（只读 + 行内启停，开关与侧边栏「源开关」同源）----
-            for _b in _filtered_builtin:
-                _bname = _b["name"]
-                _b_info, _b_toggle, _b_actions = st.columns([3, 1, 3])
-                with _b_info:
-                    _bdot = ""
-                    if _hv_dot_class is not None:
-                        _bhe = _health_map.get(_bname)
-                        if _bhe is not None and (
-                                _hv_sample_count(_bhe) > 0
-                                or getattr(_bhe, "last_attempt", None)):
-                            _bdot = f'<span class="status-dot {_hv_dot_class(_bhe)}"></span> '
-                    _b_label = html.escape(str(_b.get("label") or _bname))
-                    st.markdown(
-                        f'{_bdot}**{_b_label}**　'
-                        f'`{get_text("purpose_badge_builtin")}`　'
-                        f'`{get_text("purpose_badge_search")}`',
-                        unsafe_allow_html=True,
-                    )
-                    _b_note = (f'{_builtin_cat_label(_b["category"])} · '
-                               f'{get_text("builtin_row_note")}')
-                    if (_b.get("requires_provider")
-                            and not _b.get("requires_ready", True)):
-                        _b_note += f' · ⚠ {get_text("builtin_row_needs_site_search")}'
-                    st.caption(_b_note)
-                with _b_toggle:
-                    if _b["toggle_key"]:
-                        _b_on = st.toggle(
-                            get_text("enabled_label"), value=_b["enabled"],
-                            key=f"bf_btoggle_{_bname}",
-                            label_visibility="collapsed",
-                        )
-                        if _b_on != _b["enabled"]:
-                            try:
-                                from intelnexus.config.search_settings import (
-                                    set_source_toggle)
-                                set_source_toggle(_b["toggle_key"], _b_on)
-                            except Exception as e:
-                                logger.warning(
-                                    f"内置通道开关保存失败 {_b['toggle_key']}: {e}")
-                            _invalidate_source_caches()
-                            st.rerun()
-                    else:
-                        st.caption(get_text("builtin_row_always_on"))
-                with _b_actions:
-                    st.caption(get_text("builtin_row_readonly"))
-
-            for source, _ps in _filtered_entries:
-                col_info, col_toggle, col_actions = st.columns([3, 1, 3])
-                with col_info:
-                    _dot = ""
-                    if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
-                        _he = _health_map.get(source.get("name", ""))
-                        if _he is not None and (
-                                _hv_sample_count(_he) > 0
-                                or getattr(_he, "last_attempt", None)):
-                            _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
-                    st.markdown(
-                        f'{_dot}**{html.escape(str(source["name"]))}**　`{_purpose_badge(_ps)}`',
-                        unsafe_allow_html=True,
-                    )
-                    _ft_now = source.get("fetch_type", "web_engine")
-                    _type_label = {
-                        "rss": "RSS",
-                        "onion": get_text("source_type_onion"),
-                        "json_api": get_text("source_type_json_api"),
-                        "css_list": get_text("source_type_css_list"),
-                        "site_scoped": get_text("source_type_site_scoped"),
-                    }.get(_ft_now, get_text("source_type_web"))
-                    _cat_label = categories.get(source.get("category", ""), source.get("category", "—"))
-                    st.caption(f"[{_type_label}] {_cat_label} · {source['url'][:60]}...")
-                    st.caption(_last_test_text(source))
-                with col_toggle:
-                    enabled = st.toggle(get_text("enabled_label"), value=source.get("enabled", True), key=f"bf_toggle_{source['id']}", label_visibility="collapsed")
-                    if enabled != source.get("enabled", True):
-                        toggle_source(source['id'], enabled)
-                        _invalidate_source_caches()
-                        st.rerun()
-                _test_result = None
-                with col_actions:
-                    act_cols = st.columns(3)
-                    with act_cols[0]:
-                        if st.button(get_text("test_source_btn"), key=f"bf_test_{source['id']}",
-                                     help=get_text("test_source_help")):
-                            fetch_type = source.get("fetch_type", "web_engine")
-                            if fetch_type == "json_api":
-                                _test_result = test_source(
-                                    source['url'], fetch_type, json_cfg=source)
-                            elif fetch_type == "css_list":
-                                _test_result = test_source(
-                                    source['url'], fetch_type, css_cfg=source)
-                            else:
-                                _test_result = test_source(source['url'], fetch_type)
-                            try:
-                                record_test_result(
-                                    source['id'], bool(_test_result.get("success")),
-                                    float(_test_result.get("latency_ms") or 0),
-                                    str(_test_result.get("message") or ""),
-                                )
-                            except Exception:
-                                pass
-                            if fetch_type == "site_scoped":
-                                # 域名源的测试就是站内检索自检：同步写入源健康表
-                                try:
-                                    from intelnexus.core.search.health import record_probe_result
-                                    record_probe_result(
-                                        source.get("name", ""),
-                                        bool(_test_result.get("success")),
-                                        float(_test_result.get("latency_ms") or 0),
-                                        error=None if _test_result.get("success")
-                                        else _test_result.get("message"),
-                                    )
-                                    from intelnexus.ui.status_metrics import invalidate_status_metrics
-                                    invalidate_status_metrics()
-                                except Exception:
-                                    pass
-                    with act_cols[1]:
-                        if st.button(get_text("edit"), key=f"bf_edit_{source['id']}",
-                                     help=get_text("edit_source_help")):
-                            st.session_state[f"editing_source_{source['id']}"] = True
-                            st.rerun()
-                    with act_cols[2]:
-                        if _delete_with_confirm(f"src_{source['id']}"):
-                            if remove_source(source['id']):
-                                _invalidate_source_caches()
-                                st.rerun()
-
-                # 测试结果占满整行：原先在 3/7 列里再切 1/3（约 130px）的按钮格里，
-                # 长消息会被折成竖条
-                if _test_result is not None:
-                    _tmsg = str(_test_result.get("message") or "")
-                    if _test_result.get("success"):
-                        st.success(_tmsg)
-                    else:
-                        st.error(_tmsg)
-
-                # 编辑表单
-                if st.session_state.get(f"editing_source_{source['id']}"):
-                    with st.container():
-                        st.caption(get_text("edit_label"))
-                        edit_name = st.text_input(get_text("name_label"), value=source['name'], key=f"bf_edit_name_{source['id']}")
-                        _edit_scoped = source.get("fetch_type") == "site_scoped"
-                        _edit_json = source.get("fetch_type") == "json_api"
-                        _edit_css = source.get("fetch_type") == "css_list"
-                        _je_items = _je_title = _je_url_field = ""
-                        _je_summary = _je_date = _je_token = ""
-                        _ce_item = _ce_title = _ce_link = _ce_summary = _ce_date = ""
-                        if _edit_scoped:
-                            edit_url = st.text_input(
-                                get_text("source_domain"),
-                                value=source.get("site_domain") or source['url'],
-                                key=f"bf_edit_url_{source['id']}")
-                            edit_search, edit_brief = True, False
-                            st.caption(get_text("source_site_scoped_purpose_note"))
-                        elif _edit_json:
-                            edit_url = st.text_input(
-                                get_text("source_json_url_template"),
-                                value=source['url'],
-                                key=f"bf_edit_url_{source['id']}")
-                            st.caption(get_text("source_json_path_hint"))
-                            _je_items = st.text_input(
-                                get_text("source_json_items"),
-                                value=source.get("json_items", ""),
-                                key=f"bf_edit_json_items_{source['id']}",
-                                placeholder=get_text("source_json_items_ph"))
-                            _je_c1, _je_c2 = st.columns(2)
-                            with _je_c1:
-                                _je_title = st.text_input(
-                                    get_text("source_json_title"),
-                                    value=source.get("json_title", "title"),
-                                    key=f"bf_edit_json_title_{source['id']}")
-                                _je_summary = st.text_input(
-                                    get_text("source_json_summary"),
-                                    value=source.get("json_summary", ""),
-                                    key=f"bf_edit_json_summary_{source['id']}",
-                                    placeholder="summary")
-                            with _je_c2:
-                                _je_url_field = st.text_input(
-                                    get_text("source_json_url_field"),
-                                    value=source.get("json_url", "url"),
-                                    key=f"bf_edit_json_url_{source['id']}")
-                                _je_date = st.text_input(
-                                    get_text("source_json_date"),
-                                    value=source.get("json_date", ""),
-                                    key=f"bf_edit_json_date_{source['id']}",
-                                    placeholder="published_at")
-                            _je_token = st.text_input(
-                                get_text("source_json_token"), value="",
-                                type="password",
-                                key=f"bf_edit_json_token_{source['id']}",
-                                placeholder=get_text("source_json_token_keep"))
-                            edit_search, edit_brief = True, False
-                            st.caption(get_text("source_json_purpose_note"))
-                        elif _edit_css:
-                            edit_url = st.text_input(
-                                get_text("source_css_url_label"),
-                                value=source['url'],
-                                key=f"bf_edit_url_{source['id']}")
-                            st.caption(get_text("source_css_hint"))
-                            _ce_item = st.text_input(
-                                get_text("source_css_item"),
-                                value=source.get("css_item", ""),
-                                key=f"bf_edit_css_item_{source['id']}",
-                                placeholder=get_text("source_css_item_ph"))
-                            _ce_c1, _ce_c2 = st.columns(2)
-                            with _ce_c1:
-                                _ce_title = st.text_input(
-                                    get_text("source_css_title"),
-                                    value=source.get("css_title", ""),
-                                    key=f"bf_edit_css_title_{source['id']}")
-                                _ce_summary = st.text_input(
-                                    get_text("source_css_summary"),
-                                    value=source.get("css_summary", ""),
-                                    key=f"bf_edit_css_summary_{source['id']}")
-                            with _ce_c2:
-                                _ce_link = st.text_input(
-                                    get_text("source_css_link"),
-                                    value=source.get("css_link", ""),
-                                    key=f"bf_edit_css_link_{source['id']}")
-                                _ce_date = st.text_input(
-                                    get_text("source_css_date"),
-                                    value=source.get("css_date", ""),
-                                    key=f"bf_edit_css_date_{source['id']}")
-                            edit_search, edit_brief = True, False
-                            st.caption(get_text("source_css_purpose_note"))
-                        else:
-                            edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
-                            _ec1, _ec2 = st.columns(2)
-                            with _ec1:
-                                edit_search = st.checkbox(
-                                    get_text("purpose_search"),
-                                    value=PURPOSE_SEARCH in _ps,
-                                    key=f"bf_edit_search_{source['id']}")
-                            with _ec2:
-                                edit_brief = st.checkbox(
-                                    get_text("purpose_briefing"),
-                                    value=PURPOSE_BRIEFING in _ps,
-                                    key=f"bf_edit_brief_{source['id']}")
-                        # 关注点随「用于简报订阅」显隐：纯检索源不显示、保存时不改归属
-                        # （此前无论用途都显示且保存时无条件写入，给纯检索源改个名字
-                        # 会被静默改成第一个关注点）；勾了简报则必选（预填原归属）
-                        _cat_ids = list(categories.keys())
-                        edit_cat = source.get("category", "")
-                        if edit_brief and _cat_ids:
-                            edit_cat = st.selectbox(
-                                get_text("source_category"),
-                                _cat_ids,
-                                index=(_cat_ids.index(source.get("category"))
-                                       if source.get("category") in _cat_ids else None),
-                                placeholder=get_text("source_category_placeholder"),
-                                format_func=lambda x: categories[x],
-                                key=f"bf_edit_cat_{source['id']}"
-                            )
-                        ecol1, ecol2 = st.columns(2)
-                        _save_err = None
-                        with ecol1:
-                            if st.button(get_text("save"), key=f"bf_save_{source['id']}"):
-                                # 先归一化再判空：只输入空格的名称/URL 不是有效输入
-                                name, url = edit_name.strip(), edit_url.strip()
-                                _new_purposes = []
-                                if edit_search:
-                                    _new_purposes.append(PURPOSE_SEARCH)
-                                if edit_brief:
-                                    _new_purposes.append(PURPOSE_BRIEFING)
-                                if not name or not url:
-                                    _save_err = ("warning", get_text("fill_fields"))
-                                elif not _new_purposes:
-                                    _save_err = ("warning", get_text("purpose_required"))
-                                elif edit_brief and not edit_cat:
-                                    _save_err = ("error", get_text("source_category_required"))
-                                elif (source.get("fetch_type") == "web_engine"
-                                      and PURPOSE_SEARCH in _new_purposes
-                                      and "{query}" not in url):
-                                    _save_err = ("error", get_text("source_query_required"))
-                                elif _edit_json and "{query}" not in url:
-                                    _save_err = ("error", get_text("source_json_query_required"))
-                                elif _edit_json and not _je_url_field.strip():
-                                    _save_err = ("error", get_text("source_json_invalid"))
-                                elif _edit_css and not _ce_item.strip():
-                                    _save_err = ("error", get_text("source_css_invalid"))
-                                elif _edit_scoped:
-                                    # 站内检索域名源：域名归一 + 用途固定为检索
-                                    from intelnexus.config.sources import normalize_site_domain
-                                    _dom = normalize_site_domain(url)
-                                    if not _dom:
-                                        _save_err = ("error", get_text("source_domain_invalid"))
-                                    elif update_source(source['id'], {
-                                            "name": name, "url": f"https://{_dom}",
-                                            "site_domain": _dom, "category": "custom",
-                                            "purposes": [PURPOSE_SEARCH]}):
-                                        _invalidate_source_caches()
-                                        st.session_state[f"editing_source_{source['id']}"] = False
-                                        st.rerun()
-                                    else:
-                                        _save_err = ("error", get_text("source_domain_add_failed"))
-                                elif _edit_json:
-                                    # JSON 接口源：字段映射随编辑更新；令牌留空保持现有
-                                    _jupd = {
-                                        "name": name, "url": url,
-                                        "category": "custom",
-                                        "purposes": [PURPOSE_SEARCH],
-                                        "json_items": _je_items.strip(),
-                                        "json_title": _je_title.strip() or "title",
-                                        "json_url": _je_url_field.strip() or "url",
-                                        "json_summary": _je_summary.strip(),
-                                        "json_date": _je_date.strip(),
-                                    }
-                                    if _je_token.strip():
-                                        _jupd["json_token"] = _je_token.strip()
-                                    if update_source(source['id'], _jupd):
-                                        _invalidate_source_caches()
-                                        st.session_state[f"editing_source_{source['id']}"] = False
-                                        st.rerun()
-                                    else:
-                                        _save_err = ("error", get_text("source_json_add_failed"))
-                                elif _edit_css:
-                                    # 网页列表源：选择器随编辑更新，用途固定为检索
-                                    _cupd = {
-                                        "name": name, "url": url,
-                                        "category": "custom",
-                                        "purposes": [PURPOSE_SEARCH],
-                                        "css_item": _ce_item.strip(),
-                                        "css_title": _ce_title.strip(),
-                                        "css_link": _ce_link.strip(),
-                                        "css_summary": _ce_summary.strip(),
-                                        "css_date": _ce_date.strip(),
-                                    }
-                                    if update_source(source['id'], _cupd):
-                                        _invalidate_source_caches()
-                                        st.session_state[f"editing_source_{source['id']}"] = False
-                                        st.rerun()
-                                    else:
-                                        _save_err = ("error", get_text("source_css_add_failed"))
-                                # url 变更经库层安全校验；被拒时给出可见提示且不关闭编辑表单
-                                elif update_source(source['id'], {
-                                        "name": name, "url": url,
-                                        "category": edit_cat if edit_brief else "custom",
-                                        "purposes": list(_new_purposes)}):
-                                    _invalidate_source_caches()
-                                    st.session_state[f"editing_source_{source['id']}"] = False
-                                    st.rerun()
-                                else:
-                                    _save_err = ("error", get_text("sec_url_rejected"))
-                        with ecol2:
-                            if st.button(get_text("cancel"), key=f"bf_cancel_{source['id']}"):
-                                st.session_state[f"editing_source_{source['id']}"] = False
-                                st.rerun()
-                        # 校验提示占满表单宽度：原先在 1/2 宽的按钮列里会折成竖条
-                        if _save_err:
-                            getattr(st, _save_err[0])(_save_err[1])
-    else:
+    if not records:
         st.markdown(
             f"<p class='bf-hint'>{get_text('no_sources')} —— {get_text('welcome_step_sources_desc')}</p>",
-            unsafe_allow_html=True
+            unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+        if st.session_state.get("bf_show_add_dialog"):
+            _show_add_dialog()
+        return
+
+    # ---- 工具栏：搜索 + 来源 / 用途 / 状态筛选 + 排序 ----
+    if _preset_records:
+        st.caption(get_text("builtin_sources_hint"))
+    _tcols = st.columns([2.2, 1.0, 1.2, 1.0, 1.2])
+    _src_search = _tcols[0].text_input(
+        get_text("search_placeholder"),
+        key="bf_src_search",
+        placeholder=get_text("search_placeholder"),
+        label_visibility="collapsed",
+    )
+    _src_query = _src_search.strip().lower()
+    _origin_filter = _tcols[1].selectbox(
+        get_text("source_filter_origin"),
+        ["all", "user", "preset"],
+        format_func=lambda x: get_text({
+            "all": "source_origin_all",
+            "user": "source_origin_filter_user",
+            "preset": "source_origin_filter_preset",
+        }.get(x, "source_origin_all")),
+        key="bf_src_origin_filter",
+        label_visibility="collapsed",
+    )
+    _purpose_all, _purpose_inc, _purpose_exc = (
+        get_text("purpose_all"),
+        get_text("purpose_filter_search"),
+        get_text("purpose_filter_briefing"),
+    )
+    _purpose_filter = _tcols[2].selectbox(
+        get_text("source_filter_purpose"),
+        [_purpose_all, _purpose_inc, _purpose_exc],
+        key="bf_src_purpose_filter",
+        label_visibility="collapsed",
+    )
+    _status_filter = _tcols[3].selectbox(
+        get_text("source_filter_status"),
+        ["all", "enabled", "disabled", "abnormal"],
+        format_func=lambda x: get_text({
+            "all": "source_status_all",
+            "enabled": "source_status_enabled",
+            "disabled": "source_status_disabled",
+            "abnormal": "source_status_abnormal",
+        }.get(x, "source_status_all")),
+        key="bf_src_status_filter",
+        label_visibility="collapsed",
+    )
+    _sort_key = _tcols[4].selectbox(
+        get_text("source_sort"),
+        ["default", "name", "last_test", "health"],
+        format_func=lambda x: get_text({
+            "default": "source_sort_default",
+            "name": "source_sort_name",
+            "last_test": "source_sort_last_test",
+            "health": "source_sort_health",
+        }.get(x, "source_sort_default")),
+        key="bf_src_sort",
+        label_visibility="collapsed",
+    )
+
+    # 预置区默认折叠（有自建源时），且折叠时不渲染任何预置行
+    _override = st.session_state.get("bf_src_show_presets")
+    if _override is None:
+        _show_presets = (len(_user_records) == 0)
+    else:
+        _show_presets = bool(_override)
+    _hide_presets_by_purpose = (_purpose_filter == _purpose_exc)
+    if _origin_filter == "preset":
+        _show_presets = True
+    if _hide_presets_by_purpose or _origin_filter == "user":
+        _show_presets = False
+
+    def _matches(rec) -> bool:
+        if not _src_query:
+            return True
+        hay = [str(rec.get("name", "")), str(rec.get("url", "")),
+               _builtin_cat_label(str(rec.get("category") or ""))]
+        if rec.get("origin") == "preset":
+            _ad = _adapter_of(rec)
+            if _ad is not None:
+                hay.append(_ad.label.resolve(_lang))
+                hay.append(str(_ad.type))
+        return any(_src_query in h.lower() for h in hay)
+
+    def _status_ok(rec) -> bool:
+        if _status_filter == "enabled":
+            return bool(rec.get("enabled", True))
+        if _status_filter == "disabled":
+            return not bool(rec.get("enabled", True))
+        if _status_filter == "abnormal":
+            return _source_is_abnormal(rec, _health_map)
+        return True
+
+    def _sort_pairs(pairs):
+        if _sort_key == "name":
+            return sorted(pairs, key=lambda p: str(p[0].get("name", "")).lower())
+        if _sort_key == "last_test":
+            def _ts(p):
+                lt = p[0].get("last_test")
+                return str(lt.get("ts") or "") if isinstance(lt, dict) else ""
+            return sorted(pairs, key=_ts, reverse=True)
+        if _sort_key == "health":
+            return sorted(pairs, key=lambda p: (
+                0 if _source_is_abnormal(p[0], _health_map) else 1,
+                str(p[0].get("name", "")).lower()))
+        return pairs
+
+    _filtered_user = []
+    if _origin_filter != "preset":
+        for _r in _user_records:
+            if not _matches(_r) or not _status_ok(_r):
+                continue
+            _ps = source_purposes(_r)
+            if _purpose_filter == _purpose_inc and PURPOSE_SEARCH not in _ps:
+                continue
+            if _purpose_filter == _purpose_exc and PURPOSE_BRIEFING not in _ps:
+                continue
+            _filtered_user.append((_r, _ps))
+    _filtered_user = _sort_pairs(_filtered_user)
+
+    # 预置源只参与检索：筛「简报订阅」时不展示；折叠时行不渲染，但批量测试目标仍包含它们
+    if _origin_filter == "user" or _hide_presets_by_purpose:
+        _preset_filtered_all = []
+    else:
+        _preset_filtered_all = [
+            _r for _r in _preset_records
+            if _matches(_r) and _status_ok(_r)]
+    _preset_filtered_all = _sort_pairs([(_r, [PURPOSE_SEARCH]) for _r in _preset_filtered_all])
+    _preset_filtered_all = [p[0] for p in _preset_filtered_all]
+
+    # ---- 批量选择与批量操作（仅当前筛选出的自建/预置行）----
+    _sel_ids = [r.get("id", "") for r in records
+                if st.session_state.get(f"bf_sel_{r.get('id', '')}")]
+    if _sel_ids:
+        st.caption(get_text("source_bulk_selected").format(n=len(_sel_ids)))
+        _bc = st.columns([1, 1, 1, 3])
+        if _bc[0].button(get_text("source_bulk_enable"), key="bf_bulk_enable"):
+            _changed = 0
+            for _sid in _sel_ids:
+                if toggle_source(_sid, True):
+                    _changed += 1
+            _invalidate_source_caches()
+            st.session_state["bf_pending_toggle_clear"] = list(_sel_ids)
+            st.session_state.pop("bf_bulk_del_confirm", None)
+            _flash_then_rerun(get_text("source_bulk_updated").format(n=_changed))
+        if _bc[1].button(get_text("source_bulk_disable"), key="bf_bulk_disable"):
+            _changed = 0
+            for _sid in _sel_ids:
+                if toggle_source(_sid, False):
+                    _changed += 1
+            _invalidate_source_caches()
+            st.session_state["bf_pending_toggle_clear"] = list(_sel_ids)
+            st.session_state.pop("bf_bulk_del_confirm", None)
+            _flash_then_rerun(get_text("source_bulk_updated").format(n=_changed))
+        if not st.session_state.get("bf_bulk_del_confirm"):
+            if _bc[2].button(get_text("source_bulk_delete"), key="bf_bulk_delete"):
+                st.session_state["bf_bulk_del_confirm"] = True
+                st.rerun()
+        else:
+            st.warning(get_text("source_bulk_confirm").format(n=len(_sel_ids)))
+            _dc = st.columns([1, 1, 3])
+            if _dc[0].button(get_text("confirm_delete"), key="bf_bulk_del_yes",
+                             type="primary"):
+                _removed = 0
+                for _sid in _sel_ids:
+                    if remove_source(_sid):
+                        _removed += 1
+                _invalidate_source_caches()
+                st.session_state.pop("bf_bulk_del_confirm", None)
+                _flash_then_rerun(get_text("source_bulk_deleted").format(n=_removed))
+            if _dc[1].button(get_text("cancel"), key="bf_bulk_del_no"):
+                st.session_state.pop("bf_bulk_del_confirm", None)
+                st.rerun()
+
+    # ---- 筛选变更 → 页号回 1；分页切片 ----
+    _filter_sig = (_src_query, _origin_filter, _purpose_filter,
+                   _status_filter, _sort_key, bool(_show_presets))
+    if st.session_state.get("bf_src_filter_sig") != _filter_sig:
+        st.session_state["bf_src_filter_sig"] = _filter_sig
+        st.session_state["bf_src_page"] = 1
+    try:
+        _page = int(st.session_state.get("bf_src_page") or 1)
+    except (TypeError, ValueError):
+        _page = 1
+
+    _display_rows = [
+        ("user", _r, _ps, False) for _r, _ps in _filtered_user
+    ] + [
+        ("preset", _r, [PURPOSE_SEARCH], True) for _r in _preset_filtered_all
+    ] if _show_presets else [
+        ("user", _r, _ps, False) for _r, _ps in _filtered_user
+    ]
+    _total_rows = len(_display_rows)
+    _pages = max(1, (_total_rows + _SRC_PAGE_SIZE - 1) // _SRC_PAGE_SIZE)
+    _page = min(max(1, _page), _pages)
+    st.session_state["bf_src_page"] = _page
+    _start_i = (_page - 1) * _SRC_PAGE_SIZE
+    _page_rows = _display_rows[_start_i:_start_i + _SRC_PAGE_SIZE]
+
+    # 批量测试（当前筛选出的全部行；折叠的预置也测试，与旧行为一致）
+    _batch_btn_col, _batch_opt_col = st.columns([1.2, 2.2])
+    _batch_clicked = _batch_btn_col.button(get_text("batch_test"), key="bf_src_batch_test")
+    _only_abnormal = _batch_opt_col.checkbox(
+        get_text("source_test_only_abnormal"), value=False,
+        key="bf_src_test_only_abnormal")
+    if _batch_clicked:
+        st.session_state.bf_src_batch_running = True
+    if st.session_state.get("bf_src_batch_running"):
+        _probe_names = set()
+        try:
+            from intelnexus.core.search.registry import get_registry
+            from intelnexus.config.search_settings import get_news_api_key
+            _probe_names = {s.name for s in get_registry(
+                news_api_key=get_news_api_key()).all_sources()}
+        except Exception:
+            pass
+        _rows = []
+        _batch_targets = [r for r, _ in _filtered_user] + list(_preset_filtered_all)
+        if _only_abnormal:
+            _batch_targets = [r for r in _batch_targets
+                              if _source_is_abnormal(r, _health_map)]
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        _total_t = len(_batch_targets)
+        _results_by_id = {}
+        try:
+            with st.spinner(get_text("testing")):
+                _prog = st.progress(0.0, text=get_text("source_batch_testing").format(
+                    done=0, total=_total_t)) if _total_t else None
+                if _total_t:
+                    with ThreadPoolExecutor(max_workers=min(4, _total_t)) as _pool:
+                        _futs = {_pool.submit(test_source_record, rec, 8): rec
+                                 for rec in _batch_targets}
+                        _done = 0
+                        for _fut in as_completed(_futs):
+                            _rec = _futs[_fut]
+                            try:
+                                _results_by_id[_rec.get("id", "")] = _fut.result()
+                            except Exception as _e:
+                                _results_by_id[_rec.get("id", "")] = {
+                                    "success": False, "latency_ms": 0,
+                                    "message": str(_e)}
+                            _done += 1
+                            if _prog is not None:
+                                _prog.progress(_done / _total_t,
+                                               text=get_text("source_batch_testing").format(
+                                                   done=_done, total=_total_t))
+                for _bs in _batch_targets:
+                    _br = _results_by_id.get(_bs.get("id", ""), {})
+                    _rows.append({
+                        "name": _bs.get("name", ""),
+                        "success": bool(_br.get("success")),
+                        "latency_ms": _br.get("latency_ms", "—"),
+                    })
+                    try:
+                        if _bs.get("name") in _probe_names:
+                            from intelnexus.core.search.health import record_probe_result
+                            record_probe_result(
+                                _bs["name"],
+                                bool(_br.get("success")),
+                                float(_br.get("latency_ms") or 0),
+                                error=None if _br.get("success") else _br.get("message"),
+                            )
+                    except Exception:
+                        pass
+                    try:
+                        record_test_result(
+                            _bs.get("id", ""), bool(_br.get("success")),
+                            float(_br.get("latency_ms") or 0),
+                            str(_br.get("message") or ""),
+                        )
+                    except Exception:
+                        pass
+        finally:
+            try:
+                st.session_state["bf_src_batch_results"] = _rows
+            except Exception:
+                pass
+            try:
+                st.session_state.bf_src_batch_running = False
+            except Exception:
+                pass
+            try:
+                from intelnexus.ui.status_metrics import invalidate_status_metrics
+                invalidate_status_metrics()
+            except Exception:
+                pass
+        st.rerun()
+
+    # 批量测试结果固定渲染点（重绘上一轮探测结果，直到下次批量测试覆盖）
+    if st.session_state.get("bf_src_batch_results"):
+        for _row in st.session_state["bf_src_batch_results"]:
+            _bcls = "active" if _row.get("success") else "error"
+            _bstatus = get_text("source_ok") if _row.get("success") else get_text("source_fail")
+            st.markdown(
+                f'<span class="status-dot {_bcls}"></span> '
+                f'{html.escape(str(_row.get("name", "")))} — {_bstatus} ({_row.get("latency_ms", "—")}ms)',
+                unsafe_allow_html=True,
+            )
+
+    if _preset_records and not _user_records:
+        st.markdown(
+            f"<p class='bf-hint'>{get_text('no_custom_sources')}</p>",
+            unsafe_allow_html=True,
         )
+    if _hide_presets_by_purpose and _preset_records:
+        st.caption(get_text("builtin_excluded_from_briefing_filter"))
+
+    def _display_name(rec) -> str:
+        nm = str(rec.get("name") or "")
+        if rec.get("origin") == "preset":
+            _ad = _adapter_of(rec)
+            if _ad is not None and nm == _ad.preset_name:
+                return html.escape(_ad.label.resolve(_lang))
+        return html.escape(nm)
+
+    # 两节共用同一套行渲染：自建源在前（我的数据源），预置源在后（系统内置通道）
+    _last_section = None
+    for _sec_key, source, _ps, _is_preset in _page_rows:
+        _sid = source.get("id", "")
+        if _sec_key != _last_section:
+            _last_section = _sec_key
+            if _sec_key == "user":
+                st.markdown(f"**{get_text('my_sources_section_title')}（{len(_filtered_user)}）**")
+            else:
+                st.markdown(f"**{get_text('builtin_section_title')}（{len(_preset_filtered_all)}）**")
+        if _is_preset:
+            _ad = _adapter_of(source)
+            _type_txt = _ad.label.resolve(_lang) if _ad else str(source.get("type") or "")
+            _cat_txt = _builtin_cat_label(str(source.get("category") or ""))
+            _sub = f"[{_type_txt}] {_cat_txt}"
+            if (_ad is not None and getattr(_ad, "requires_provider", "")
+                    and not _provider_ready(_ad.requires_provider)):
+                _sub += f" · ⚠ {get_text('builtin_row_needs_site_search')}"
+            _url_txt = ""
+        else:
+            _ft_now = source.get("fetch_type") or source.get("type") or "web_engine"
+            _type_label = {
+                "rss": "RSS",
+                "onion": get_text("source_type_onion"),
+                "json_api": get_text("source_type_json_api"),
+                "css_list": get_text("source_type_css_list"),
+                "site_scoped": get_text("source_type_site_scoped"),
+            }.get(_ft_now, get_text("source_type_web"))
+            _cat_label = categories.get(
+                source.get("category", ""), source.get("category", "—"))
+            _sub = f"[{_type_label}] {_cat_label}"
+            _url_txt = f" · {str(source.get('url') or '')[:60]}..."
+        col_sel, col_info, col_toggle, col_actions = st.columns([0.35, 2.65, 0.8, 2.7])
+        with col_sel:
+            st.checkbox(get_text("source_select_label"),
+                        key=f"bf_sel_{_sid}", label_visibility="collapsed")
+        with col_info:
+            _dot = ""
+            if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
+                _he = _health_map.get(source.get("name", ""))
+                if _he is not None and (
+                        _hv_sample_count(_he) > 0
+                        or getattr(_he, "last_attempt", None)):
+                    _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
+            _origin_tag = (get_text("source_origin_preset") if _is_preset
+                           else get_text("source_origin_user"))
+            _badge = (get_text("purpose_badge_builtin_search") if _is_preset
+                      else _purpose_badge(_ps))
+            st.markdown(
+                f'{_dot}**{_display_name(source)}**　`{_origin_tag}`　`{_badge}`',
+                unsafe_allow_html=True,
+            )
+            st.caption(_sub + _url_txt)
+            st.caption(_last_test_text(source))
+        with col_toggle:
+            enabled = st.toggle(
+                get_text("enabled_label"), value=source.get("enabled", True),
+                key=f"bf_toggle_{_sid}", label_visibility="collapsed")
+            if enabled != source.get("enabled", True):
+                toggle_source(_sid, enabled)
+                _invalidate_source_caches()
+                st.rerun()
+        _test_result = None
+        with col_actions:
+            act_cols = st.columns(3)
+            with act_cols[0]:
+                if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
+                             help=get_text("test_source_help")):
+                    _test_result = test_source_record(source, timeout=8)
+                    try:
+                        record_test_result(
+                            _sid, bool(_test_result.get("success")),
+                            float(_test_result.get("latency_ms") or 0),
+                            str(_test_result.get("message") or ""),
+                        )
+                    except Exception:
+                        pass
+                    if PURPOSE_SEARCH in _ps:
+                        try:
+                            from intelnexus.core.search.health import record_probe_result
+                            record_probe_result(
+                                source.get("name", ""),
+                                bool(_test_result.get("success")),
+                                float(_test_result.get("latency_ms") or 0),
+                                error=None if _test_result.get("success")
+                                else _test_result.get("message"),
+                            )
+                            from intelnexus.ui.status_metrics import invalidate_status_metrics
+                            invalidate_status_metrics()
+                        except Exception:
+                            pass
+            with act_cols[1]:
+                if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
+                             help=get_text("edit_source_help")):
+                    st.session_state["bf_editing_source_id"] = _sid
+                    st.rerun()
+            with act_cols[2]:
+                if _delete_with_confirm(f"src_{_sid}"):
+                    if remove_source(_sid):
+                        _invalidate_source_caches()
+                        st.rerun()
+
+        if _test_result is not None:
+            _tmsg = str(_test_result.get("message") or "")
+            if _test_result.get("success"):
+                st.success(_tmsg)
+            else:
+                st.error(_tmsg)
+
+    if not _page_rows:
+        st.info(get_text("source_no_match"))
+
+    # 预置区折叠门控：折叠时不渲染行，仅保留一个展开按钮
+    if _preset_records and not _hide_presets_by_purpose and _origin_filter != "user":
+        if _show_presets and _override is not None:
+            st.button(get_text("source_presets_expanded").format(
+                count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
+                on_click=_set_presets_visible_cb, args=(False,))
+        elif not _show_presets:
+            st.button(get_text("source_presets_collapsed").format(
+                count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
+                on_click=_set_presets_visible_cb, args=(True,))
+
+    # ---- 分页器（>20 条才出现）----
+    if _total_rows > 0:
+        _page_text = get_text("source_page_info").format(
+            page=_page, pages=_pages, start=_start_i + 1,
+            end=min(_start_i + _SRC_PAGE_SIZE, _total_rows),
+            total=_total_rows)
+        if _pages > 1:
+            _pc = st.columns([1, 3, 1])
+            _pc[0].button(get_text("source_prev_page"), key="bf_src_prev_page",
+                          disabled=_page <= 1, on_click=_page_step_cb, args=(-1,))
+            with _pc[1]:
+                st.caption(_page_text)
+            _pc[2].button(get_text("source_next_page"), key="bf_src_next_page",
+                          disabled=_page >= _pages, on_click=_page_step_cb, args=(1,))
+        else:
+            st.caption(get_text("source_page_only").format(total=_total_rows))
+
+    st.markdown("---")
+    if st.button(get_text("restore_default_sources_btn"),
+                 key="bf_src_restore_presets"):
+        _restored = restore_presets()
+        _invalidate_source_caches()
+        if _restored:
+            _flash_then_rerun(
+                get_text("restore_default_sources_done").format(count=_restored))
+        else:
+            _flash_then_rerun(get_text("restore_default_sources_none"))
 
     st.markdown('</div>', unsafe_allow_html=True)
+
+    # ---- 弹窗：添加数据源 / 编辑数据源 ----
+    if st.session_state.get("bf_show_add_dialog"):
+        _show_add_dialog()
+    _editing_id = st.session_state.get("bf_editing_source_id")
+    if _editing_id:
+        _edit_rec = next((r for r in records if r.get("id") == _editing_id), None)
+        if _edit_rec is None:
+            st.session_state.pop("bf_editing_source_id", None)
+        else:
+            _show_edit_dialog(_edit_rec, categories, _lang)
+
+
 
 
 def _trigger_manual_push(subscriber_id: str) -> tuple:
@@ -2103,6 +2615,7 @@ def render_subscriptions_panel():
         for cat_id, cat_name in categories.items():
             if st.checkbox(cat_name, value=True, key=f"bf_cat_{cat_id}"):
                 selected_categories.append(cat_id)
+        st.caption(get_text("subs_category_filter_hint"))
 
         if st.button(get_text("add_subscriber_btn"), key="bf_add_sub_btn"):
             if not sub_name or not sub_email:
@@ -2394,21 +2907,9 @@ def render_watch_categories_panel():
 
     cats = get_all_categories()
 
-    try:
-        from intelnexus.briefing.config import BRIEFING_SECTIONS as _sections
-    except ImportError:
-        _sections = []
-
     with st.expander(get_text("add_watch_category")):
-        # 关注点 ID 由系统按名称自动生成（内部主键，界面不展示），用户只需填名称/板块/查询
+        # 关注点 ID 由系统按名称自动生成（内部主键，界面不展示），用户只需填名称/查询
         new_name = st.text_input(get_text("category_name"), key="bf_cat_new_name")
-        _section_options = [""] + list(_sections)
-        new_section = st.selectbox(
-            get_text("category_section"),
-            _section_options,
-            format_func=lambda s: s if s else get_text("category_section_none"),
-            key="bf_cat_new_section"
-        )
         new_queries = st.text_area(
             get_text("category_queries"),
             placeholder=get_text("category_queries_ph"),
@@ -2426,7 +2927,6 @@ def render_watch_categories_panel():
                     "name_en": name,
                     "description": "",
                     "icon": "info",
-                    "section": new_section,
                     "search_queries": queries,
                     "enabled": True,
                 }
@@ -2511,7 +3011,10 @@ def render_watch_categories_panel():
                                 if not name or not queries:
                                     _cat_err = get_text("fill_fields")
                                 else:
-                                    update_category(cid, {"name": name, "name_en": name, "search_queries": queries})
+                                    update_category(cid, {
+                                        "name": name, "name_en": name,
+                                        "search_queries": queries,
+                                    })
                                     st.session_state[f"editing_cat_{cid}"] = False
                                     st.rerun()
                         with ecol2:

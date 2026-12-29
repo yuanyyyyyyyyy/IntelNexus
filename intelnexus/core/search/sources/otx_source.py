@@ -31,11 +31,13 @@ class AlienVaultOTXSource(BaseSearchSource):
                  enabled: bool = True, requires_proxy: bool = False):
         super().__init__(name=name, category=category, enabled=enabled,
                          requires_proxy=requires_proxy)
+        # 调用时读取 .env（此时 config 已完成加载），数据源记录 config.api_key 可覆盖
+        self._api_key = os.getenv("OTX_API_KEY", "").strip()
 
     def search(self, query, max_results: int = 20) -> List[Dict]:
         try:
             # key 在调用时读取（此时 .env 已由 config 完成加载），便于测试注入
-            api_key = os.getenv("OTX_API_KEY", "").strip()
+            api_key = (getattr(self, "_api_key", "") or os.getenv("OTX_API_KEY", "")).strip()
             if not api_key:
                 self.last_error = (
                     "OTX 需要免费 API key：otx.alienvault.com 注册后写入 .env "

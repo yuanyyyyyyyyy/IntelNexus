@@ -30,6 +30,8 @@ class CISAKEVSource(BaseSearchSource):
                  enabled: bool = True, requires_proxy: bool = False):
         super().__init__(name=name, category=category, enabled=enabled,
                          requires_proxy=requires_proxy)
+        # 可按数据源记录 config.feed_url 覆写
+        self.kev_url = KEV_URL
         # 与 intelnexus.config.paths 同一锚点：仓库内 data/cache/（本地计算避免导入环）
         self._cache_path = os.path.abspath(os.path.join(
             os.path.dirname(__file__), "..", "..", "..", "..", "data", "cache", "cisa_kev.json"
@@ -122,7 +124,7 @@ class CISAKEVSource(BaseSearchSource):
             proxies = get_http_proxies()
             # 批次F3：统一出口层 explicit policy——显式代理权威（trust_env=False，
             # 不再可能被 env 压掉）；proxies 为 None 时等价直连。
-            resp = http_get(KEV_URL, policy="explicit", proxies=proxies, timeout=30)
+            resp = http_get(self.kev_url, policy="explicit", proxies=proxies, timeout=30)
             resp.raise_for_status()
             data = resp.json()
             vulns = data.get("vulnerabilities", [])

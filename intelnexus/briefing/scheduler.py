@@ -120,8 +120,21 @@ class AIBriefingScheduler:
         """为单个订阅者添加定时任务"""
         if not self.scheduler:
             return
-        
-        schedule = subscriber.get("schedule", {})
+
+        job_id = f"briefing_{subscriber['id']}"
+        schedule = subscriber.get("schedule", {}) or {}
+        # 停用者绝不能留任务：编辑表单关掉「启用」后热更新仍会走到这里，
+        # 原实现无条件 add_job，导致停用订阅者继续按 cron 推送（2026-12-28 审计）。
+        if not schedule.get("enabled", False):
+            try:
+                if self.scheduler.get_job(job_id):
+                    self.scheduler.remove_job(job_id)
+                    logger.info(f"Removed schedule for disabled subscriber "
+                                f"{subscriber.get('name', subscriber['id'])}")
+            except Exception as e:
+                logger.warning(f"Remove disabled subscriber job failed: {e}")
+            return
+
         time_str = schedule.get("time", "08:00")
         days = schedule.get("days", ["mon", "tue", "wed", "thu", "fri"])
         
@@ -136,8 +149,6 @@ class AIBriefingScheduler:
             "mon": "mon", "tue": "tue", "wed": "wed",
             "thu": "thu", "fri": "fri", "sat": "sat", "sun": "sun"
         }
-        
-        job_id = f"briefing_{subscriber['id']}"
         
         # 移除已存在的任务
         existing_job = self.scheduler.get_job(job_id)

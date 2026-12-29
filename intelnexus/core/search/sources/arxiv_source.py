@@ -37,6 +37,8 @@ class ArxivSource(BaseSearchSource):
                  enabled: bool = True, requires_proxy: bool = True):
         super().__init__(name=name, category=category, enabled=enabled,
                          requires_proxy=requires_proxy)
+        # 可按数据源记录 config.categories 覆写（keyword -> arXiv 分类）
+        self.categories = dict(ARXIV_CATEGORIES)
 
     def search(self, query, max_results: int = 20) -> List[Dict]:
         try:
@@ -107,7 +109,7 @@ class ArxivSource(BaseSearchSource):
     def _get_category(self, query: str) -> str:
         """根据查询关键词确定 arXiv 分类。"""
         query_lower = query.lower()
-        for keyword, cat in ARXIV_CATEGORIES.items():
+        for keyword, cat in self.categories.items():
             if keyword in query_lower:
                 return cat
         return "cs.AI"  # 默认 AI 分类

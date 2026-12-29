@@ -4,7 +4,7 @@ from intelnexus.core.search.sitesearch.bocha import BochaBackend
 
 PROVIDER = ProviderSpec(
     id="bocha",
-    label=LocalizedText("博查 Bocha（推荐 · 国内直连）", "Bocha (recommended, direct from China)"),
+    label=LocalizedText("博查 Bocha", "Bocha"),
     priority=10,
     fields=(
         CredField(
@@ -21,5 +21,11 @@ PROVIDER = ProviderSpec(
         "open.bochaai.com -> Dashboard -> API KEY management; reachable directly from China with no proxy, prepaid (HTTP 403 means insufficient balance)",
     ),
     note=LocalizedText("国内直连，按次计费", "Direct from China, pay per query"),
+    badge=LocalizedText("推荐 · 国内直连", "Recommended · direct from China"),
+    error_hints=(
+        ("quota", LocalizedText(
+            "博查 403 通常为余额不足或权限受限",
+            "Bocha HTTP 403 usually means insufficient balance or restricted permission")),
+    ),
     build=lambda cfg: BochaBackend(api_key=cfg.get("bocha_api_key", "")),
 )

@@ -22,11 +22,11 @@ Provider 选择：
 """
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.spec import (
-    CredField, ProviderSpec, discover_provider_specs,
+    AUTO_PROVIDER, CredField, ProviderSpec, cred_state, discover_provider_specs,
 )
 from intelnexus.core.search.sitesearch.base import (
     SiteSearchBackend, SiteSearchError, redact_secrets,
@@ -44,6 +44,7 @@ __all__ = [
     "PROVIDER_PRIORITY", "resolve_provider", "available_providers",
     "get_site_search_backend", "reset_site_search_backend", "probe_site_search",
     "provider_specs", "provider_spec", "provider_fields", "provider_label",
+    "provider_state", "provider_missing_fields",
 ]
 
 #: 自动发现的后端声明（按 priority 升序）。模块级缓存：目录扫描只在导入时一次。
@@ -82,9 +83,46 @@ def provider_fields(provider_id: str) -> Tuple[CredField, ...]:
 
 
 def provider_label(provider_id: str, lang: str = "zh") -> str:
-    """后端展示名（按当前语言）；未知 id 原样返回。"""
+    """后端展示名（按当前语言，干净名称不含策略词）；未知 id 原样返回。"""
     spec = provider_spec(provider_id)
     return spec.label.resolve(lang) if spec else provider_id
+
+
+def provider_state(spec: Union[ProviderSpec, str], cfg: Optional[Dict] = None) -> str:
+    """后端凭证状态：``configured`` / ``partial`` / ``unset``。
+
+    以后端 ``is_configured()`` 为唯一真源（与工厂选后端同一口径），不再由界面
+    按「任一字段非空」自算——多字段后端（Google CSE 的 Key + CX）只填一项时
+    返回 ``partial``，避免「显示已配置却实际不可用」。
+    """
+    if isinstance(spec, str):
+        spec = provider_spec(spec)
+    cfg = _load_config() if cfg is None else cfg
+    if spec is None:
+        return "unset"
+    builder = _BUILDERS.get(spec.id) or getattr(spec, "build", None)
+    configured = False
+    if builder is not None:
+        try:
+            configured = bool(builder(cfg).is_configured())
+        except Exception as e:
+            logger.warning(f"判断后端 {spec.id} 配置状态失败: {e}")
+    if configured:
+        return "configured"
+    # 有凭证但未通过 is_configured()（缺字段/校验未过）→ partial；全空 → unset
+    return "unset" if cred_state(spec, cfg) == "unset" else "partial"
+
+
+def provider_missing_fields(spec: Union[ProviderSpec, str],
+                            cfg: Optional[Dict] = None) -> Tuple[str, ...]:
+    """该后端尚未填写的必填字段 key（按 spec 声明顺序）；spec 可为 id。"""
+    if isinstance(spec, str):
+        spec = provider_spec(spec)
+    cfg = _load_config() if cfg is None else cfg
+    if spec is None or cfg is None:
+        return ()
+    return tuple(f.key for f in spec.fields
+                 if f.required and not str(cfg.get(f.key, "") or "").strip())
 
 
 def _cred_key(cfg: Dict, provider: str) -> Tuple:
@@ -110,10 +148,11 @@ def _build(provider: str, cfg: Dict) -> SiteSearchBackend:
 def resolve_provider(cfg: Optional[Dict] = None) -> str:
     """返回当前应使用的 Provider 名；无可用时返回空串。"""
     cfg = _load_config() if cfg is None else cfg
-    wanted = str(cfg.get("site_search_provider", "auto") or "auto").strip().lower()
-    if wanted not in _BUILDERS and wanted != "auto":
+    wanted = str(cfg.get("site_search_provider", AUTO_PROVIDER)
+                 or AUTO_PROVIDER).strip().lower()
+    if wanted not in _BUILDERS and wanted != AUTO_PROVIDER:
         logger.warning(f"未知的站内检索 Provider {wanted!r}，按 auto 处理")
-        wanted = "auto"
+        wanted = AUTO_PROVIDER
     candidates = [wanted] if wanted in _BUILDERS else list(PROVIDER_PRIORITY)
     for name in candidates:
         if _build(name, cfg).is_configured():

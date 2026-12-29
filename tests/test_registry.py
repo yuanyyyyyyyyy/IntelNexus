@@ -267,18 +267,30 @@ def _patch_toggle(monkeypatch, key, value):
     monkeypatch.setattr(search_settings, "get_source_toggles", lambda: dict(toggles))
 
 
-def test_xiaohongshu_source_registered_when_enabled(monkeypatch):
-    _patch_toggle(monkeypatch, "ENABLE_XIAOHONGSHU", True)
-    reg = SearchSourceRegistry(news_api_key=None)
-    names = {type(s).__name__ for s in reg.all_sources()}
-    assert "XiaohongshuSource" in names
-    # 归入 custom 类别 → 仅 all 模式命中
-    xhs = next(s for s in reg.all_sources() if type(s).__name__ == "XiaohongshuSource")
-    assert xhs.category == "custom"
+def _set_preset_enabled(type_id, enabled):
+    """在统一存储里切换某预置源的 enabled（v2 模型下开关的权威来源）。"""
+    from intelnexus.config import sources as sources_cfg
+    rec = next(r for r in sources_cfg.list_source_records()
+               if r.get("origin") == "preset" and r.get("type") == type_id)
+    return sources_cfg.update_source(rec["id"], {"enabled": bool(enabled)})
 
 
-def test_xiaohongshu_source_absent_when_disabled(monkeypatch):
-    _patch_toggle(monkeypatch, "ENABLE_XIAOHONGSHU", False)
+def test_xiaohongshu_source_registered_when_enabled():
+    assert _set_preset_enabled("xiaohongshu", True) is True
+    try:
+        reg = SearchSourceRegistry(news_api_key=None)
+        names = {type(s).__name__ for s in reg.all_sources()}
+        assert "XiaohongshuSource" in names
+        # 归入 custom 类别 → 仅 all 模式命中
+        xhs = next(s for s in reg.all_sources()
+                   if type(s).__name__ == "XiaohongshuSource")
+        assert xhs.category == "custom"
+    finally:
+        _set_preset_enabled("xiaohongshu", False)
+
+
+def test_xiaohongshu_source_absent_when_disabled():
+    assert _set_preset_enabled("xiaohongshu", False) is True
     reg = SearchSourceRegistry(news_api_key=None)
     names = {type(s).__name__ for s in reg.all_sources()}
     assert "XiaohongshuSource" not in names

@@ -42,12 +42,18 @@ def _provider_cred_fields():
 
 @lru_cache(maxsize=1)
 def _defaults() -> Dict:
-    """搜索设置默认值：基础字段 + 各后端凭证字段（新增后端自动出现）。"""
+    """搜索设置默认值（站内检索凭证字段由 provider spec 推导）。
+
+    ``news_api_key`` 仅作旧数据/环境变量兼容兜底：NewsAPI Key 的权威配置
+    已挂到「新闻(News/RSS)」数据源记录的 config 里（数据源编辑里改）。
+    """
+    from intelnexus.core.search.spec import AUTO_PROVIDER
     defaults: Dict = {
-        "news_api_key": "",
         # 站内定向检索后端（供小红书等 SiteScopedSource 使用）：
         #   site_search_provider: auto（按 spec.priority 择一）| <provider id>
-        "site_search_provider": "auto",
+        "site_search_provider": AUTO_PROVIDER,
+        # 旧版全局 NewsAPI Key（兼容 search_settings.json / NEWS_API_KEY 环境变量）
+        "news_api_key": "",
     }
     for field in _provider_cred_fields():
         defaults[field.key] = ""
@@ -56,10 +62,10 @@ def _defaults() -> Dict:
 
 @lru_cache(maxsize=1)
 def _env_map() -> Dict:
-    """字段 → 环境变量名映射（兼容原 config.py 的 NEWS_API_KEY 命名）。"""
+    """字段 → 环境变量名映射（凭证字段由 spec.env 推导，不再写死）。"""
     env = {
-        "news_api_key": "NEWS_API_KEY",
         "site_search_provider": "SITE_SEARCH_PROVIDER",
+        "news_api_key": "NEWS_API_KEY",
     }
     for field in _provider_cred_fields():
         if field.env:
@@ -143,7 +149,7 @@ def get_news_api_key() -> str:
     返回空串表示未配置；NewsSearchSource 收到空 key 时自动跳过 NewsAPI，
     行为与历史「config.NEWS_API_KEY 为空」完全一致。
     """
-    return get_search_settings()["news_api_key"]
+    return get_search_settings().get("news_api_key", "")
 
 
 def get_site_search_config() -> Dict:
@@ -152,9 +158,11 @@ def get_site_search_config() -> Dict:
     字段由各 provider spec 的 ``CredField.key`` 推导：新增后端/字段自动出现，
     无需回改本函数。
     """
+    from intelnexus.core.search.spec import AUTO_PROVIDER
     cfg = get_search_settings()
     out: Dict = {
-        "site_search_provider": cfg.get("site_search_provider", "auto") or "auto",
+        "site_search_provider": cfg.get("site_search_provider", AUTO_PROVIDER)
+        or AUTO_PROVIDER,
     }
     for field in _provider_cred_fields():
         out[field.key] = cfg.get(field.key, "")
@@ -250,6 +258,12 @@ def apply_source_toggles(toggles: Dict) -> None:
             setattr(_app_cfg, key, bool(val))
     except Exception as e:
         logger.warning(f"同步 config 源开关失败: {e}")
+    # 预置源记录是 v2 的权威 enabled 字段：把旧开关值同步进记录（Phase 1 兼容桥）
+    try:
+        from intelnexus.config.sources import sync_preset_toggles
+        sync_preset_toggles(toggles)
+    except Exception as e:
+        logger.warning(f"同步预置源开关失败: {e}")
     try:
         from intelnexus.core.search.registry import reset_registry_cache
         reset_registry_cache()

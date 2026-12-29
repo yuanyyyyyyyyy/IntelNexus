@@ -21,13 +21,45 @@ def _env_org(key: str, default: str) -> str:
 YEAR = datetime.now().year
 
 
-# 简报中可被「订阅者关注点」过滤的板块（与 analyzer.SECTION_LABELS 保持一致；
-# 关注点通过 section 字段挂到这些板块上，推送时按订阅者 interests 裁剪）
+# 简报中可被「订阅者关注点」过滤的板块（唯一真理：必须与简报 Markdown 的 ## 标题
+# 完全一致，见 templates.py）。这块归属不由用户配置，而是由生成器实际使用的
+# 关注点分组（下方 AI_DYNAMIC_CATS / CVE_CATS 等，analyzer 共用同一常量）派生；
+# 不在此列表中的板块始终下发。
+# 注意：「热点趋势分析」是跨关注点的综合研判，没有专属关注点归属，因此不列入
+# 可裁剪板块（始终下发）。
 BRIEFING_SECTIONS = [
     "分类情报详情",
     "网络安全威胁区",
-    "热点趋势分析",
 ]
+
+# ========== 生成器实际使用的关注点分组（analyzer 复用，禁止两处维护）==========
+AI_DYNAMIC_CATS = ["ai_gov_usage", "ai_china_narrative", "ai_legislation", "ai_data_leak"]
+CYBER_DYNAMIC_CATS = ["cyber_vuln", "cyber_attack"]
+CVE_CATS = ["cyber_vuln", "cyber_attack", "ai_data_leak"]
+POLICY_CATS = ["ai_legislation", "cyber_attack"]
+ATTACK_CATS = ["cyber_attack", "ai_data_leak"]
+PROTECTION_CATS = ["cyber_vuln", "cyber_attack", "ai_data_leak"]
+
+# 关注点 → 可裁剪板块 的只读归属：由生成器分组派生，界面不暴露、用户不可配置。
+# ai_data_leak 同时在 AI_DYNAMIC_CATS 与 CVE_CATS 两组中，因此同时解锁两个板块。
+_TOPIC_GROUP_TO_SECTION = (
+    (AI_DYNAMIC_CATS, "分类情报详情"),
+    (CVE_CATS, "网络安全威胁区"),
+)
+
+
+def get_topic_section_map() -> dict:
+    """返回 {关注点 ID: [可裁剪板块名, ...]}（内置关注点；自定义关注点无归属）。
+
+    推送裁剪的唯一输入：关注点不落在此映射中 = 不参与板块折叠。
+    """
+    mapping = {}
+    for cats, section in _TOPIC_GROUP_TO_SECTION:
+        for cid in cats:
+            sections = mapping.setdefault(cid, [])
+            if section not in sections:
+                sections.append(section)
+    return mapping
 
 # ========== 6个关注点配置 ==========
 WATCH_CATEGORIES = {
@@ -36,7 +68,6 @@ WATCH_CATEGORIES = {
         "name_en": "US/EU Government AI Adoption",
         "description": "美欧国家机构、敏感部门应用新AI技术的报道",
         "icon": "govt",
-        "section": "AI 领域动态",
         "keywords_en": [
             "US government AI", "Pentagon artificial intelligence", "NATO AI strategy",
             "EU AI adoption", "White House AI", "DoD artificial intelligence",
@@ -62,7 +93,6 @@ WATCH_CATEGORIES = {
         "name_en": "China-related AI Narrative",
         "description": "美欧涉我AI领域（算料算法算力等维度）的舆论报道",
         "icon": "china",
-        "section": "AI 领域动态",
         "keywords_en": [
             "China artificial intelligence", "Chinese AI companies", "Baidu AI",
             "Alibaba AI", "TikTok AI", "DeepSeek AI", "AI chip ban China",
@@ -88,7 +118,6 @@ WATCH_CATEGORIES = {
         "name_en": "AI Legislation & Regulation",
         "description": "美欧涉AI领域且与我国有关的新法案出台情况",
         "icon": "legislation",
-        "section": "政策法规动态",
         "keywords_en": [
             "AI regulation", "AI legislation", "AI Act", "AI bill",
             "artificial intelligence law", "AI policy", "AI governance",
@@ -113,7 +142,6 @@ WATCH_CATEGORIES = {
         "name_en": "AI Data Breaches & Security",
         "description": "境外媒体报道的国外及国内因AI领域新技术引发的数据泄露风险事件",
         "icon": "leak",
-        "section": "网络安全动态",
         "keywords_en": [
             "AI data breach", "AI security incident", "AI vulnerability",
             "machine learning data leak", "LLM security", "AI cyber attack",
@@ -139,7 +167,6 @@ WATCH_CATEGORIES = {
         "name_en": "Vulnerabilities & Threats",
         "description": "近期披露的通用高危漏洞、CVE、0day 与在野利用情报",
         "icon": "vuln",
-        "section": "网络安全动态",
         "keywords_en": [
             "critical vulnerability disclosed", "zero-day exploit", "RCE vulnerability",
             "CVE security advisory", "CISA KEV", "exploit published",
@@ -163,7 +190,6 @@ WATCH_CATEGORIES = {
         "name_en": "Attack Incidents & Compliance",
         "description": "数据泄露、勒索攻击、重大安全事件及网络安全政策合规动态",
         "icon": "attack",
-        "section": "网络安全动态",
         "keywords_en": [
             "data breach", "ransomware attack", "dark web leak",
             "cyber attack incident", "breach disclosed", "security regulation",

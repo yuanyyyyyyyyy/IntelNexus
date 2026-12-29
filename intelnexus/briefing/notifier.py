@@ -25,49 +25,38 @@ from intelnexus.config.subscriptions import get_primary_email
 logger = get_logger(__name__)
 
 
-# 旧静态映射：仅作回退保底（配置读取失败 / 关注点缺 section 字段时使用）。
-# 现主映射为动态构建：每个关注点配置中的 section 字段（briefing/config.py
-# 默认 + 用户覆盖文件）→ 简报板块。新增关注点只要带 section 即自动参与
-# 推送过滤，无需再改本文件（修复：原静态映射导致新关注点被当通用板块全量下发）。
-_LEGACY_TOPIC_TO_SECTION = {
-    "ai_gov_usage": "分类情报详情",
-    "ai_china_narrative": "分类情报详情",
-    "ai_legislation": "分类情报详情",
-    "ai_data_leak": "网络安全威胁区",
-    "cyber_vuln": "网络安全威胁区",
-    "cyber_attack": "网络安全威胁区",
-}
-_CVE_SECTION = "网络安全威胁区"
-_CYBER_SECTION = "网络安全威胁区"
-
-
-def _get_topic_to_section() -> Dict[str, str]:
-    """动态构建 关注点→简报板块 映射（每次调用读取最新配置，含用户自定义关注点）。"""
-    mapping = {}
-    try:
-        from intelnexus.briefing.config import get_all_categories
-        for cid, cfg in get_all_categories().items():
-            sec = (cfg or {}).get("section")
-            if sec:
-                mapping[cid] = sec
-    except Exception as e:
-        logger.warning(f"动态板块映射构建失败，回退静态映射: {e}")
-        return dict(_LEGACY_TOPIC_TO_SECTION)
-    # 兼容：未配置 section 的旧关注点回退静态映射
-    for tid, sec in _LEGACY_TOPIC_TO_SECTION.items():
-        mapping.setdefault(tid, sec)
-    return mapping
+# 关注点→简报板块映射由生成器实际分组内部派生（briefing/config.get_topic_section_map），
+# 是只读规则：界面不暴露、用户不可配置，避免「解锁的板块」与「内容实际生成的板块」脱节。
+def _get_topic_to_section() -> Dict[str, list]:
+    """返回 关注点→可裁剪板块列表 映射（内置关注点；自定义关注点无归属）。"""
+    from intelnexus.briefing.config import get_topic_section_map
+    return get_topic_section_map()
 
 
 def filter_briefing_by_interests(briefing_content: str, interests: list) -> str:
     """按订阅者 interests 裁剪简报 Markdown。
 
     interests 为空（或缺失）表示接收全部板块。否则只保留与 interests
-    命中板块相关的内容，未命中的板块折叠为「已省略」提示，通用板块
-    （TOP3 / 增量速览 / 趋势研判 / 重要链接）始终保留。
+    命中板块相关的内容，未命中的可裁剪板块折叠为「已省略」提示，
+    通用板块始终保留。
+
+    一个关注点可归属多个板块（如 ai_data_leak 同时属于 AI 与威胁两类内容）；
+    若 interests 中没有任何关注点具备板块归属（例如只选了未映射的自定义关注点），
+    视为不过滤，原样返回。
     """
     if not interests:
         return briefing_content
+
+    topic_to_section = _get_topic_to_section()
+    wanted_sections = set()
+    for tid in interests:
+        wanted_sections.update(topic_to_section.get(tid, ()))
+    if not wanted_sections:
+        return briefing_content
+
+    # 可裁剪集合是静态契约（BRIEFING_SECTIONS），不随当天关注点配置漂移
+    from intelnexus.briefing.config import BRIEFING_SECTIONS
+    controllable_sections = set(BRIEFING_SECTIONS)
 
     # 解析为 {区块标题: 内容}（按 ## 一级标题切分）
     sections: Dict[str, str] = {}
@@ -86,17 +75,6 @@ def filter_briefing_by_interests(briefing_content: str, interests: list) -> str:
             buf.append(line)
     if current is not None:
         sections[current] = "\n".join(buf).strip()
-
-    # interests 命中的板块集合（动态映射；漏洞预警板块随网络安全板块一起解锁）
-    topic_to_section = _get_topic_to_section()
-    controllable_sections = set(topic_to_section.values()) | {_CVE_SECTION}
-    wanted_sections = set()
-    for tid in interests:
-        sec = topic_to_section.get(tid)
-        if sec:
-            wanted_sections.add(sec)
-        if sec == _CYBER_SECTION:
-            wanted_sections.add(_CVE_SECTION)
 
     out = []
     for sec in order:

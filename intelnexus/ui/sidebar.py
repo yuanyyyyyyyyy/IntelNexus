@@ -1,6 +1,5 @@
 import streamlit as st
 import base64
-import html
 import json
 import os
 from intelnexus.core.logger import get_logger
@@ -10,7 +9,7 @@ from intelnexus.core.ui.helpers import (
     SEARCH_MODES, DEFAULT_TOR_PORT,
     check_tor_status, find_tor_port, is_tor_running, get_tor_port,
 )
-from intelnexus.core.llm.utils import get_model_choices, is_vision_model
+from intelnexus.core.llm.utils import is_vision_model
 from intelnexus.core.llm.models import (
     add_custom_model, get_custom_model_names, remove_custom_model,
     get_custom_models, get_model_config, update_custom_model, test_model_connection,
@@ -253,454 +252,6 @@ def _render_source_health():
 
     with st.expander(compact_title(snapshot), expanded=False):
         render_health_compact(snapshot)
-
-
-def _site_search_field_keys(provider: str) -> tuple:
-    """该站内检索后端的凭证字段名（从 spec 推导；未知后端返回空元组）。
-
-    新增后端只需加 ``sitesearch/providers/<id>.py``，这里无需回改。
-    """
-    try:
-        from intelnexus.core.search.sitesearch import provider_fields
-        return tuple(f.key for f in provider_fields(provider))
-    except Exception:
-        return ()
-
-
-def _mask_secret(value: str) -> str:
-    """掩码密钥：只留首尾各 4 位。
-
-    界面与日志**绝不回显明文**——密码框恒为空白（不回填），用户只能从掩码串
-    确认凭证是否已保存。
-
-    长度阈值取 12：短凭证（如 Google CSE 的 cx、自挂 Provider 的短 token）
-    若仍留首尾各 4 位，掩码后几乎等于明文，故一律只显示 ``****``。
-    """
-    v = (value or "").strip()
-    if not v:
-        return ""
-    if len(v) <= 12:
-        return "****"
-    return f"{v[:4]}****{v[-4:]}"
-
-
-def _site_search_masked(cfg: dict, provider: str) -> str:
-    """返回该 Provider 已保存凭证的掩码串；未配置返回空串。"""
-    vals = [str(cfg.get(f, "") or "").strip()
-            for f in _site_search_field_keys(provider)]
-    vals = [v for v in vals if v]
-    return " / ".join(_mask_secret(v) for v in vals) if vals else ""
-
-
-def _site_scoped_sources():
-    """返回依赖「站内检索后端」的源实例列表（取不到时返回空列表，不阻塞 UI）。"""
-    try:
-        from intelnexus.ui._caches import cached_registry
-        from intelnexus.config.search_settings import get_news_api_key
-        from intelnexus.core.search.sources.site_scoped_source import SiteScopedSource
-        reg = cached_registry(news_api_key=get_news_api_key())
-        return [s for s in reg.all_sources() if isinstance(s, SiteScopedSource)]
-    except Exception as e:
-        logger.warning(f"获取站内源失败: {e}")
-        return []
-
-
-def _site_scoped_source_names():
-    """依赖站内检索后端的源名列表。"""
-    return [s.name for s in _site_scoped_sources()]
-
-
-def _site_scoped_probe_domain():
-    """自检目标域名：用站内源**自己的**域名，而不是通用占位域。
-
-    若拿 ``example.com`` 自检却把结论记在「小红书」名下，那么「include 限定
-    失效 / 该站点被后端限制」这类**只在召回层可见**的故障会被系统性掩盖——
-    源会一直显示 healthy 却始终取不到站内内容。
-    """
-    for src in _site_scoped_sources():
-        for dom in (getattr(src, "domains", ()) or ()):
-            if dom:
-                return dom
-    return ""
-
-
-def _invalidate_health_caches():
-    """健康状态已变更：失效 UI 缓存，否则面板仍显示旧状态。"""
-    try:
-        from intelnexus.ui._caches import cached_all_health
-        from intelnexus.ui.status_metrics import invalidate_status_metrics
-        cached_all_health.clear()
-        invalidate_status_metrics()
-    except Exception as e:
-        logger.warning(f"失效健康缓存失败: {e}")
-
-
-def _reset_site_scoped_health():
-    """重置站内源的健康状态（保存凭证后调用）。
-
-    凭证更新前的失败（「未配置后端」「网络不可达」等）已成**陈旧信号**，不清掉
-    会让源继续挂在 degraded/down，用户明明修好了却仍取不到数据。
-    """
-    try:
-        from intelnexus.core.search.health import reset_health_for
-        names = _site_scoped_source_names()
-        if names and reset_health_for(names):
-            _invalidate_health_caches()
-            logger.info(f"已重置站内源健康状态: {names}")
-    except Exception as e:
-        logger.warning(f"重置站内源健康状态失败: {e}")
-
-
-def _run_site_search_trial(query: str) -> dict:
-    """端到端试搜：真跑一次站内检索，回答「能不能取到站内内容」。
-
-    与 ``probe_site_search`` 分工明确——自检只验证凭证与连通性（便宜），试搜才
-    验证召回（贵，消耗 1 次额度）。两者都由用户显式点击触发，绝不在检索管线里
-    自动加测。
-    """
-    out: dict = {"query": query, "rows": [], "error": "", "raw": 0, "kept": 0}
-    try:
-        from intelnexus.ui._caches import cached_registry
-        from intelnexus.config.search_settings import get_news_api_key
-        from intelnexus.core.search.sources.site_scoped_source import SiteScopedSource
-        reg = cached_registry(news_api_key=get_news_api_key())
-        scoped = [s for s in reg.all_sources() if isinstance(s, SiteScopedSource)]
-        if not scoped:
-            out["error"] = get_text("site_search_trial_no_source")
-            return out
-        raw = 0
-        for src in scoped:
-            out["rows"].extend(list(src.search(query) or []))
-            # 取源的过滤统计：用于区分「后端没返回」与「过滤后没留下」
-            stats = getattr(src, "last_filter_stats", None) or {}
-            raw += int(stats.get("raw") or 0)
-        out["raw"] = raw
-        out["kept"] = len(out["rows"])
-    except Exception as e:
-        logger.warning(f"站内试搜失败: {e}")
-        # 异常文本可能带出 query 中的凭证（Google CSE 的 Key 走 query）
-        from intelnexus.core.search.sitesearch.base import redact_secrets
-        out["error"] = redact_secrets(f"{type(e).__name__}: {e}")
-    return out
-
-
-def _render_search_service_settings():
-    """搜索服务设置：NewsAPI 凭证 + 站内检索后端（按 spec 声明渲染）。"""
-    with st.expander(get_text("search_service_settings"), expanded=False):
-        try:
-            from intelnexus.config.search_settings import (
-                get_search_settings, save_search_settings)
-            current = get_search_settings().get("news_api_key", "")
-        except Exception as e:
-            logger.warning(f"搜索设置模块不可用: {e}")
-            return
-
-        masked = (current[:4] + "****" + current[-4:]) if len(current) > 8 else current
-        st.caption(get_text("newsapi_key_hint").format(
-            masked=masked or get_text("site_search_cfg_unset")))
-
-        # ---- NewsAPI 卡：已配置只显示掩码 + 操作入口；更换/首次配置才出现输入框 ----
-        _news_editing = bool(st.session_state.get("newsapi_editing"))
-        _news_confirm = bool(st.session_state.get("newsapi_confirm_clear"))
-        if current and not _news_editing:
-            with st.container(horizontal=True, gap="small"):
-                if st.button(get_text("newsapi_change"), key="newsapi_change_btn"):
-                    st.session_state["newsapi_editing"] = True
-                    st.session_state.pop("newsapi_confirm_clear", None)
-                    st.rerun()
-                if st.button(get_text("newsapi_clear"), key="newsapi_clear_btn"):
-                    st.session_state["newsapi_confirm_clear"] = True
-                    st.rerun()
-            if _news_confirm:
-                st.warning(get_text("newsapi_confirm_clear"))
-                with st.container(horizontal=True, gap="small"):
-                    if st.button(get_text("confirm_clear"), key="newsapi_clear_yes_btn"):
-                        if save_search_settings({"news_api_key": ""}):
-                            st.session_state.pop("newsapi_confirm_clear", None)
-                            st.session_state["newsapi_editing"] = True
-                            from intelnexus.ui._caches import cached_registry
-                            cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
-                            st.success(get_text("newsapi_cleared"))
-                            st.rerun()
-                        st.error(get_text("site_search_save_failed"))
-                    if st.button(get_text("cancel"), key="newsapi_clear_no_btn"):
-                        st.session_state.pop("newsapi_confirm_clear", None)
-                        st.rerun()
-        else:
-            new_key = st.text_input(
-                get_text("newsapi_key"),
-                value="",
-                type="password",
-                key="newsapi_key_input",
-                placeholder=get_text("newsapi_key_placeholder"),
-            )
-            with st.container(horizontal=True, gap="small"):
-                _news_save = st.button(get_text("save_changes"), key="newsapi_save_btn")
-                _news_cancel = bool(current) and st.button(
-                    get_text("cancel"), key="newsapi_cancel_btn")
-            if _news_cancel:
-                st.session_state["newsapi_editing"] = False
-                st.rerun()
-            if _news_save:
-                if new_key.strip():
-                    if save_search_settings({"news_api_key": new_key.strip()}):
-                        st.session_state["newsapi_editing"] = False
-                        from intelnexus.ui._caches import cached_registry
-                        cached_registry.clear()  # NewsAPI key 已变，刷新注册表缓存
-                        st.success(get_text("newsapi_saved"))
-                        st.rerun()
-                    st.error(get_text("site_search_save_failed"))
-                elif current:
-                    # 留空点保存 = 不改动（不再误报「请填写所有必填字段」）
-                    st.session_state["newsapi_editing"] = False
-                    st.info(get_text("newsapi_unchanged"))
-                else:
-                    st.error(get_text("fill_fields"))
-
-        # ---- 站内检索服务（小红书等 SiteScopedSource 的取数依赖）----
-        # 界面完全由 sitesearch/providers/*.py 的 PROVIDER spec 生成：
-        # 下拉选项、输入框数量与标签、掩码、申请说明、保存/清除字段、测试入口。
-        st.markdown("---")
-        try:
-            from intelnexus.config.search_settings import get_site_search_config
-            from intelnexus.core.search.sitesearch import (
-                provider_label, provider_specs, reset_site_search_backend,
-                probe_site_search)
-            from intelnexus.core.search.sitesearch.base import redact_secrets
-
-            _specs = provider_specs()
-            sec_cfg = get_site_search_config()
-        except Exception as e:
-            # try 只覆盖「导入 + 读配置」：渲染期故障应显式暴露，而不是界面空白
-            logger.warning(f"站内检索后端配置不可用: {e}")
-            sec_cfg = None
-
-        if sec_cfg is not None:
-            _lang = st.session_state.get("lang", "zh")
-            st.caption(get_text("site_search_card_title"))
-
-            # 下拉：自动 + 各 spec（标签/顺序均来自 spec，不手写清单）
-            _ids = ["auto"] + [s.id for s in _specs]
-            _labels = [get_text("site_search_provider_auto")] + [
-                s.label.resolve(_lang) for s in _specs]
-            _cur = sec_cfg.get("site_search_provider", "auto")
-            _idx = _ids.index(_cur) if _cur in _ids else 0
-            _sel_label = st.selectbox(get_text("site_search_provider"), _labels,
-                                      index=_idx, key="site_search_provider_select")
-            _sel_id = _ids[_labels.index(_sel_label)]
-
-            # auto 模式：只显示一行状态；且没有任何可用后端时，直接展开优先级最高
-            # 一家的输入框——否则首次使用会「看到未配置却无处填 Key」。
-            if _sel_id == "auto":
-                _summary = " · ".join(
-                    f"{s.label.resolve(_lang)}："
-                    + (get_text("site_search_state_configured")
-                       if _site_search_masked(sec_cfg, s.id)
-                       else get_text("site_search_state_unset"))
-                    for s in _specs)
-                st.caption(_summary)
-                _visible = []
-                if not any(_site_search_masked(sec_cfg, s.id) for s in _specs) and _specs:
-                    st.caption(get_text("site_search_no_backend_hint"))
-                    _visible = [_specs[0]]
-            else:
-                _visible = [s for s in _specs if s.id == _sel_id]
-
-            # 只渲染当前可见后端的字段（选哪个显示哪个；多字段后端自动多个框）
-            _field_values = {}
-            for _spec in _visible:
-                _masked = _site_search_masked(sec_cfg, _spec.id)
-                st.caption(get_text("site_search_cfg_configured").format(masked=_masked)
-                           if _masked else get_text("site_search_cfg_unset"))
-                for _f in _spec.fields:
-                    _field_values[_f.key] = st.text_input(
-                        _f.label.resolve(_lang), value="",
-                        type="password" if _f.secret else "default",
-                        key=f"site_search_field_{_f.key}",
-                        placeholder=(_f.placeholder.resolve(_lang)
-                                     or get_text("site_search_key_placeholder")))
-                if _spec.apply_hint.zh:
-                    with st.expander(get_text("site_search_how_to"), expanded=False):
-                        st.caption(_spec.apply_hint.resolve(_lang))
-                        if _spec.note.zh:
-                            st.caption(_spec.note.resolve(_lang))
-
-            _sec_save = _sec_clear = False
-            _has_sec_creds = any(sec_cfg.get(f.key)
-                                 for s in _specs for f in s.fields)
-            with st.container(horizontal=True, gap="small"):
-                if st.button(get_text("save_changes"), key="site_search_save_btn"):
-                    _sec_save = True
-                if _has_sec_creds and st.button(get_text("site_search_clear"),
-                                                key="site_search_clear_btn"):
-                    _sec_clear = True
-
-            def _after_credentials_changed(touched_ids):
-                """凭证变更后的统一副作用：spec 带 on_change 优先用，否则默认重置后端。"""
-                from intelnexus.core.search.sitesearch import provider_spec
-                _hooks = [provider_spec(pid).on_change for pid in touched_ids
-                          if provider_spec(pid) and provider_spec(pid).on_change]
-                if _hooks:
-                    for _h in _hooks:
-                        _h()
-                else:
-                    reset_site_search_backend()
-                # 凭证更新前的失败（未配置/不可达）已成陈旧信号；上一次测试结论也作废
-                _reset_site_scoped_health()
-                for _k in ("site_search_probe_result", "site_search_trial_result"):
-                    st.session_state.pop(_k, None)
-                from intelnexus.ui._caches import cached_registry
-                cached_registry.clear()
-
-            if _sec_save:
-                _updates = {"site_search_provider": _sel_id}
-                for _fk, _fv in _field_values.items():
-                    if _fv.strip():
-                        _updates[_fk] = _fv.strip()
-                if save_search_settings(_updates):
-                    _after_credentials_changed([_sel_id] + [s.id for s in _visible])
-                    st.success(get_text("site_search_saved"))
-                    st.rerun()
-                else:
-                    # 此处只可能是写盘失败（updates 恒含 provider），
-                    # 不应提示「请填写所有必填字段」
-                    st.error(get_text("site_search_save_failed"))
-            if _sec_clear:
-                # 二次确认：清除会抹掉全部后端凭证，误点不可撤销
-                st.session_state["site_search_confirm_clear"] = True
-                st.rerun()
-            if st.session_state.get("site_search_confirm_clear"):
-                st.warning(get_text("site_search_confirm_clear"))
-                with st.container(horizontal=True, gap="small"):
-                    if st.button(get_text("confirm_clear"), key="site_search_clear_yes_btn"):
-                        _clear_updates = {f.key: "" for s in _specs for f in s.fields}
-                        if save_search_settings(_clear_updates):
-                            st.session_state.pop("site_search_confirm_clear", None)
-                            _after_credentials_changed([s.id for s in _specs])
-                            st.success(get_text("site_search_cleared"))
-                            st.rerun()
-                        st.error(get_text("site_search_save_failed"))
-                    if st.button(get_text("cancel"), key="site_search_clear_no_btn"):
-                        st.session_state.pop("site_search_confirm_clear", None)
-                        st.rerun()
-
-            # ---- 测试连通：只验证凭证与连通性（便宜，消耗 1 次额度）----
-            # 填完 Key 未保存也可测：把当前可见输入并入探测配置，避免「Key 没保存上」错觉。
-            st.caption(get_text("site_search_test_cost_hint"))
-            if st.button(get_text("site_search_test"), key="site_search_test_btn",
-                         use_container_width=True):
-                with st.spinner(get_text("site_search_testing")):
-                    try:
-                        _probe_cfg = dict(sec_cfg)
-                        _probe_cfg["site_search_provider"] = _sel_id
-                        for _fk, _fv in _field_values.items():
-                            if _fv.strip():
-                                _probe_cfg[_fk] = _fv.strip()
-                        # 用站内源自己的域名自检，避免「占位域可用」掩盖召回层故障
-                        _res = probe_site_search(
-                            _probe_cfg, domain=_site_scoped_probe_domain())
-                    except Exception as _e:
-                        _res = {"provider": "", "configured": False, "ok": False,
-                                "kind": "error", "latency_ms": 0.0,
-                                "message": f"{type(_e).__name__}: {_e}"}
-                st.session_state["site_search_probe_result"] = _res
-                st.session_state.pop("site_search_trial_result", None)
-                try:
-                    from intelnexus.core.search.health import record_probe_result
-                    for _n in _site_scoped_source_names():
-                        record_probe_result(_n, bool(_res.get("ok")),
-                                            float(_res.get("latency_ms") or 0),
-                                            _res.get("message") or None)
-                    _invalidate_health_caches()
-                except Exception as _e:
-                    logger.warning(f"写入自检探测结果失败: {_e}")
-                st.rerun()
-
-            _probe = st.session_state.get("site_search_probe_result")
-            if _probe:
-                if _probe.get("ok"):
-                    st.success(get_text("site_search_test_ok").format(
-                        provider=provider_label(_probe.get("provider", ""), _lang),
-                        latency=_probe.get("latency_ms", 0)))
-                else:
-                    st.error(get_text("site_search_test_failed").format(
-                        reason=get_text(
-                            f"site_search_err_{_probe.get('kind')}")))
-                    if _probe.get("message"):
-                        # message 已在 probe_site_search 内统一 redact 脱敏
-                        st.caption(str(_probe["message"]))
-
-            # ---- 试搜 1 条：连通成功后才出现（端到端召回验证，另消耗 1 次额度）----
-            if _probe and _probe.get("ok"):
-                _trial_q = st.text_input(
-                    get_text("site_search_trial_query"), value="",
-                    key="site_search_trial_input",
-                    placeholder=get_text("site_search_trial_placeholder"))
-                if st.button(get_text("site_search_trial_btn"), key="site_search_trial_btn",
-                             use_container_width=True):
-                    with st.spinner(get_text("site_search_testing")):
-                        st.session_state["site_search_trial_result"] = \
-                            _run_site_search_trial(_trial_q.strip() or "数据泄露")
-                _trial = st.session_state.get("site_search_trial_result")
-                if _trial:
-                    if _trial.get("error"):
-                        st.error(get_text("site_search_trial_failed").format(
-                            # 异常文本可能带出 query 中的凭证（Google CSE 走 query），
-                            # 且要防 Markdown 注入
-                            message=html.escape(redact_secrets(str(
-                                _trial["error"]))[:200])))
-                    elif _trial.get("rows"):
-                        st.success(get_text("site_search_trial_ok").format(
-                            n=len(_trial["rows"])))
-                        st.caption(get_text("site_search_trial_stats").format(
-                            raw=_trial.get("raw", 0), kept=_trial.get("kept", 0)))
-                        for _r in _trial["rows"][:5]:
-                            # 标题/URL 来自外部检索结果，用 st.text（原样文本）而非
-                            # st.caption（走 Markdown）：否则标题可构造链接渲染
-                            st.text(f"- {str(_r.get('title') or '')[:60]}"
-                                    f" — {str(_r.get('url') or '')[:80]}")
-                    elif int(_trial.get("raw") or 0) > 0:
-                        # 两种「0 条」必须区分：后端有返回却被过滤干净 ≠ 后端没返回
-                        st.warning(get_text("site_search_trial_filtered_all").format(
-                            raw=_trial.get("raw", 0)))
-                    else:
-                        st.warning(get_text("site_search_trial_zero"))
-
-        # ---- 搜索源开关（F: 源太少问题的 UI 入口）----
-        # 开关清单、展示名、顺序全部来自各自 sources/*.py 的 SOURCE spec：
-        # 新增/删除一个源无需回改本段（此前是写死的 10 个 checkbox + labels 字典）。
-        st.markdown("---")
-        try:
-            from intelnexus.config.search_settings import (
-                get_source_toggles, save_source_toggles, apply_source_toggles)
-            from intelnexus.core.search.spec import source_specs
-            lang = st.session_state.get("lang", "zh")
-            toggles = get_source_toggles()
-            specs = [s for s in source_specs() if s.toggle_key]
-            st.caption(get_text("source_toggles_hint"))
-            new_toggles = {}
-            for spec in specs:
-                new_toggles[spec.toggle_key] = st.checkbox(
-                    spec.label.resolve(lang),
-                    value=bool(toggles.get(spec.toggle_key, spec.default_enabled)),
-                    key=f"src_toggle_{spec.toggle_key}")
-            # 依赖未就绪的源（如小红书需站内检索后端）给一行按需提示，不拦操作
-            if any(s.requires_provider == "site_search" for s in specs):
-                try:
-                    from intelnexus.config.search_settings import get_site_search_config
-                    from intelnexus.core.search.sitesearch import available_providers
-                    if not available_providers(get_site_search_config()):
-                        st.caption(get_text("builtin_row_needs_site_search"))
-                except Exception:
-                    pass
-            if st.button(get_text("source_toggles_save"), key="src_toggles_save_btn"):
-                if save_source_toggles(new_toggles):
-                    # 同步 config 别名 + 清注册表缓存：与数据源列表行内开关同一路径
-                    apply_source_toggles(new_toggles)
-                    st.success(get_text("source_toggles_saved"))
-                    st.rerun()
-        except Exception as e:
-            logger.warning(f"源开关面板不可用: {e}")
 
 
 def _load_ui_settings_for_persist(ui_settings_file: str):
@@ -1330,6 +881,8 @@ def _render_proxy_settings():
             "none": get_text("proxy_source_none"),
         }
         source_label = source_labels.get(current["source"], current["source"])
+        if current.get("active_source") == "backup":
+            source_label = get_text("proxy_source_backup")
         current_url = current.get("proxy_url", "")
 
         # 当前状态展示
@@ -1355,14 +908,22 @@ def _render_proxy_settings():
                 unsafe_allow_html=True,
             )
 
-        # 手动输入
+        # 手动输入：主代理 + 备用代理（主端口不通自动切备）
         manual_url = st.text_input(
             get_text("proxy_manual_url"),
-            value="" if current["source"] != "manual" else current_url,
+            value=current.get("manual_url", ""),
             placeholder=get_text("proxy_manual_placeholder"),
             key="proxy_manual_input",
         )
         st.caption(get_text("proxy_manual_hint"))
+
+        backup_input = st.text_input(
+            get_text("proxy_backup_url"),
+            value=current.get("manual_backup_url", ""),
+            placeholder=get_text("proxy_backup_placeholder"),
+            key="proxy_backup_input",
+        )
+        st.caption(get_text("proxy_backup_hint"))
 
         # 操作按钮：横向容器按内容宽度排布（等宽三等分会把按钮拉开、把测试结果
         # 挤进 1/3 窄列折成竖条，已按此口径统一）
@@ -1379,23 +940,33 @@ def _render_proxy_settings():
         if _save_clicked:
             save_proxy_settings({
                 "proxy_url": manual_url.strip(),
+                "proxy_url_backup": backup_input.strip(),
                 "auto_detect": auto_detect,
             })
             st.success(get_text("proxy_saved"))
             st.rerun()
         if _test_clicked:
-            test_url = _normalize_proxy_url(manual_url.strip()) if manual_url.strip() else current_url
-            if test_url:
+            targets = []
+            primary_test = _normalize_proxy_url(manual_url.strip()) if manual_url.strip() else current.get("primary_url", "")
+            if primary_test:
+                targets.append((get_text("proxy_primary_label"), primary_test))
+            backup_test = _normalize_proxy_url(backup_input.strip()) if backup_input.strip() else current.get("backup_url", "")
+            if backup_test:
+                targets.append((get_text("proxy_backup_label"), backup_test))
+            if targets:
                 with st.spinner(get_text("proxy_testing")):
-                    ok, msg = test_proxy_connection(test_url)
-                if ok:
-                    st.success(f"{get_text('proxy_test_ok')}: {msg}")
-                else:
-                    st.error(f"{get_text('proxy_test_fail')}: {msg}")
+                    results = [(label, *test_proxy_connection(url)) for label, url in targets]
+                for label, ok, msg in results:
+                    if ok:
+                        st.success(f"{label} — {get_text('proxy_test_ok')}: {msg}")
+                    else:
+                        st.error(f"{label} — {get_text('proxy_test_fail')}: {msg}")
             else:
                 st.warning(get_text("proxy_source_none"))
         if _clear_clicked:
-            save_proxy_settings({"proxy_url": "", "auto_detect": auto_detect})
+            save_proxy_settings({
+                "proxy_url": "", "proxy_url_backup": "", "auto_detect": auto_detect,
+            })
             st.info(get_text("proxy_cleared"))
             st.rerun()
 
@@ -1463,9 +1034,6 @@ def render_sidebar():
 
         # Source Health Panel
         _render_source_health()
-
-        # Search service settings (NewsAPI key)
-        _render_search_service_settings()
 
         # Network proxy settings
         _render_proxy_settings()

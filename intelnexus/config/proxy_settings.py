@@ -11,14 +11,21 @@
 合并优先级（高 → 低）：
   UI 手动设置 > 系统代理自动检测 > .env 环境变量 > 无代理（直连）
 
+主备切换（2026-12-28）：
+  手动主地址之外可再填一个备用地址（如 7890 主 + 2080 备，对应两个代理工具）。
+  取代理时 TCP 探测主端口是否在监听：主通走主，主挂且备在监听走备，主恢复后
+  自动切回主；探测结果缓存 5 秒，避免并发抓取时每个请求都做 socket 探测。
+
 存储：
 - UI 手动设置持久化到 data/proxy_settings.json
 - 系统代理通过 Windows 注册表实时读取（不持久化）
 """
 
 import os
+import socket
 import sys
-from typing import Dict, Optional
+import time
+from typing import Dict, Optional, Tuple
 
 from intelnexus.core.logger import get_logger
 from intelnexus.core.settings.file_lock import (
@@ -34,6 +41,8 @@ _DEFAULTS: Dict = {
     # 手动代理地址，格式为 "http://127.0.0.1:7890" 或 "127.0.0.1:7890"
     # 为空表示不使用手动设置，回退到系统代理检测
     "proxy_url": "",
+    # 备用代理地址：主代理端口不通时自动切到这里（可留空）
+    "proxy_url_backup": "",
     # 是否启用系统代理自动检测（默认开启）
     "auto_detect": True,
 }
@@ -117,6 +126,64 @@ def read_env_proxy() -> str:
 
 
 # ============================================================================
+# 主备代理选择（端口探测 + 短缓存）
+# ============================================================================
+
+_PROBE_TTL = 5.0      # 探测结果缓存秒数
+_PROBE_TIMEOUT = 0.8  # TCP 连接超时（本机代理端口探测，毫秒级）
+_probe_cache: Dict[Tuple[str, str], Tuple[float, str, str]] = {}
+
+
+def _proxy_port_open(proxy_url: str, timeout: float = _PROBE_TIMEOUT) -> bool:
+    """TCP 探测代理端口是否在监听（只连端口，不发 HTTP 请求，不校验代理出口）。"""
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(proxy_url)
+        host = p.hostname or ""
+        port = p.port
+        if not host or not port:
+            return False
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _pick_active_proxy(primary: str, backup: str) -> Tuple[str, str]:
+    """按端口可达性在主/备之间选出生效地址。
+
+    - 主端口在监听 → 用主
+    - 主挂、备在监听 → 用备
+    - 都不通 → 仍返回主（保持既有报错口径，让上层看到代理连接失败）
+    - 只有主或只有备 → 直接用填了的那一个（不做探测）
+
+    Returns:
+        (active_url, active_source)，active_source ∈ {"primary", "backup", "none"}
+    """
+    if not primary and not backup:
+        return "", "none"
+    if not primary:
+        return backup, "backup"
+    if not backup:
+        return primary, "primary"
+
+    key = (primary, backup)
+    now = time.monotonic()
+    hit = _probe_cache.get(key)
+    if hit and now - hit[0] < _PROBE_TTL:
+        return hit[1], hit[2]
+
+    if _proxy_port_open(primary):
+        active, src = primary, "primary"
+    elif _proxy_port_open(backup):
+        active, src = backup, "backup"
+    else:
+        active, src = primary, "primary"
+    _probe_cache[key] = (now, active, src)
+    return active, src
+
+
+# ============================================================================
 # 统一读取 / 保存
 # ============================================================================
 
@@ -129,10 +196,16 @@ def get_proxy_settings() -> Dict:
     3. .env 环境变量（HTTP_PROXY / HTTPS_PROXY）
     4. 无代理（直连）
 
+    主地址确定后再与备用地址做端口探测选择：主挂自动用备、主恢复自动切回。
+
     返回 dict 包含：
-    - proxy_url: 当前生效的代理地址（已归一化为完整 URL）
-    - source: 代理来源 ("manual" / "system" / "env" / "none")
+    - proxy_url: 当前生效的代理地址（主备选择后的最终地址，已归一化）
+    - primary_url: 主候选地址（归一化）
+    - backup_url: 备用地址（归一化）
+    - source: 主地址来源 ("manual" / "system" / "env" / "none")
+    - active_source: 生效的是谁 ("primary" / "backup" / "none")
     - auto_detect: 是否启用系统代理检测
+    - manual_url / manual_backup_url: 手动填写的原始字符串（UI 回填输入框用）
     """
     cfg = dict(_DEFAULTS)
 
@@ -143,7 +216,10 @@ def get_proxy_settings() -> Dict:
             if key in stored and stored[key] not in (None, ""):
                 cfg[key] = stored[key]
 
-    # 2) 确定最终生效的代理地址
+    raw_manual = str(stored.get("proxy_url", "")).strip() if isinstance(stored, dict) else ""
+    raw_backup = str(stored.get("proxy_url_backup", "")).strip() if isinstance(stored, dict) else ""
+
+    # 2) 确定主候选地址
     proxy_url = ""
     source = "none"
 
@@ -167,12 +243,21 @@ def get_proxy_settings() -> Dict:
         source = "manual"
 
     # 归一化：确保 proxy_url 带协议前缀
-    proxy_url = _normalize_proxy_url(proxy_url)
+    primary_url = _normalize_proxy_url(proxy_url)
+    backup_url = _normalize_proxy_url(raw_backup)
+
+    # 3) 主备选择（主端口不通 → 自动切备）
+    active_url, active_source = _pick_active_proxy(primary_url, backup_url)
 
     return {
-        "proxy_url": proxy_url,
+        "proxy_url": active_url,
+        "primary_url": primary_url,
+        "backup_url": backup_url,
+        "active_source": active_source,
         "source": source,
         "auto_detect": bool(cfg.get("auto_detect", True)),
+        "manual_url": raw_manual,
+        "manual_backup_url": raw_backup,
     }
 
 
@@ -184,6 +269,8 @@ def save_proxy_settings(cfg: Dict) -> bool:
     clean = {}
     if "proxy_url" in cfg:
         clean["proxy_url"] = str(cfg["proxy_url"] or "").strip()
+    if "proxy_url_backup" in cfg:
+        clean["proxy_url_backup"] = str(cfg["proxy_url_backup"] or "").strip()
     if "auto_detect" in cfg:
         clean["auto_detect"] = bool(cfg["auto_detect"])
 
@@ -201,6 +288,7 @@ def save_proxy_settings(cfg: Dict) -> bool:
 
     ok = safe_write_json(PROXY_SETTINGS_FILE, clean)
     if ok:
+        _probe_cache.clear()
         logger.info("Proxy settings saved to %s", PROXY_SETTINGS_FILE)
     return ok
 

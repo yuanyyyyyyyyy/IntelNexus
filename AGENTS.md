@@ -19,7 +19,7 @@ IntelNexus：AI 驱动的多源网络情报分析平台。多源检索 / 简报�
 2. 代理环境变量键（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY，大小写不限）的嗅探只允许出现在 `intelnexus/config/proxy_settings.py`，业务代码统一走 `read_env_proxy()`
 3. `intelnexus/**` 禁止裸 `except:`
 - 依赖方向：`core/` 不得反向依赖 `knowledge/` / `briefing/`（共享文案与工具放 `core/`）
-- 改 UI 文案须同步 `intelnexus/ui/i18n.py` 中英两侧词条
+- 改 UI 文案须同步中英两侧词条：搜索工作台/搜索服务文案在 `intelnexus/search_app/i18n.py`，其余在 `intelnexus/ui/i18n.py`（运行时 `ui/i18n.get_text` 会合并读取 `search_app/i18n`）
 - 行为变更必须带回归测试；改动用户可见口径时同步 README / USER_GUIDE
 
 ## Git 规范

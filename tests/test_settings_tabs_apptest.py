@@ -39,7 +39,6 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 import config  # noqa: E402  # 仓库根目录的 config.py
 import intelnexus.analysis as analysis  # noqa: E402
 from intelnexus.briefing import scheduler_registry  # noqa: E402
-from intelnexus.briefing.config import BRIEFING_SECTIONS  # noqa: E402
 from intelnexus.briefing.config import WATCH_CATEGORIES  # noqa: E402
 from intelnexus.config import briefing_history as bh  # noqa: E402
 from intelnexus.config import email_settings  # noqa: E402
@@ -181,7 +180,18 @@ class _Stores:
         self.health = root / "source_health.json"
 
     def read(self, path, default=None):
-        return json.loads(path.read_text("utf-8")) if path.exists() else default
+        data = json.loads(path.read_text("utf-8")) if path.exists() else default
+        if path == self.sources and isinstance(data, dict) and data.get("version") == 2:
+            # 统一存储 v2 → 旧两段视图（仅自建源，预置源不在此视图中），沿用既有断言
+            buckets = {"subscription_sources": [], "custom_sources": []}
+            for rec in data.get("sources", []):
+                if rec.get("origin") == "preset":
+                    continue
+                key = ("custom_sources" if "search" in (rec.get("purposes") or [])
+                       else "subscription_sources")
+                buckets[key].append(rec)
+            return buckets
+        return data
 
     def all_sources(self):
         data = self.read(self.sources) or {}
@@ -381,6 +391,20 @@ def _open(key, stores=None):
     return open_tab(open_app(), key)
 
 
+def _open_add(at):
+    """打开「添加数据源」弹窗（单条添加页签）。"""
+    _click(at, "bf_open_add_dialog")
+    assert _has(at.text_input, "bf_source_name_input"), "添加弹窗未渲染"
+    return at
+
+
+def _open_opml(at):
+    """打开「添加数据源」弹窗并切到批量导入 OPML 页签。"""
+    _click(at, "bf_open_opml_dialog")
+    assert _has(at.file_uploader, "bf_opml_uploader"), "OPML 弹窗未渲染"
+    return at
+
+
 def _ok(url, latency=120, message="RSS 源可用"):
     return {"success": True, "latency_ms": latency, "message": message}
 
@@ -434,15 +458,14 @@ class TestNavigation:
 class TestSourcesTab:
 
     def test_empty_state_hint_and_no_manage_section(self, monkeypatch):
-        """没有任何数据源（无内置源也无自定义源）时显示空态与引导，不出搜索框。"""
-        import intelnexus.ui.briefing_viewer as bv
-        monkeypatch.setattr(bv, "_builtin_channel_rows", lambda: [])
+        """没有任何数据源（预置源与自建源都为空）时显示空态与引导，不出搜索框。"""
+        monkeypatch.setattr(src_store, "list_source_records", lambda: [])
         at = _open("sources")
         assert T("no_sources") in _text(at)
         assert not _has(at.text_input, "bf_src_search")
 
     def test_add_requires_all_fields(self, env):
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         _click(at, "bf_add_source_btn")
         assert _alert(at, "warning", T("fill_fields"))
         assert env.all_sources() == []
@@ -454,7 +477,7 @@ class TestSourcesTab:
     def test_add_rejects_unsafe_url(self, env):
         from intelnexus.core.security.url_guard import validate_external_url
 
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.text_input(key="bf_source_name_input").input("内网源")
         at.text_input(key="bf_source_url_input").input("http://127.0.0.1/rss")
         _click(at, "bf_add_source_btn")
@@ -463,7 +486,7 @@ class TestSourcesTab:
         assert env.all_sources() == []
 
     def test_add_rss_source_success_and_persisted(self, env):
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.text_input(key="bf_source_name_input").input("测试RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
         _preview(at)
@@ -484,7 +507,7 @@ class TestSourcesTab:
         assert _has(at.text_input, "bf_src_search")
 
     def test_add_rss_briefing_only_lands_in_subscription_sources(self, env):
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.checkbox(key="bf_source_purpose_search").set_value(False).run()
         at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
         at.selectbox(key="bf_source_category_selector").select(OTHER_CAT).run()
@@ -499,7 +522,7 @@ class TestSourcesTab:
         assert rec["category"] == OTHER_CAT
 
     def test_briefing_source_requires_explicit_category(self, env):
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         # 默认只勾检索 → 不出现关注点下拉
         assert not _has(at.selectbox, "bf_source_category_selector")
         at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
@@ -517,8 +540,8 @@ class TestSourcesTab:
         assert sorted(rec["purposes"]) == ["briefing", "search"]
 
     def test_add_web_template_requires_query_placeholder(self, env):
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("web_engine")
         at.text_input(key="bf_source_name_input").input("无占位模板")
         at.text_input(key="bf_source_url_input").input("https://example.com/")
         _click(at, "bf_add_source_btn")
@@ -526,8 +549,8 @@ class TestSourcesTab:
         assert env.all_sources() == []
 
     def test_add_web_source_lands_in_custom_sources(self, env):
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_web"))
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("web_engine")
         at.text_input(key="bf_source_name_input").input("门户")
         at.text_input(key="bf_source_url_input").input("https://example.com/search?q={query}")
         _preview(at)
@@ -541,7 +564,7 @@ class TestSourcesTab:
 
     def test_add_duplicate_url_variant_fails(self, env):
         env.seed_sources(_source("已有", RSS_URL))
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.text_input(key="bf_source_name_input").input("重复")
         at.text_input(key="bf_source_url_input").input("https://EXAMPLE.com/feed.xml/")
         _preview(at)
@@ -549,10 +572,21 @@ class TestSourcesTab:
         assert _alert(at, "error", T("source_add_failed"))
         assert [s["name"] for s in env.all_sources()] == ["已有"]
 
+    def test_web_and_onion_hide_briefing_checkbox(self, env):
+        """能力矩阵：只有 RSS 可勾「简报」，网页模板/洋葱源固定仅检索。"""
+        at = _open_add(_open("sources"))
+        assert _has(at.checkbox, "bf_source_purpose_briefing")  # 默认 RSS 可见
+        at.selectbox(key="bf_source_type_selector").select("web_engine").run()
+        assert not _has(at.checkbox, "bf_source_purpose_briefing")
+        assert T("source_search_only_purpose_note") in _text(at)
+        at.selectbox(key="bf_source_type_selector").select("onion").run()
+        assert not _has(at.checkbox, "bf_source_purpose_briefing")
+        assert T("source_search_only_purpose_note") in _text(at)
+
     def test_add_site_scoped_domain_source(self, env):
         """用户填「显示名 + 域名」即可加站内检索源：自动归一域名、只用于检索。"""
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_site_scoped"))
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("site_scoped")
         at.text_input(key="bf_source_name_input").input("知乎")
         at.text_input(key="bf_source_url_input").input("https://www.zhihu.com/question/1")
         _click(at, "bf_add_source_btn")
@@ -567,7 +601,9 @@ class TestSourcesTab:
         assert "**知乎**" in _text(at)
         assert T("source_type_site_scoped") in _text(at)
         assert not _has(at.checkbox, "bf_source_purpose_briefing")
-        # 重复域名（不同写法）被拒
+        # 重复域名（不同写法）被拒：弹窗已在保存后关闭，重新打开再填
+        _open_add(at)
+        at.selectbox(key="bf_source_type_selector").select("site_scoped").run()
         at.text_input(key="bf_source_name_input").input("知乎二号")
         at.text_input(key="bf_source_url_input").input("www.zhihu.com")
         _click(at, "bf_add_source_btn")
@@ -575,8 +611,8 @@ class TestSourcesTab:
         assert len(env.all_sources()) == 1
 
     def test_add_site_scoped_rejects_invalid_domain(self, env):
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_site_scoped"))
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("site_scoped")
         at.text_input(key="bf_source_name_input").input("坏域名")
         at.text_input(key="bf_source_url_input").input("不是域名")
         _click(at, "bf_add_source_btn")
@@ -588,8 +624,8 @@ class TestSourcesTab:
         from intelnexus.core.security import url_guard
         monkeypatch.setattr(url_guard, "validate_external_url",
                             lambda url, **kw: (True, "ok"))
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_json_api")).run()
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("json_api").run()
         at.text_input(key="bf_source_name_input").input("演练接口")
         at.text_input(key="bf_source_url_input").input(
             "https://api.example.com/search?q={query}")
@@ -619,8 +655,8 @@ class TestSourcesTab:
         from intelnexus.core.security import url_guard
         monkeypatch.setattr(url_guard, "validate_external_url",
                             lambda url, **kw: (True, "ok"))
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_json_api")).run()
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("json_api").run()
         at.text_input(key="bf_source_name_input").input("缺占位符")
         at.text_input(key="bf_source_url_input").input("https://api.example.com/search")
         _click(at, "bf_add_source_btn")
@@ -629,7 +665,7 @@ class TestSourcesTab:
 
     def test_add_requires_preview_before_save(self, env):
         """必过试抓才保存：只填表单不点预览，保存被拒。"""
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.text_input(key="bf_source_name_input").input("未预览")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
         _click(at, "bf_add_source_btn")
@@ -638,8 +674,8 @@ class TestSourcesTab:
 
     def test_add_css_list_source_with_detect_and_preview(self, env):
         """CSS 列表源：自动探测 → 使用候选 → 试抓预览 → 保存落库。"""
-        at = _open("sources")
-        at.selectbox(key="bf_source_type_selector").select(T("source_type_css_list")).run()
+        at = _open_add(_open("sources"))
+        at.selectbox(key="bf_source_type_selector").select("css_list").run()
         at.text_input(key="bf_source_name_input").input("新闻列表")
         at.text_input(key="bf_source_url_input").input("https://example.com/list")
         _click(at, "bf_detect_css_btn")
@@ -656,7 +692,7 @@ class TestSourcesTab:
 
     def test_template_prefills_form_then_preview_and_save(self, env):
         """示例模板只预填表单字段：不直接落库，仍要走试抓预览 → 添加。"""
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         assert env.read(env.sources)["custom_sources"] == []
         at.selectbox(key="bf_source_template_pick").select(3).run()   # GitHub 仓库搜索
         assert not at.exception, _exceptions(at)
@@ -664,7 +700,7 @@ class TestSourcesTab:
         assert at.text_input(key="bf_source_name_input").value == "GitHub 仓库"
         assert at.text_input(key="bf_source_url_input").value.startswith(
             "https://api.github.com/search/repositories?q={query}")
-        assert at.selectbox(key="bf_source_type_selector").value == T("source_type_json_api")
+        assert at.selectbox(key="bf_source_type_selector").value == "json_api"
         assert at.text_input(key="bf_source_json_items").value == "items"
         assert at.text_input(key="bf_source_json_url_field").value == "html_url"
         # 未试抓直接保存 → 被门禁拦下，不落库
@@ -721,19 +757,27 @@ class TestSourcesTab:
             self, env, monkeypatch):
         monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
                             lambda **kwargs: _StubRegistry(_StubSource("Alpha")))
-        results = {RSS_URL: _ok(RSS_URL, 150), "https://beta.example.com/rss": _fail(
-            "https://beta.example.com/rss", message="连接失败，请检查 URL 或代理配置")}
+        preset_ids = {r["id"] for r in src_store.list_source_records()
+                      if r.get("origin") == "preset"}
+        assert preset_ids, "预置源应已播种"
 
-        def _stub(url, fetch_type="web_engine", timeout=10):
-            return results[url]
+        def _stub(rec, timeout=8):
+            if rec.get("origin") == "preset":
+                return _ok(rec.get("name"), 20, "内置源可用")
+            if rec.get("url") == RSS_URL:
+                return _ok(RSS_URL, 150)
+            return _fail(rec.get("url"), message="连接失败，请检查 URL 或代理配置")
 
-        monkeypatch.setattr(src_store, "test_source", _stub)
+        monkeypatch.setattr(src_store, "test_source_record", _stub)
         env.seed_sources(_source("Alpha", RSS_URL), _source("Beta", "https://beta.example.com/rss"))
         at = _open("sources")
         _click(at, "bf_src_batch_test")
         rows = at.session_state["bf_src_batch_results"]
-        assert [(r["name"], r["success"], r["latency_ms"]) for r in rows] == [
+        assert [(r["name"], r["success"], r["latency_ms"]) for r in rows[:2]] == [
             ("Alpha", True, 150), ("Beta", False, 0)]
+        assert {r["name"] for r in rows[2:]} == {
+            r["name"] for r in src_store.list_source_records()
+            if r.get("origin") == "preset"}
         assert at.session_state["bf_src_batch_running"] is False
         text = _text(at)
         assert "Alpha — " + T("source_ok") in text
@@ -820,40 +864,74 @@ class TestSourcesTab:
         assert [s["name"] for s in env.all_sources()] == ["Beta"]
         assert "**Alpha**" not in _text(at)
 
-    def test_opml_upload_reveals_category_and_import_button(self):
-        at = _open("sources")
-        assert not _has(at.selectbox, "bf_opml_category")
+    def test_opml_dialog_previews_before_import_and_defaults_to_search(self, env):
+        """OPML 上传后先解析预览：默认用途仅检索（无关注点下拉），可切到简报。"""
+        at = _open_opml(_open("sources"))
         assert not _has(at.button, "bf_opml_import_btn")
         at.file_uploader(key="bf_opml_uploader").set_value(
             ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
-        assert _has(at.selectbox, "bf_opml_category")
+        assert not at.exception, _exceptions(at)
+        assert _has(at.radio, "bf_opml_purpose")       # 选用途在预览之后
+        assert not _has(at.selectbox, "bf_opml_category")
         assert _has(at.button, "bf_opml_import_btn")
+        assert T("opml_preview_summary").format(
+            total=2, ok=2, dup=0, invalid=0) in _text(at)
+        # 切到简报用途 → 出现关注点下拉（必选）
+        at.radio(key="bf_opml_purpose").set_value("briefing").run()
+        assert _has(at.selectbox, "bf_opml_category")
 
     def test_opml_import_success_persists(self, env):
-        at = _open("sources")
+        at = _open_opml(_open("sources"))
         at.file_uploader(key="bf_opml_uploader").set_value(
             ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
-        at.selectbox(key="bf_opml_category").select(OTHER_CAT)
+        at.radio(key="bf_opml_purpose").set_value("briefing").run()
+        at.selectbox(key="bf_opml_category").select(OTHER_CAT).run()
         _click(at, "bf_opml_import_btn")
         recs = env.read(env.sources)["subscription_sources"]
         assert [r["name"] for r in recs] == ["Feed One", "Feed Two"]
         assert all(r["category"] == OTHER_CAT for r in recs)
+        assert _alert(at, "success",
+                      T("opml_import_result").format(ok=2, dup=0, invalid=0))
+        assert not _has(at.button, "bf_opml_import_btn")     # 导入后弹窗关闭
 
-    def test_opml_import_counts_duplicates(self, env):
-        at = _open("sources")
+    def test_opml_import_defaults_to_search_and_flags_duplicates(self, env):
+        """默认仅检索 → 落自建检索源；同文件重传全部判重，不出现确认按钮。"""
+        at = _open_opml(_open("sources"))
         at.file_uploader(key="bf_opml_uploader").set_value(
             ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
         _click(at, "bf_opml_import_btn")
-        _click(at, "bf_opml_import_btn")
-        assert _alert(at, "success", T("opml_import_result").format(ok=0, dup=2))
+        recs = env.read(env.sources)["custom_sources"]
+        assert [r["name"] for r in recs] == ["Feed One", "Feed Two"]
+        assert all(r["purposes"] == ["search"] and r["category"] == "custom"
+                   for r in recs)
+        assert len(env.all_sources()) == 2
+        _open_opml(at)
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("feeds.opml", OPML.encode("utf-8"), "text/xml")).run()
+        assert not _has(at.button, "bf_opml_import_btn")
+        assert T("opml_nothing_to_import") in _text(at)
+        assert T("opml_preview_summary").format(
+            total=2, ok=0, dup=2, invalid=0) in _text(at)
         assert len(env.all_sources()) == 2
 
+    def test_opml_preview_counts_invalid_entries(self, env):
+        """OPML 里混入非法链接：预览标无效并给出原因，合法条目仍可导入。"""
+        bad = OPML.replace("https://two.example.com/rss", "ftp://two.example.com/rss")
+        at = _open_opml(_open("sources"))
+        at.file_uploader(key="bf_opml_uploader").set_value(
+            ("feeds.opml", bad.encode("utf-8"), "text/xml")).run()
+        assert T("opml_preview_summary").format(
+            total=2, ok=1, dup=0, invalid=1) in _text(at)
+        assert T("opml_import_confirm").format(n=1) in _text(at) or (
+            at.button(key="bf_opml_import_btn").label
+            == T("opml_import_confirm").format(n=1))
+
     def test_opml_invalid_xml_shows_parse_error(self, env):
-        at = _open("sources")
+        at = _open_opml(_open("sources"))
         at.file_uploader(key="bf_opml_uploader").set_value(
             ("bad.opml", b"<<< not xml", "text/xml")).run()
-        _click(at, "bf_opml_import_btn")
         assert _alert(at, "error", T("opml_parse_failed"))
+        assert not _has(at.button, "bf_opml_import_btn")
         assert env.all_sources() == []
 
     def test_page_survives_when_all_categories_are_disabled(self, env):
@@ -867,7 +945,7 @@ class TestSourcesTab:
 
     def test_add_source_shows_success_feedback(self, env):
         """成功提示必须撑过紧随其后的重绘（flash），且只显示一次。"""
-        at = _open("sources")
+        at = _open_add(_open("sources"))
         at.text_input(key="bf_source_name_input").input("测试RSS")
         at.text_input(key="bf_source_url_input").input(RSS_URL)
         _preview(at)
@@ -888,42 +966,196 @@ class TestSourcesTab:
         assert env.all_sources()[0]["name"] == "甲"
         assert _has(at.button, "bf_save_src_a")    # 编辑表单保留
 
-    def _stub_builtin_registry(self, monkeypatch, *pairs):
-        """把 UI 缓存的注册表替成只含指定内置通道（name, category）的替身。"""
-        reg = _StubRegistry(*[
-            SimpleNamespace(name=n, category=c, enabled=True) for n, c in pairs])
-        monkeypatch.setattr(_caches, "cached_registry",
-                            _StubCallable(lambda news_api_key=None: reg))
-
-    def test_builtin_channels_join_unified_list_and_filter(self, env, monkeypatch):
-        self._stub_builtin_registry(monkeypatch, ("Web", "web"), ("NVD", "threat_intel"))
+    def test_preset_rows_join_unified_list_with_same_controls(self, env):
         at = _open("sources")
         text = _text(at)
+        # 预置源与自建源同表：默认名显示本地化标签，徽章「预置」+「检索」
         assert "**网页(Web)**" in text and "**NVD 漏洞库**" in text
-        assert T("purpose_badge_builtin") in text
-        assert T("builtin_row_always_on") in text      # Web 无开关，标常开
-        assert _has(at.toggle, "bf_btoggle_NVD")       # NVD 给行内开关
-        assert not _has(at.toggle, "bf_btoggle_Web")
-        assert _has(at.text_input, "bf_src_search")    # 有内置源即可筛选，不再空态
+        assert T("source_origin_preset") in text
+        assert T("purpose_badge_builtin_search") in text
+        assert T("purpose_badge_both") not in text
+        assert T("builtin_sources_hint") in text
+        assert _has(at.text_input, "bf_src_search")    # 有预置源即可筛选，不再空态
         assert T("no_custom_sources") in text
+        # 每行同构控件：开关 / 测试 / 编辑 / 删除 / 恢复默认
+        for pid in ("preset_web", "preset_nvd"):
+            assert _has(at.toggle, f"bf_toggle_{pid}")
+            assert _has(at.button, f"bf_test_{pid}")
+            assert _has(at.button, f"bf_edit_{pid}")
+            assert _has(at.button, f"delbtn_src_{pid}")
+        assert _has(at.button, "bf_src_restore_presets")
+
+    def test_purpose_filter_hides_presets_in_briefing_and_keeps_in_search(self, env):
+        at = _open("sources")
         at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_search")).run()
         assert "**网页(Web)**" in _text(at) and "**NVD 漏洞库**" in _text(at)
         at.selectbox(key="bf_src_purpose_filter").select(T("purpose_filter_briefing")).run()
-        assert "**网页(Web)**" not in _text(at) and "**NVD 漏洞库**" not in _text(at)
+        text = _text(at)
+        assert "**网页(Web)**" not in text and "**NVD 漏洞库**" not in text
+        assert T("builtin_excluded_from_briefing_filter") in text
 
-    def test_builtin_row_toggle_writes_shared_source_toggles(self, env, monkeypatch):
+    def test_preset_row_toggle_writes_record_and_legacy_toggle(self, env, monkeypatch):
         # 开关副作用会写 config.ENABLE_* 兼容别名：先打上 monkeypatch 让 teardown 复原
         monkeypatch.setattr(config, "ENABLE_NVD", config.ENABLE_NVD)
-        self._stub_builtin_registry(monkeypatch, ("NVD", "threat_intel"))
+        pid = "preset_nvd"
+        before = next(r for r in src_store.list_source_records() if r["id"] == pid)["enabled"]
         at = _open("sources")
-        at.toggle(key="bf_btoggle_NVD").set_value(True).run()
+        at.toggle(key=f"bf_toggle_{pid}").set_value(not before).run()
         assert not at.exception, _exceptions(at)
+        rec = next(r for r in src_store.list_source_records() if r["id"] == pid)
+        assert rec["enabled"] is (not before)
         stored = env.read(env.root / "search_settings.json")
-        assert stored["source_toggles"].get("ENABLE_NVD") is True
-        assert config.ENABLE_NVD is True
-        # 权威开关（注册表与界面读取的来源）同步为 True（不再依赖 registry 模块属性）
-        from intelnexus.config.search_settings import get_source_toggles
-        assert get_source_toggles()["ENABLE_NVD"] is True
+        assert stored["source_toggles"].get("ENABLE_NVD") is (not before)
+        assert config.ENABLE_NVD is (not before)
+
+    def test_preset_row_test_button_uses_probe_and_records_last_test(self, env, monkeypatch):
+        seen = []
+
+        def _probe(rec, timeout=8):
+            seen.append(rec["id"])
+            return _ok("内置源可用", 42, "内置源可用")
+
+        monkeypatch.setattr("intelnexus.core.search.adapters.probe_source", _probe)
+        at = _open("sources")
+        _click(at, "bf_test_preset_secrss")
+        assert seen == ["preset_secrss"]
+        assert _alert(at, "success", "内置源可用")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_secrss")
+        assert rec["last_test"]["success"] is True
+        assert rec["last_test"]["latency_ms"] == 42
+
+    def test_preset_row_edit_renames_and_shows_note(self, env):
+        at = _open("sources")
+        _click(at, "bf_edit_preset_secrss")
+        assert at.text_input(key="bf_edit_name_preset_secrss").value == "SecRSS"
+        assert T("preset_edit_note") in _text(at)
+        at.text_input(key="bf_edit_name_preset_secrss").input("安全资讯-SecRSS")
+        _click(at, "bf_save_preset_secrss")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_secrss")
+        assert rec["name"] == "安全资讯-SecRSS"
+        assert "**安全资讯-SecRSS**" in _text(at)
+        assert not _has(at.button, "bf_save_preset_secrss")
+
+    def test_preset_config_fields_edit_and_validation(self, env):
+        at = _open("sources")
+        _click(at, "bf_edit_preset_secrss")
+        cfg_input = at.text_input(key="bf_edit_cfg_preset_secrss_base_url")
+        assert cfg_input.value == "https://www.secrss.com"
+        cfg_input.input("https://mirror.example.com")
+        _click(at, "bf_save_preset_secrss")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_secrss")
+        assert rec["config"]["base_url"] == "https://mirror.example.com"
+
+        # 列表型配置（tech_community.feeds）：非法 JSON 拒绝保存并保留表单
+        _click(at, "bf_edit_preset_tech_community")
+        at.text_area(key="bf_edit_cfg_preset_tech_community_feeds").input("{not json")
+        _click(at, "bf_save_preset_tech_community")
+        assert _alert(at, "error", T("preset_config_json_invalid").format(
+            field="RSS 子源列表（JSON）"))
+        assert _has(at.button, "bf_save_preset_tech_community")
+        old_feeds = next(
+            r for r in src_store.list_source_records()
+            if r["id"] == "preset_tech_community")["config"]["feeds"]
+        assert old_feeds[0]["name"] == "V2EX"
+        # 合法 JSON：保存生效
+        at.text_area(key="bf_edit_cfg_preset_tech_community_feeds").input(
+            '[{"name": "X", "url": "https://x.example/feed", "type": "rss"}]')
+        _click(at, "bf_save_preset_tech_community")
+        rec = next(r for r in src_store.list_source_records()
+                   if r["id"] == "preset_tech_community")
+        assert rec["config"]["feeds"] == [
+            {"name": "X", "url": "https://x.example/feed", "type": "rss"}]
+
+    def test_preset_secret_field_blank_keeps_existing(self, env):
+        at = _open("sources")
+        _click(at, "bf_edit_preset_nvd")
+        secret = at.text_input(key="bf_edit_cfg_preset_nvd_api_key")
+        assert secret.value == ""
+        secret.input("my-nvd-key")
+        _click(at, "bf_save_preset_nvd")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_nvd")
+        assert rec["config"]["api_key"] == "my-nvd-key"
+        # 再次打开留空保存：密钥不被清空
+        _click(at, "bf_edit_preset_nvd")
+        _click(at, "bf_save_preset_nvd")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_nvd")
+        assert rec["config"]["api_key"] == "my-nvd-key"
+
+    def test_preset_news_newsapi_key_is_edited_inside_the_source(self, env):
+        """NewsAPI Key 不再有侧边栏全局面板：它长在「新闻(News/RSS)」源的编辑框里。"""
+        at = _open("sources")
+        _click(at, "bf_edit_preset_news")
+        inp = at.text_input(key="bf_edit_cfg_preset_news_news_api_key")
+        assert inp.value == ""  # 密码框不回显
+        assert "NewsAPI" in inp.label
+        inp.input("news-key-123")
+        _click(at, "bf_save_preset_news")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_news")
+        assert rec["config"]["news_api_key"] == "news-key-123"
+
+        # 再次打开：已保存的密钥不回显，但出现「清除已保存的密钥」勾选
+        _click(at, "bf_edit_preset_news")
+        assert at.text_input(key="bf_edit_cfg_preset_news_news_api_key").value == ""
+        clear_box = at.checkbox(key="bf_edit_cfg_clear_preset_news_news_api_key")
+        assert clear_box.value is False
+        clear_box.set_value(True).run()
+        _click(at, "bf_save_preset_news")
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_news")
+        assert rec["config"]["news_api_key"] == ""
+
+    def test_xiaohongshu_edit_hosts_site_search_credentials(self, env, tmp_path):
+        """站内检索凭证入口嵌在依赖它的源编辑框里（不再是全局服务面板）。"""
+        at = _open("sources")
+        _click(at, "bf_edit_preset_xiaohongshu")
+        assert _has(at.selectbox, "bf_ss_preset_xiaohongshu_provider_select")
+        assert _has(at.text_input, "bf_ss_preset_xiaohongshu_field_bocha_api_key")
+        at.text_input(
+            key="bf_ss_preset_xiaohongshu_field_bocha_api_key"
+        ).input("sk-bocha-123456789")
+        _click(at, "bf_ss_preset_xiaohongshu_save_btn")
+        stored = json.loads((tmp_path / "search_settings.json").read_text("utf-8"))
+        assert stored["bocha_api_key"] == "sk-bocha-123456789"
+        # 保存后留在当前源的编辑态（不丢上下文）
+        assert _has(at.button, "bf_save_preset_xiaohongshu")
+
+    def test_user_site_scoped_edit_hosts_site_search_credentials(self, env):
+        """用户自建的站内检索域名源：编辑框里同样出现站内检索凭证块。"""
+        rec = _source("微博源", "https://weibo.com", type_="web_engine", sid="src_weibo")
+        rec.update({"fetch_type": "site_scoped", "site_domain": "weibo.com",
+                    "purposes": ["search"]})
+        env.seed_sources(rec)
+        at = _open("sources")
+        _click(at, "bf_edit_src_weibo")
+        assert _has(at.text_input, "bf_edit_url_src_weibo")
+        assert _has(at.selectbox, "bf_ss_src_weibo_provider_select")
+        assert _has(at.text_input, "bf_ss_src_weibo_field_bocha_api_key")
+
+    def test_plain_sources_edit_has_no_site_search_block(self, env):
+        """不依赖站内检索的源编辑框不应多出凭证区（只有需要它的源才有）。"""
+        at = _open("sources")
+        _click(at, "bf_edit_preset_secrss")
+        assert not any(k.endswith("_provider_select") for k in
+                       [getattr(e, "key", "") or "" for e in at.selectbox])
+        assert not _has(at.text_input, "bf_ss_preset_secrss_field_bocha_api_key")
+
+    def test_delete_preset_stays_deleted_and_restore_brings_it_back(self, env):
+        at = _open("sources")
+        _click(at, "delbtn_src_preset_qianxin")
+        _click(at, "delyes_src_preset_qianxin")
+        ids = {r["id"] for r in src_store.list_source_records()}
+        assert "preset_qianxin" not in ids
+        assert "**奇安信**" not in _text(at)
+        # 重新打开页面（等同刷新/重启）不复活
+        at2 = _open("sources")
+        assert "**奇安信**" not in _text(at2)
+        assert "preset_qianxin" not in {
+            r["id"] for r in src_store.list_source_records()}
+        # 恢复默认：缺失的预置回来，已删除标记清除
+        _click(at2, "bf_src_restore_presets")
+        assert _alert(at2, "success", T("restore_default_sources_done").format(count=1))
+        ids = {r["id"] for r in src_store.list_source_records()}
+        assert "preset_qianxin" in ids
+        assert "**奇安信**" in _text(at2)
 
     def test_edit_search_only_source_keeps_custom_category(self, env):
         src_store.add_source("web", "模板源", "https://example.com/s?q={query}",
@@ -936,6 +1168,94 @@ class TestSourcesTab:
         _click(at, f"bf_save_{sid}")
         rec = env.read(env.sources)["custom_sources"][0]
         assert rec["name"] == "模板源2" and rec["category"] == "custom"
+
+    # ---- 2026-12-28 交互重构新增回归：弹窗/分页/筛选/批量/预置折叠 ----
+
+    def test_add_dialog_closes_after_save(self, env):
+        at = _open_add(_open("sources"))
+        at.text_input(key="bf_source_name_input").input("测试RSS")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _preview(at)
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "success", T("source_added"))
+        assert not _has(at.button, "bf_add_source_btn")      # 保存后弹窗关闭
+        assert "**测试RSS**" in _text(at)
+
+    def test_add_continue_keeps_dialog_open_and_resets_form(self, env):
+        at = _open_add(_open("sources"))
+        at.checkbox(key="bf_source_add_continue").set_value(True).run()
+        at.text_input(key="bf_source_name_input").input("继续源")
+        at.text_input(key="bf_source_url_input").input(RSS_URL)
+        _preview(at)
+        _click(at, "bf_add_source_btn")
+        assert _alert(at, "success", T("source_added"))
+        assert _has(at.button, "bf_add_source_btn")          # 弹窗仍开
+        assert at.text_input(key="bf_source_name_input").value == ""   # 表单已清空
+        assert at.text_input(key="bf_source_url_input").value == ""
+        assert len(env.all_sources()) == 1
+
+    def test_pagination_caps_rows_and_resets_on_filter_change(self, env):
+        env.seed_sources(*[
+            _source(f"源{i:02d}", f"https://s{i}.example.com/rss", sid=f"src_p{i:02d}")
+            for i in range(25)])
+        at = _open("sources")
+        text = _text(at)
+        assert "**源00**" in text and "**源19**" in text
+        assert "**源20**" not in text                # 第 1 页只渲染前 20 条
+        assert T("source_page_info").format(
+            page=1, pages=2, start=1, end=20, total=25) in text
+        _click(at, "bf_src_next_page")
+        text = _text(at)
+        assert "**源20**" in text and "**源24**" in text
+        assert "**源00**" not in text
+        assert at.session_state["bf_src_page"] == 2
+        # 筛选条件变化 → 页号回到第 1 页
+        at.text_input(key="bf_src_search").input("源0").run()
+        assert at.session_state["bf_src_page"] == 1
+        assert "**源00**" in _text(at)
+
+    def test_presets_collapsed_with_custom_sources_and_toggle_expands(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        assert "**网页(Web)**" not in _text(at)       # 有自建源时预置区默认折叠
+        assert _has(at.button, "bf_src_toggle_presets")
+        _click(at, "bf_src_toggle_presets")
+        assert "**网页(Web)**" in _text(at)
+        n_preset = len([r for r in src_store.list_source_records()
+                        if r.get("origin") == "preset"])
+        assert at.button(key="bf_src_toggle_presets").label == T(
+            "source_presets_expanded").format(count=n_preset)
+
+    def test_origin_and_status_filters(self, env):
+        env.seed_sources(
+            _source("Alpha", RSS_URL),
+            _source("Beta", "https://beta.example.com/rss", enabled=False))
+        at = _open("sources")
+        at.selectbox(key="bf_src_origin_filter").select("preset").run()
+        text = _text(at)
+        assert "**网页(Web)**" in text and "**Alpha**" not in text
+        at.selectbox(key="bf_src_origin_filter").select("all").run()
+        at.selectbox(key="bf_src_status_filter").select("disabled").run()
+        text = _text(at)
+        assert "**Beta**" in text and "**Alpha**" not in text
+
+    def test_bulk_disable_and_delete_selected(self, env):
+        env.seed_sources(
+            _source("Alpha", RSS_URL),
+            _source("Beta", "https://beta.example.com/rss"))
+        at = _open("sources")
+        at.checkbox(key="bf_sel_src_alpha").set_value(True).run()
+        at.checkbox(key="bf_sel_src_beta").set_value(True).run()
+        assert T("source_bulk_selected").format(n=2) in _text(at)
+        _click(at, "bf_bulk_disable")
+        assert all(not s["enabled"] for s in env.all_sources())
+        _click(at, "bf_bulk_delete")
+        assert _has(at.button, "bf_bulk_del_yes")
+        _click(at, "bf_bulk_del_no")
+        assert len(env.all_sources()) == 2
+        _click(at, "bf_bulk_delete")
+        _click(at, "bf_bulk_del_yes")
+        assert env.all_sources() == []
 
 
 # ===========================================================================
@@ -1352,24 +1672,23 @@ class TestWatchTab:
         assert _alert(at, "warning", T("fill_fields"))
         assert env.read(env.watch) == {}
 
-    def test_section_selectbox_offers_none_plus_sections(self):
+    def test_no_section_dropdown_in_category_forms(self):
+        """板块归属改为内部只读派生：新增/编辑关注点表单都不再出现板块下拉。"""
         at = _open("watch")
-        select = at.selectbox(key="bf_cat_new_section")
-        assert select.options[0] == T("category_section_none")
-        assert list(select.options[1:]) == list(BRIEFING_SECTIONS)
-        assert select.value == ""
+        assert not _has(at.selectbox, "bf_cat_new_section")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        assert not _has(at.selectbox, "bf_edit_cat_section_cyber_vuln")
 
     def test_add_success_persists_and_lists(self, env):
         at = _open("watch")
         at.text_input(key="bf_cat_new_name").input("云安全")
-        at.selectbox(key="bf_cat_new_section").select(BRIEFING_SECTIONS[1])
         at.text_area(key="bf_cat_new_queries").input("cloud security\n\n零信任  ")
         _click(at, "bf_cat_add_btn")
         stored = env.read(env.watch)
         assert list(stored) == ["custom"]   # 纯中文名称自动生成 custom，用户无需填 ID
         assert stored["custom"] == {
             "name": "云安全", "name_en": "云安全", "description": "", "icon": "info",
-            "section": BRIEFING_SECTIONS[1], "search_queries": ["cloud security", "零信任"],
+            "search_queries": ["cloud security", "零信任"],
             "enabled": True,
         }
         assert "● **云安全**" in _text(at)
@@ -1392,6 +1711,7 @@ class TestWatchTab:
         _click(at, "bf_cat_add_btn")
         new_cid = next(iter(env.read(env.watch)))
         open_tab(at, "sources")
+        _open_add(at)          # 添加表单在弹窗里：先打开添加弹窗
         at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
         assert "云安全" in at.selectbox(key="bf_source_category_selector").options
         open_tab(at, "subs")
@@ -1484,7 +1804,7 @@ class TestWatchTab:
         _click(at, "bf_save_cat_cyber_vuln")
         after = cat_store.get_category("cyber_vuln")
         assert after["name"] == "漏洞情报" and after["search_queries"] == ["cve", "exploit"]
-        assert after["section"] == before["section"]  # 未编辑的默认字段保留
+        assert "section" not in after  # 未编辑的默认字段保留
         assert "● **漏洞情报**" in _text(at)
         assert "2 条查询" in _text(at)
 
@@ -1525,6 +1845,15 @@ class TestWatchTab:
         after = cat_store.get_category("cyber_vuln")
         assert after["name"] == "漏洞情报"
         assert after["search_queries"] == ["cve", "exploit"]
+
+    def test_edit_form_has_no_section_picker(self, env):
+        at = _open("watch")
+        _click(at, "bf_edit_cat_cyber_vuln")
+        assert not _has(at.selectbox, "bf_edit_cat_section_cyber_vuln")
+        at.text_input(key="bf_edit_cat_name_cyber_vuln").input("漏洞情报")
+        _click(at, "bf_save_cat_cyber_vuln")
+        after = cat_store.get_category("cyber_vuln")
+        assert "section" not in after   # 不再写入用户可配的板块字段
 
     def test_edit_cancel(self, env):
         at = _open("watch")
@@ -1871,6 +2200,7 @@ class TestCrossTab:
         at = _open("watch")
         assert not _has(at.toggle, "bf_toggle_cat_cyber_vuln")
         open_tab(at, "sources")
+        _open_add(at)          # 添加表单在弹窗里：先打开添加弹窗
         at.checkbox(key="bf_source_purpose_briefing").set_value(True).run()
         assert WATCH_CATEGORIES["cyber_vuln"]["name"] not in \
             at.selectbox(key="bf_source_category_selector").options

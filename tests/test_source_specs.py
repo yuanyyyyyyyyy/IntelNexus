@@ -134,8 +134,19 @@ def test_unknown_toggle_key_rejected(monkeypatch):
 # 注册表：构造 / 权重 / 过滤全部来自 spec
 # ---------------------------------------------------------------------------
 
+def _preset_records(enabled=True):
+    from intelnexus.core.search.adapters import adapter_specs
+    return [{
+        "id": f"preset_{a.type}", "type": a.type, "name": a.preset_name,
+        "category": a.category, "enabled": enabled, "purposes": ["search"],
+        "origin": "preset", "weight": a.weight,
+    } for a in adapter_specs() if a.preset]
+
+
 def test_registry_builds_sources_from_specs_and_weights(monkeypatch):
-    _patch_toggles(monkeypatch, {k: True for k in ss.get_source_toggles()})
+    from intelnexus.config import sources as sources_cfg
+    monkeypatch.setattr(sources_cfg, "list_source_records",
+                        lambda: _preset_records(enabled=True))
     reg = SearchSourceRegistry(news_api_key=None)
     builtin_names = {type(s).__name__ for s in reg._builtin}
     assert "NVDSearchSource" in builtin_names
@@ -144,19 +155,24 @@ def test_registry_builds_sources_from_specs_and_weights(monkeypatch):
         assert reg._source_weights[spec.name] == spec.weight
 
 
-def test_registry_skips_toggled_off_sources_but_keeps_always_registered(monkeypatch):
-    _patch_toggles(monkeypatch, {k: False for k in ss.get_source_toggles()})
+def test_registry_skips_disabled_records_but_keeps_always_registered(monkeypatch):
+    from intelnexus.config import sources as sources_cfg
+    monkeypatch.setattr(sources_cfg, "list_source_records",
+                        lambda: _preset_records(enabled=False))
     reg = SearchSourceRegistry(news_api_key=None)
     names = {s.name for s in reg._builtin}
-    # 常开源始终在；有开关且关闭的不在
-    assert {"Web", "News", "SecRSS", "TechCommunity", "Qianxin"} <= names
-    assert "NVD" not in names and "Xiaohongshu" not in names
-    # 暗网有开关但 always_registered=True：源对象保留（开关是内部检索门控）
+    # 统一存储 enabled=False 的预置源不注册；只有暗网 always_registered 保留实例
+    # （其记录开关是内部检索门控，实例保留用于门控语义）
     assert "DarkWeb" in names
+    for n in ("Web", "News", "SecRSS", "TechCommunity", "Qianxin", "NVD",
+              "Xiaohongshu"):
+        assert n not in names
 
 
-def test_adding_a_spec_file_register_auto_includes_source(monkeypatch):
-    """只追加一个 SourceSpec 声明，注册表即自动构造它并应用其权重。"""
+def test_adding_a_spec_file_register_auto_includes_source(monkeypatch, tmp_path):
+    """只追加一个 SourceSpec 声明，适配器发现/预置播种/注册表/权重全自动跟随。"""
+    from intelnexus.config import sources as sources_cfg
+    from intelnexus.core.search.adapters import reset_adapter_cache
     from intelnexus.core.search.source import BaseSearchSource
 
     class FakeSource(BaseSearchSource):
@@ -178,16 +194,20 @@ def test_adding_a_spec_file_register_auto_includes_source(monkeypatch):
     )
     base = spec_mod.source_specs()
     monkeypatch.setattr(spec_mod, "source_specs", lambda: base + (fake,))
+    monkeypatch.setattr(sources_cfg, "SOURCES_FILE", str(tmp_path / "sources.json"))
     _patch_toggles(monkeypatch, {"ENABLE_FAKE": True})
-
-    reg = SearchSourceRegistry(news_api_key=None)
-    fake_src = next((s for s in reg._builtin if s.name == "Fake"), None)
-    assert fake_src is not None
-    assert reg._source_weights["Fake"] == 1.7
-    # 关闭开关即不注册（走 spec.toggle_key，无需改 registry 代码）
-    _patch_toggles(monkeypatch, {"ENABLE_FAKE": False})
-    reg2 = SearchSourceRegistry(news_api_key=None)
-    assert all(s.name != "Fake" for s in reg2._builtin)
+    reset_adapter_cache()
+    try:
+        reg = SearchSourceRegistry(news_api_key=None)
+        fake_src = next((s for s in reg._builtin if s.name == "Fake"), None)
+        assert fake_src is not None
+        assert reg._source_weights["Fake"] == 1.7
+        # 关闭该预置记录即不再注册（走统一记录的 enabled，无需改 registry 代码）
+        assert sources_cfg.toggle_source("preset_fake", False) is True
+        reg2 = SearchSourceRegistry(news_api_key=None)
+        assert all(s.name != "Fake" for s in reg2._builtin)
+    finally:
+        reset_adapter_cache()
 
 
 # ---------------------------------------------------------------------------

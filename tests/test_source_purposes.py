@@ -84,8 +84,15 @@ class TestAddSourcePurposes:
                               purposes=["search"]) is True
         assert src.get_all_sources()["custom_sources"][0]["url"] == TEMPLATE_URL
 
-    def test_briefing_only_web_does_not_require_query(self, files):
+    def test_briefing_only_web_rejected_by_capability(self, files):
+        # 网页模板不支持简报用途：界面不再给出勾选，数据层也拒绝入库
         assert src.add_source("web", "W", "https://example.com/page", "ai_news",
+                              purposes=["briefing"]) is False
+        assert src.get_all_sources()["subscription_sources"] == []
+        assert src.get_all_sources()["custom_sources"] == []
+
+    def test_briefing_only_rss_does_not_require_query(self, files):
+        assert src.add_source("rss", "R", "https://example.com/page", "ai_news",
                               purposes=["briefing"]) is True
         assert src.get_all_sources()["subscription_sources"][0]["purposes"] == ["briefing"]
 
@@ -107,11 +114,13 @@ class TestDedupTemplateUrls:
         # 只有 query 不同（lang 参数）的另一个模板不应被当成重复
         assert src.add_source("web", "B", "https://bing.example.com/search?q={query}&lang=zh",
                               "ai_news", purposes=["search"]) is True
-        # 无 query 的普通页面也不与模板判重
+        # 无 query 的普通页面也不与模板判重（用 css_list 静态列表源承载普通页面）
         assert src.add_source("web", "C", "https://bing.example.com/search",
-                              "ai_news", purposes=["briefing"]) is True
-        assert len(src.get_all_sources()["custom_sources"]) == 2
-        assert len(src.get_all_sources()["subscription_sources"]) == 1
+                              "ai_news", fetch_type="css_list",
+                              purposes=["search"],
+                              extra_fields={"css_item": "article"}) is True
+        assert len(src.get_all_sources()["custom_sources"]) == 3
+        assert src.get_all_sources()["subscription_sources"] == []
 
     def test_same_template_still_dedups(self, files):
         assert src.add_source("web", "A", TEMPLATE_URL, "ai_news", purposes=["search"]) is True
@@ -165,6 +174,101 @@ class TestUpdateSourcePurposes:
         assert lt["message"] == "RSS 源可用 (123ms)" and lt["ts"]
         # 简报源的 last_test 写入不改变用途与段位
         assert rec["purposes"] == ["briefing"]
+
+
+class TestPurposeCapabilities:
+    """能力矩阵（fetch_type × 用途）：入库校验、更新校验、读取过滤。"""
+
+    def test_web_engine_rejects_briefing(self, files):
+        assert src.add_source("web", "W", TEMPLATE_URL, "ai_news",
+                              purposes=["search", "briefing"]) is False
+        assert src.add_source("web", "W", "https://example.com/page", "ai_news",
+                              purposes=["briefing"]) is False
+        assert src.get_all_sources()["custom_sources"] == []
+        assert src.get_all_sources()["subscription_sources"] == []
+
+    def test_onion_rejects_briefing(self, files):
+        assert src.add_source("web", "O", "https://example.com/", "cyber_vuln",
+                              fetch_type="onion", purposes=["search", "briefing"]) is False
+        assert src.get_all_sources()["custom_sources"] == []
+
+    def test_update_fetch_type_rejects_unsupported_purpose_combo(self, files):
+        assert src.add_source("rss", "R", RSS_URL, "cyber_vuln",
+                              purposes=["search", "briefing"]) is True
+        sid = src.get_all_sources()["custom_sources"][0]["id"]
+        assert src.update_source(sid, {"fetch_type": "web_engine"}) is False
+        rec = src.get_all_sources()["custom_sources"][0]
+        assert rec["fetch_type"] == "rss"
+        assert sorted(rec["purposes"]) == ["briefing", "search"]
+
+    def test_update_rejects_adding_briefing_to_onion(self, files):
+        assert src.add_source("web", "O", "https://example.com/", "cyber_vuln",
+                              fetch_type="onion", purposes=["search"]) is True
+        sid = src.get_all_sources()["custom_sources"][0]["id"]
+        assert src.update_source(sid, {"purposes": ["search", "briefing"]}) is False
+        assert src.get_all_sources()["custom_sources"][0]["purposes"] == ["search"]
+
+    def test_legacy_briefing_web_source_skipped_by_category(self, files):
+        import json
+        data = {"subscription_sources": [{
+            "id": "src_legacy", "name": "LegacyWeb",
+            "url": "https://example.com/page", "type": "web",
+            "fetch_type": "web_engine", "category": "cyber_vuln",
+            "enabled": True, "purposes": ["briefing"],
+        }], "custom_sources": []}
+        files.joinpath("sources.json").write_text(json.dumps(data), encoding="utf-8")
+        assert src.get_sources_by_category("cyber_vuln") == []
+        # 只改启停不触碰用途/抓取方式：存量脏数据仍可操作（不被锁死）
+        assert src.toggle_source("src_legacy", False) is True
+
+
+class TestRegistryPurposeLoading:
+    """registry 按 purposes 加载用户源（两段都读）、并按 id 排除直采源。"""
+
+    def test_loads_both_buckets_by_purposes(self, files):
+        import json
+        data = {
+            "custom_sources": [
+                {"id": "c_brief", "name": "InCustomButBrief",
+                 "url": "https://example.com/f.xml", "type": "rss",
+                 "fetch_type": "rss", "category": "cyber_vuln",
+                 "enabled": True, "purposes": ["briefing"]},
+                {"id": "c_search", "name": "CustomSearch", "url": TEMPLATE_URL,
+                 "type": "web", "fetch_type": "web_engine", "category": "custom",
+                 "enabled": True, "purposes": ["search"]},
+            ],
+            "subscription_sources": [
+                {"id": "s_search", "name": "SubSearch", "url": TEMPLATE_URL,
+                 "type": "web", "fetch_type": "web_engine", "category": "custom",
+                 "enabled": True, "purposes": ["search"]},
+                {"id": "s_brief", "name": "BriefOnly", "url": RSS_URL,
+                 "type": "rss", "fetch_type": "rss", "category": "cyber_vuln",
+                 "enabled": True, "purposes": ["briefing"]},
+            ],
+        }
+        files.joinpath("sources.json").write_text(json.dumps(data), encoding="utf-8")
+        from intelnexus.core.search.registry import SearchSourceRegistry
+        reg = SearchSourceRegistry(news_api_key=None, darkweb_advanced=False, tor_port=9150)
+        assert {s.source_id for s in reg._user_sources} == {"c_search", "s_search"}
+
+    def test_get_sources_by_mode_excludes_source_ids(self, files):
+        import json
+        data = {
+            "custom_sources": [
+                {"id": "src_x", "name": "DualRss", "url": RSS_URL,
+                 "type": "rss", "fetch_type": "rss", "category": "custom",
+                 "enabled": True, "purposes": ["search", "briefing"]},
+            ],
+            "subscription_sources": [],
+        }
+        files.joinpath("sources.json").write_text(json.dumps(data), encoding="utf-8")
+        from intelnexus.core.search.registry import SearchSourceRegistry
+        reg = SearchSourceRegistry(news_api_key=None, darkweb_advanced=False, tor_port=9150)
+        assert any(getattr(s, "source_id", None) == "src_x"
+                   for s in reg.get_sources_by_mode("all"))
+        names = [getattr(s, "source_id", None)
+                 for s in reg.get_sources_by_mode("all", exclude_source_ids={"src_x"})]
+        assert "src_x" not in names
 
 
 class TestBriefingCategoryFilter:

@@ -78,8 +78,12 @@ class TestSourcesStore:
 
     def test_first_read_creates_empty_structure(self, files):
         assert not files.sources.exists()
+        # 旧视图（自建源两段）为空；磁盘为 v2 存储并已播种预置源记录
         assert src.get_all_sources() == EMPTY_SOURCES
-        assert _read(files.sources) == EMPTY_SOURCES
+        stored = _read(files.sources)
+        assert stored["version"] == 2
+        assert stored["presets_seeded"]
+        assert all(r["origin"] == "preset" for r in stored["sources"])
 
     def test_add_rss_lands_in_subscription_sources(self, files):
         assert src.add_source("rss", "示例RSS", RSS_URL, "cyber_vuln") is True
@@ -165,7 +169,9 @@ class TestSourcesStore:
         sid_b = [s for s in src.get_all_sources()["custom_sources"]
                  if s["name"] == "B"][0]["id"]
         src.toggle_source(sid_b, False)
-        assert [s["name"] for s in src.get_enabled_sources()] == ["A"]
+        user_enabled = [s["name"] for s in src.get_enabled_sources()
+                        if s.get("origin") == "user"]
+        assert user_enabled == ["A"]
 
     def test_update_merges_only_given_fields(self, files):
         src.add_source("rss", "A", RSS_URL, "cyber_vuln")

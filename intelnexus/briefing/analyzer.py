@@ -11,7 +11,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional
 from datetime import datetime, timedelta
 
-from intelnexus.briefing.config import WATCH_CATEGORIES, BRIEFING_CONFIG
+from intelnexus.briefing.config import (
+    WATCH_CATEGORIES, BRIEFING_CONFIG,
+    # 关注点分组定义在 config，与推送板块归属共用同一份真理，禁止在此重复定义
+    AI_DYNAMIC_CATS, CYBER_DYNAMIC_CATS, CVE_CATS,
+    POLICY_CATS, ATTACK_CATS, PROTECTION_CATS,
+)
 from intelnexus.briefing.prompts import get_prompt
 from intelnexus.briefing.templates import (
     render_markdown_briefing,
@@ -58,14 +63,6 @@ def format_briefing_date(date_format: str = None) -> str:
         date_format = BRIEFING_CONFIG["format"]["date_format"]
     weekday_cn = f"（星期{WEEKDAY_CN[now.weekday()]}）"
     return now.strftime(date_format) + weekday_cn
-
-# 各板块对应的采集类目
-AI_DYNAMIC_CATS = ["ai_gov_usage", "ai_china_narrative", "ai_legislation", "ai_data_leak"]
-CYBER_DYNAMIC_CATS = ["cyber_vuln", "cyber_attack"]
-CVE_CATS = ["cyber_vuln", "cyber_attack", "ai_data_leak"]
-POLICY_CATS = ["ai_legislation", "cyber_attack"]
-ATTACK_CATS = ["cyber_attack", "ai_data_leak"]
-PROTECTION_CATS = ["cyber_vuln", "cyber_attack", "ai_data_leak"]
 
 # 生成顺序与展示名称（供进度文案与警告使用）
 GENERATION_SECTIONS = [

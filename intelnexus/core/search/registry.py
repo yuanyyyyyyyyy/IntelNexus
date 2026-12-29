@@ -1,7 +1,7 @@
 """
 搜索源注册表
 ============
-统一调度入口。内置源（web/news/darkweb）与用户源（custom_sources）在此注册，
+统一调度入口。内置源（web/news/darkweb）与用户源（sources.json 中 purposes 含检索的源）在此注册，
 调度层（main.py / search_pipeline.py）只通过 get_sources_by_mode / collect 与注册表交互，
 不再硬编码 mode 分支。
 
@@ -100,14 +100,8 @@ class SearchSourceRegistry:
         #: 它们只是试探，collect() 据此限制等待时长，不让慢的试探源拖住正常结果。
         self.last_stale_sources: List[str] = []
 
-        # 内置源：全部由 core/search/sources/*.py 的 SOURCE spec 生成。
-        # 新增一个源只需新增/修改该源自己的 spec 文件——注册、权重、开关、
-        # 排序、来源标签自动跟着变，本文件不再维护任何手写清单。
-        from intelnexus.config import search_settings as _search_settings
-        from intelnexus.core.search.spec import SourceContext, source_specs
+        from intelnexus.core.search.spec import SourceContext
 
-        specs = source_specs()
-        toggles = _search_settings.get_source_toggles()
         ctx = SourceContext(
             news_api_key=news_api_key,
             darkweb_advanced=darkweb_advanced,
@@ -115,115 +109,106 @@ class SearchSourceRegistry:
             ui_sites=tuple(ui_sites or ()),
             web_threads=web_threads,
         )
+        self._ctx = ctx
         self._builtin: List[BaseSearchSource] = []
-        for spec in specs:
-            # 有开关且未启用 → 不注册；always_registered 的源（暗网）例外：
-            # 开关是其内部检索门控，源对象仍需保留（列表展示/再次开启）。
-            if spec.toggle_key and not spec.always_registered:
-                enabled = toggles.get(spec.toggle_key, spec.default_enabled)
-                if not enabled:
-                    continue
-            self._builtin.append(spec.factory(ctx))
-
-        # 用户源（运行时从 sources.py 加载）
-        self._user_sources: List[UserSource] = []
-        self._load_user_sources()
-
-        # 源权重：键与各源实例的 src.name 一致（collect 以 src.name 取值），
-        # 数值来自各源 spec.weight（权威漏洞库权重更高）。
-        self._source_weights = {spec.name: float(spec.weight) for spec in specs}
+        self._user_sources: List[BaseSearchSource] = []
+        self._source_weights: Dict[str, float] = {}
+        self._load_all_sources()
 
     # ------------------------------------------------------------------
-    # 用户源持久化（延迟导入 intel-briefing 的 sources.py，容错）
+    # 源加载：统一从 sources.json v2 记录构建（预置源 + 自建源同一条路径）
     # ------------------------------------------------------------------
+    def _load_all_sources(self):
+        """从统一存储读取记录，按用途/启用状态构造源实例。
+
+        预置源（origin=preset）与前内置通道一一对应，同样可被禁用/删除/恢复；
+        ``always_registered`` 的暗网在记录关闭时仍保留实例（旧门控语义兼容）。
+        """
+        from intelnexus.core.search.adapters import (
+            adapter_specs, build_source_from_record,
+        )
+
+        adapters = {a.type: a for a in adapter_specs()}
+        # 权重：预置适配器的权重始终登记（即使当前未启用，collect 出口排序仍可用）
+        weights: Dict[str, float] = {
+            a.preset_name: float(a.weight)
+            for a in adapter_specs() if a.preset and a.preset_name
+        }
+        builtin: List[BaseSearchSource] = []
+        user: List[BaseSearchSource] = []
+
+        try:
+            from intelnexus.config.sources import (
+                PURPOSE_SEARCH, list_source_records, source_purposes,
+            )
+            records = list_source_records()
+        except ImportError:
+            logger.debug("未找到 intelnexus.config.sources，跳过数据源加载")
+            records = []
+        except Exception as e:
+            logger.warning(f"读取数据源记录失败: {e}")
+            records = []
+
+        for rec in records:
+            if PURPOSE_SEARCH not in (source_purposes(rec) or []):
+                continue
+            adapter = adapters.get(str(rec.get("type") or ""))
+            if adapter is None:
+                logger.warning(f"未知的数据源适配器类型，跳过: {rec.get('type')!r}")
+                continue
+            enabled = bool(rec.get("enabled", True))
+            if not enabled and not adapter.always_registered:
+                continue
+            try:
+                src = build_source_from_record(
+                    rec, getattr(self, "_ctx", None) or SourceContext())
+            except Exception as e:
+                logger.warning(f"构造数据源失败 {rec.get('name')}: {e}")
+                continue
+            src.enabled = True
+            if adapter.weight:
+                weights[src.name] = float(adapter.weight)
+            if rec.get("origin") == "preset":
+                builtin.append(src)
+            else:
+                user.append(src)
+
+        self._builtin = builtin
+        self._user_sources = user
+        self._source_weights = weights
+
     def _load_user_sources(self):
+        """兼容旧调用：从旧版两段视图加载自建检索源（新代码走 _load_all_sources）。"""
         self._user_sources = []
         try:
-            from intelnexus.config.sources import get_all_sources  # intel-briefing 路径
+            from intelnexus.config.sources import (
+                PURPOSE_SEARCH, get_all_sources, source_purposes,
+            )
+            from intelnexus.core.search.spec import SourceContext
+            from intelnexus.core.search.adapters import build_source_from_record
         except ImportError:
-            logger.debug("未找到 src.config.sources，跳过用户源加载")
+            logger.debug("未找到 intelnexus.config.sources，跳过用户源加载")
             return
         try:
             data = get_all_sources()
         except Exception as e:
             logger.warning(f"读取用户源失败: {e}")
             return
-        for cfg in data.get("custom_sources", []):
-            try:
-                self._user_sources.append(self._build_user_source(cfg))
-            except Exception as e:
-                logger.warning(f"构造用户源失败 {cfg.get('name')}: {e}")
+        ctx = getattr(self, "_ctx", None) or SourceContext()
+        for bucket in ("custom_sources", "subscription_sources"):
+            for cfg in data.get(bucket, []) or []:
+                if PURPOSE_SEARCH not in source_purposes(cfg, bucket):
+                    continue
+                try:
+                    self._user_sources.append(build_source_from_record(cfg, ctx))
+                except Exception as e:
+                    logger.warning(f"构造用户源失败 {cfg.get('name')}: {e}")
 
     @staticmethod
     def _build_user_source(cfg: Dict):
-        """构造一条用户源。
-
-        ``fetch_type == "site_scoped"`` 的域名源（用户在数据源管理里填「显示名 +
-        域名」自助添加）复用 ``SiteScopedSource``：经全局站内检索后端做 site:
-        定向，并按主机白名单与相关性规则收口；其余仍走 ``UserSource``。
-        """
-        if cfg.get("fetch_type") == "site_scoped":
-            from urllib.parse import urlparse
-            from intelnexus.core.search.sources.site_scoped_source import SiteScopedSource
-            name = str(cfg.get("name") or "SiteScoped")
-            domain = str(cfg.get("site_domain") or "").strip().lower()
-            if not domain:
-                domain = (urlparse(str(cfg.get("url") or "")).hostname or "").lower()
-            if not domain:
-                raise ValueError("site_scoped 源缺少域名")
-            return SiteScopedSource(
-                name=name, domains=(domain,), allowed_hosts=(domain,),
-                display_source=name, enabled=bool(cfg.get("enabled", True)),
-                max_results=int(cfg.get("max_results") or 10))
-        return UserSource(cfg)
-
-    def add_user_source(self, source_type: str, name: str, url: str,
-                        category: str, fetch_type: str = "rss",
-                        requires_proxy: bool = False, auth=None) -> bool:
-        """新增用户源并刷新内存副本。返回是否成功。"""
-        try:
-            from intelnexus.config.sources import add_source  # noqa: F401  (兼容旧签名)
-        except ImportError:
-            logger.warning("未找到 src.config.sources.add_source，无法持久化用户源")
-            return False
-        # 扩展字段：直接写 custom_sources，使用内部持久化函数
-        try:
-            from intelnexus.config.sources import (get_all_sources, safe_write_json,
-                                            _ensure_sources_file, SOURCES_FILE)
-        except ImportError:
-            logger.warning("未找到 sources.py 持久化工具，无法新增用户源")
-            return False
-        _ensure_sources_file()
-        data = get_all_sources()
-        if not data:
-            data = {"subscription_sources": [], "custom_sources": []}
-        from datetime import datetime
-        new_cfg = {
-            "id": f"src_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
-            "name": name, "url": url, "type": source_type,
-            "category": category, "enabled": True,
-            "fetch_type": fetch_type,
-            "requires_proxy": requires_proxy,
-            "auth": auth,
-            "added_at": datetime.now().isoformat(),
-        }
-        data.setdefault("custom_sources", []).append(new_cfg)
-        if safe_write_json(SOURCES_FILE, data):
-            self._load_user_sources()
-            return True
-        return False
-
-    def remove_user_source(self, source_id: str) -> bool:
-        """删除用户源并刷新内存副本。"""
-        try:
-            from intelnexus.config.sources import remove_source
-        except ImportError:
-            logger.warning("未找到 src.config.sources.remove_source，无法删除用户源")
-            return False
-        ok = remove_source(source_id)
-        if ok:
-            self._load_user_sources()
-        return ok
+        """构造一条用户源（兼容旧调用；统一走 adapters 的用户源构造）。"""
+        from intelnexus.core.search.adapters import _build_user_source as _adapter_build
+        return _adapter_build(cfg, None)
 
     # ------------------------------------------------------------------
     # 查询
@@ -242,7 +227,8 @@ class SearchSourceRegistry:
         return [s.name for s in self.all_sources()
                 if isinstance(s, SiteScopedSource)]
 
-    def get_sources_by_mode(self, mode: str, extra_categories=None) -> List[BaseSearchSource]:
+    def get_sources_by_mode(self, mode: str, extra_categories=None,
+                            exclude_source_ids=None) -> List[BaseSearchSource]:
         """返回该模式下、已启用的源列表（按类别过滤，健康状态排序）。
 
         排序：``healthy → degraded → stale``，被剔除的 ``down`` 不入列表。
@@ -261,6 +247,9 @@ class SearchSourceRegistry:
         ``collect()`` 据此给它们单独的等待预算，不让慢的试探源拖住正常结果
         （见 ``_STALE_PROBE_BUDGET``）。
 
+        ``exclude_source_ids``：本次调用要排除的用户源 id 集合（简报关键词搜索
+        用它跳过本关注点要直采的订阅源，避免双用途源被检索与直采各抓一遍）。
+
         性能：整表**一次**读取（``get_health_map``），不再对每个源各调一次
         ``get_health``（22 个源时 33.5ms → 1.5ms）。
         """
@@ -271,10 +260,15 @@ class SearchSourceRegistry:
         # darkweb），不改变静态路由表与既有模式行为；默认 None 时完全等价旧路径。
         if extra_categories:
             categories.update(extra_categories)
-        candidates = [
-            src for src in self.all_sources()
-            if src.enabled and src.category in categories
-        ]
+        excluded = set(exclude_source_ids or ())
+        candidates = []
+        for src in self.all_sources():
+            if not (src.enabled and src.category in categories):
+                continue
+            sid = getattr(src, "source_id", None)
+            if sid and sid in excluded:
+                continue
+            candidates.append(src)
         health_map = get_health_map(src.name for src in candidates)
 
         healthy: List[BaseSearchSource] = []
@@ -302,7 +296,7 @@ class SearchSourceRegistry:
     # ------------------------------------------------------------------
     def collect(self, mode: str, query, max_results: int = 20,
                 threads: int = 5, global_timeout: int = 60,
-                extra_categories=None) -> List[Dict]:
+                extra_categories=None, exclude_source_ids=None) -> List[Dict]:
         """
         按 mode 并发检索并做跨源去重，返回归一化结果列表。
 
@@ -314,6 +308,8 @@ class SearchSourceRegistry:
             global_timeout: 全局搜索超时（秒）
             extra_categories: 额外并入的类别（R15b 暗网增强：如 ["darkweb"]），
                 与 get_mode_categories(mode) 取并集；None 时等价旧路径。
+            exclude_source_ids: 本次不参与检索的用户源 id 集合（透传给
+                get_sources_by_mode，用于简报避免直采源被重复抓取）。
         """
         from intelnexus.core.search.health import HealthBatch, update_health
 
@@ -323,7 +319,8 @@ class SearchSourceRegistry:
         def _mark(name, status, count=0):
             source_stats[name] = {"status": status, "count": count}
 
-        sources = self.get_sources_by_mode(mode, extra_categories)
+        sources = self.get_sources_by_mode(
+            mode, extra_categories, exclude_source_ids=exclude_source_ids)
         # 因健康状态 down 被剔除的源不会进入 sources，但必须出现在本次统计里：
         # 结果页「源完整性」与报告 4.1 段据此解释「为什么这个源一条都没返回」。
         # 紧接调用后立刻取用，缩短与并发检索共享该属性的窗口。

@@ -33,6 +33,8 @@ class TechCommunitySource(BaseSearchSource):
                  enabled: bool = True, requires_proxy: bool = False):
         super().__init__(name=name, category=category, enabled=enabled,
                          requires_proxy=requires_proxy)
+        # 可按数据源记录 config.feeds 覆写（默认沿用内置四条源）
+        self.feeds = [dict(x) for x in TECH_RSS_SOURCES]
 
     def search(self, query, max_results: int = 20) -> List[Dict]:
         try:
@@ -40,7 +42,7 @@ class TechCommunitySource(BaseSearchSource):
             session = get_session(proxies)
             results = []
 
-            for source in TECH_RSS_SOURCES:
+            for source in self.feeds:
                 if len(results) >= max_results:
                     break
 

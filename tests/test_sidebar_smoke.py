@@ -5,16 +5,18 @@ core 层单测再全也覆盖不到这条路径（侧栏只在真实运行时才
 import 级冒烟把这类错误挡在 CI 里。
 """
 import intelnexus.ui.sidebar as sidebar
+import intelnexus.ui.site_search_settings as sss
 
 
 def test_sidebar_module_imports():
     """导入级冒烟：注解/导入错误在这里暴露，而不是等用户打开页面才发现。"""
-    assert callable(sidebar._render_search_service_settings)
-    assert callable(sidebar._run_site_search_trial)
+    assert callable(sidebar.render_sidebar)
+    assert callable(sss.render_site_search_config)
+    assert callable(sss._run_site_search_trial)
 
 
 def test_mask_secret_keeps_only_edges():
-    assert sidebar._mask_secret("sk-abcdefghijklmnop") == "sk-a****mnop"
+    assert sss._mask_secret("sk-abcdefghijklmnop") == "sk-a****mnop"
 
 
 def test_mask_secret_short_value_fully_masked():
@@ -22,21 +24,21 @@ def test_mask_secret_short_value_fully_masked():
 
     Google CSE 的 cx、自挂 Provider 的短 token 都属于这一类。
     """
-    assert sidebar._mask_secret("abcd1234") == "****"
-    assert sidebar._mask_secret("short") == "****"
-    assert sidebar._mask_secret("a" * 12) == "****"
+    assert sss._mask_secret("abcd1234") == "****"
+    assert sss._mask_secret("short") == "****"
+    assert sss._mask_secret("a" * 12) == "****"
 
 
 def test_mask_secret_blank():
-    assert sidebar._mask_secret("") == ""
-    assert sidebar._mask_secret(None) == ""
+    assert sss._mask_secret("") == ""
+    assert sss._mask_secret(None) == ""
 
 
 def test_site_search_masked_empty_when_unset():
     cfg = {"bocha_api_key": "", "brave_api_key": "",
            "google_cse_api_key": "", "google_cse_id": ""}
-    assert sidebar._site_search_masked(cfg, "bocha") == ""
-    assert sidebar._site_search_masked(cfg, "brave") == ""
+    assert sss._site_search_masked(cfg, "bocha") == ""
+    assert sss._site_search_masked(cfg, "brave") == ""
 
 
 def test_site_search_masked_joins_all_credential_fields():
@@ -44,8 +46,8 @@ def test_site_search_masked_joins_all_credential_fields():
     cfg = {"bocha_api_key": "sk-abcdefghijklmnop",
            "google_cse_api_key": "AIzaSyabcdefghijkl",
            "google_cse_id": "cx-1234567890"}
-    assert sidebar._site_search_masked(cfg, "bocha") == "sk-a****mnop"
-    masked = sidebar._site_search_masked(cfg, "google_cse")
+    assert sss._site_search_masked(cfg, "bocha") == "sk-a****mnop"
+    masked = sss._site_search_masked(cfg, "google_cse")
     assert " / " in masked
     assert "AIzaSyabcdefghijkl" not in masked
     assert "1234567890" not in masked

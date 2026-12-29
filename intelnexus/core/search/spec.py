@@ -51,6 +51,11 @@ class ProviderSpec:
 
     ``build(cfg) -> SiteSearchBackend``：用配置字典构造后端实例；
     ``on_change()``：保存/清除凭证后的副作用（可选，缺省走统一重置流程）。
+
+    展示职责拆分：``label`` 只放干净名称（下拉/摘要/成功提示统一用它）；
+    ``badge`` 放推荐/时效等策略词，只在说明区出现，不混进名称。
+    ``error_hints``：按错误类别(kind)给出的后端专属解释（如博查 quota →
+    余额不足），界面优先用它覆盖通用 ``site_search_err_{kind}`` 文案。
     """
 
     id: str
@@ -61,10 +66,35 @@ class ProviderSpec:
     apply_hint: LocalizedText = LocalizedText("")
     note: LocalizedText = LocalizedText("")
     on_change: Optional[Callable[[], None]] = None
+    badge: LocalizedText = LocalizedText("")
+    error_hints: Tuple[Tuple[str, LocalizedText], ...] = ()
 
     @property
     def field_keys(self) -> Tuple[str, ...]:
         return tuple(f.key for f in self.fields)
+
+
+#: 站内检索后端「自动选择」（按 priority 择一）的特殊取值——界面/工厂/配置统一引用，
+#: 不再各写一份字面量。
+AUTO_PROVIDER = "auto"
+
+#: 站内检索错误的合法类别（与 SiteSearchError.kind / UI 文案 key 一致）
+ALLOWED_ERROR_KINDS = ("auth", "quota", "config", "network", "error", "unconfigured")
+
+
+def cred_state(spec, cfg: Dict) -> str:
+    """按 spec 的字段声明判定凭证状态：``configured`` / ``partial`` / ``unset``。
+
+    ProviderSpec 的运行时真源仍是后端 ``is_configured()``（见
+    ``sitesearch.provider_state``）；本函数用于区分「全部必填已填」与
+    「只填了部分字段」（如 Google CSE 的 Key + CX 只填一项必须是 ``partial``）。
+    """
+    vals = [str(cfg.get(f.key, "") or "").strip() for f in spec.fields]
+    required = [str(cfg.get(f.key, "") or "").strip()
+                for f in spec.fields if f.required]
+    if required and all(required):
+        return "configured"
+    return "partial" if any(vals) else "unset"
 
 
 def _validate_provider_specs(specs) -> None:
@@ -84,6 +114,10 @@ def _validate_provider_specs(specs) -> None:
             if f.key in seen_field_keys:
                 raise ValueError(f"CredField.key 跨后端重复: {f.key}")
             seen_field_keys.add(f.key)
+        for kind, _text in spec.error_hints:
+            if kind not in ALLOWED_ERROR_KINDS:
+                raise ValueError(
+                    f"ProviderSpec({spec.id}) error_hints 含未知错误类别: {kind!r}")
 
 
 def discover_provider_specs() -> Tuple[ProviderSpec, ...]:

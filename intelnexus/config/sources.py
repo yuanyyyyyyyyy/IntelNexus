@@ -4,9 +4,11 @@
 管理AI简报的数据源（RSS订阅源、自定义网页等）
 """
 
+import copy
 import os
 import re
-from typing import Dict, List, Optional
+import shutil
+from typing import Dict, List, Optional, Tuple
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
@@ -41,6 +43,19 @@ JSON_API_FETCH_TYPE = "json_api"
 
 #: 网页列表页源的抓取方式（CSS 选择器抽取条目；URL 可含 {query} 也可为静态页）
 CSS_LIST_FETCH_TYPE = "css_list"
+
+#: 抓取方式 → 支持的用途集合（能力矩阵唯一来源：界面勾选、入库校验、读取过滤共用）
+PURPOSE_CAPABILITIES: Dict[str, frozenset] = {
+    "rss": frozenset({PURPOSE_SEARCH, PURPOSE_BRIEFING}),
+    "web_engine": frozenset({PURPOSE_SEARCH}),
+    "onion": frozenset({PURPOSE_SEARCH}),
+    JSON_API_FETCH_TYPE: frozenset({PURPOSE_SEARCH}),
+    CSS_LIST_FETCH_TYPE: frozenset({PURPOSE_SEARCH}),
+    SITE_SCOPED_FETCH_TYPE: frozenset({PURPOSE_SEARCH}),
+}
+
+#: 未登记的 fetch_type 保守只允许检索
+_DEFAULT_CAPABILITIES = frozenset({PURPOSE_SEARCH})
 
 #: 域名合法性：至少两级标签；各标签字母/数字/连字符，首尾不为连字符；TLD 至少两个字母
 _DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -100,6 +115,18 @@ def _clean_purposes(purposes) -> Optional[List[str]]:
     return cleaned or None
 
 
+def supported_purposes(fetch_type: str) -> frozenset:
+    """返回该抓取方式支持的用途集合（未登记类型保守只允许检索）。"""
+    return PURPOSE_CAPABILITIES.get(str(fetch_type or ""), _DEFAULT_CAPABILITIES)
+
+
+def purposes_supported(fetch_type: str, purposes) -> bool:
+    """判断用途标签是否都在该抓取方式的能力范围内。"""
+    wanted = _clean_purposes(purposes) or []
+    allowed = supported_purposes(fetch_type)
+    return all(p in allowed for p in wanted)
+
+
 def source_purposes(source: Dict, bucket: Optional[str] = None) -> List[str]:
     """读取一条源的用途标签（search / briefing）。
 
@@ -115,8 +142,21 @@ def source_purposes(source: Dict, bucket: Optional[str] = None) -> List[str]:
     return [PURPOSE_BRIEFING]
 
 
+def source_fetch_type(source: Dict) -> str:
+    """读取一条源的有效抓取方式/适配器类型（旧数据缺字段时按 type 推断）。"""
+    ft = str(source.get("fetch_type") or "").strip()
+    if ft:
+        return ft
+    typ = str(source.get("type") or "").strip()
+    if typ:
+        if typ == "web":
+            return "web_engine"
+        return typ
+    return "rss" if source.get("source_type") == "rss" else "web_engine"
+
+
 def _bucket_for(purposes: List[str]) -> str:
-    """用途决定存储段位：含「检索」→ custom_sources（registry 只读这段），否则 subscription_sources。"""
+    """用途决定存储段位：含「检索」→ custom_sources，否则 subscription_sources。"""
     return "custom_sources" if PURPOSE_SEARCH in purposes else "subscription_sources"
 
 
@@ -129,43 +169,351 @@ def _search_template_ok(url: str, fetch_type: str, purposes: List[str]) -> bool:
     return _QUERY_PLACEHOLDER in (url or "")
 
 
-def _ensure_sources_file():
-    """确保数据源配置文件存在"""
-    Path(get_data_dir()).mkdir(parents=True, exist_ok=True)
+# ============================================================================
+# 统一存储 v2（sources.json：预置源 + 自建源同表）
+# ============================================================================
 
+def _preset_adapters() -> List:
+    """返回全部预置适配器声明（按适配器顺序）。"""
+    try:
+        from intelnexus.core.search.adapters import adapter_specs
+        return [a for a in adapter_specs() if a.preset]
+    except Exception as e:
+        logger.warning(f"读取预置适配器声明失败: {e}")
+        return []
+
+
+def _preset_id(adapter) -> str:
+    """预置记录的稳定 id（preset_<type>）。"""
+    try:
+        from intelnexus.core.search.adapters import preset_id_for
+        return preset_id_for(adapter)
+    except Exception:
+        return f"preset_{getattr(adapter, 'type', 'unknown')}"
+
+
+def _adapter_default_config(adapter) -> Dict:
+    """预置适配器的配置默认值（深拷贝 ConfigField.default）。"""
+    cfg: Dict = {}
+    for f in (getattr(adapter, "config_fields", ()) or ()):
+        try:
+            cfg[f.key] = copy.deepcopy(f.default)
+        except Exception:
+            cfg[f.key] = f.default
+    return cfg
+
+
+def _preset_enabled_default(adapter, toggles: Optional[Dict] = None) -> bool:
+    """预置初始启用状态：有旧开关历史取旧开关值，否则按适配器默认（无常开键则常开）。"""
+    key = getattr(adapter, "toggle_key", "") or ""
+    if not key:
+        return True
+    if toggles and key in toggles:
+        return bool(toggles[key])
+    return bool(getattr(adapter, "default_enabled", False))
+
+
+def _build_preset_record(adapter, enabled: bool = None,
+                         toggles: Optional[Dict] = None) -> Dict:
+    """从适配器声明构造一条预置源记录。"""
+    if enabled is None:
+        enabled = _preset_enabled_default(adapter, toggles)
+    return {
+        "id": _preset_id(adapter),
+        "type": adapter.type,
+        "name": adapter.preset_name,
+        "category": adapter.category,
+        "enabled": bool(enabled),
+        "purposes": [PURPOSE_SEARCH],
+        "origin": "preset",
+        "fetch_type": adapter.type,
+        "config": _adapter_default_config(adapter),
+        "added_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _backfill_preset_config(record: Dict) -> bool:
+    """旧版 v2 记录缺 config / 缺字段时补齐适配器默认值；不改动用户已保存值。"""
+    try:
+        from intelnexus.core.search.adapters import adapter_spec
+        adapter = adapter_spec(str(record.get("type") or ""))
+    except Exception:
+        adapter = None
+    if adapter is None:
+        return False
+    defaults = _adapter_default_config(adapter)
+    if not defaults:
+        return False
+    cfg = record.get("config")
+    if not isinstance(cfg, dict):
+        record["config"] = defaults
+        return True
+    changed = False
+    for k, v in defaults.items():
+        if k not in cfg:
+            cfg[k] = v
+            changed = True
+    return changed
+
+
+def _seed_presets(store: Dict, toggles: Optional[Dict] = None) -> bool:
+    """补齐尚未播种的预置记录；已删除（presets_deleted）的不自动复活。"""
+    changed = False
+    sources = store.setdefault("sources", [])
+    seeded = set(store.get("presets_seeded") or [])
+    deleted = set(store.get("presets_deleted") or [])
+    existing = {r.get("id"): r for r in sources}
+
+    # 旧记录配置回填（不改变已有字段值）
+    for rec in sources:
+        if rec.get("origin") == "preset" and _backfill_preset_config(rec):
+            changed = True
+
+    for adapter in _preset_adapters():
+        pid = _preset_id(adapter)
+        if pid in existing:
+            if pid not in seeded:
+                seeded.add(pid)
+                changed = True
+            continue
+        if pid in deleted or pid in seeded:
+            continue
+        sources.append(_build_preset_record(adapter, toggles=toggles))
+        seeded.add(pid)
+        changed = True
+
+    if store.get("presets_seeded") != sorted(seeded):
+        store["presets_seeded"] = sorted(seeded)
+        changed = True
+    return changed
+
+
+def _migrate_v1_store(data: Dict, raw_text: str = "") -> Dict:
+    """v1 两段格式（subscription_sources / custom_sources）→ v2 统一 sources 数组。"""
+    store: Dict = {"version": 2, "sources": [], "presets_seeded": [], "presets_deleted": []}
+    for bucket in ("subscription_sources", "custom_sources"):
+        for src in (data.get(bucket) or []):
+            if not isinstance(src, dict):
+                continue
+            rec = copy.deepcopy(src)
+            ft = source_fetch_type(rec)
+            rec["origin"] = "user"
+            rec["fetch_type"] = ft
+            rec["type"] = ft
+            rec["purposes"] = list(source_purposes(rec, bucket))
+            rec.setdefault("enabled", True)
+            rec.setdefault("category", "custom")
+            store["sources"].append(rec)
+
+    try:
+        toggles = None
+        from intelnexus.config import search_settings as _ss
+        toggles = _ss.get_source_toggles()
+    except Exception:
+        toggles = None
+    _seed_presets(store, toggles=toggles)
+    return store
+
+
+def _initial_store() -> Dict:
+    """v2 存储骨架：统一 sources 列表 + 预置播种/已删标记。"""
+    return {"version": 2, "sources": [], "presets_seeded": [], "presets_deleted": []}
+
+
+def _ensure_sources_file():
+    """确保数据源配置文件存在（v2 结构）。"""
+    Path(get_data_dir()).mkdir(parents=True, exist_ok=True)
     if not os.path.exists(SOURCES_FILE):
-        initial_data = {
-            "subscription_sources": [],
-            "custom_sources": []
-        }
-        safe_write_json(SOURCES_FILE, initial_data)
+        safe_write_json(SOURCES_FILE, _initial_store())
+
+
+def _normalize_store(store: Dict, raw_text: str = "") -> Tuple[Dict, bool]:
+    """把读到的存储整理成 v2：识别 v1 迁移 / 补齐预置 / 回填默认配置。
+
+    返回 ``(store, changed)``。changed 表示需要写回磁盘（含迁移前备份）。
+    """
+    if not isinstance(store, dict):
+        store = _initial_store()
+        changed = True
+    else:
+        changed = False
+
+    # v1 两段格式（无 sources 键，含 custom_sources/subscription_sources）
+    if "sources" not in store and ("custom_sources" in store or "subscription_sources" in store):
+        if raw_text:
+            try:
+                bak = Path(SOURCES_FILE).with_suffix(".json.v1.bak")
+                if not bak.exists():
+                    bak.write_text(raw_text, encoding="utf-8")
+            except Exception as e:
+                logger.warning(f"备份旧版 sources.json 失败: {e}")
+        store = _migrate_v1_store(store, raw_text)
+        return store, True
+
+    if "sources" not in store:
+        store = _initial_store()
+        changed = True
+    if store.get("version") != 2:
+        store["version"] = 2
+        changed = True
+    if not isinstance(store.get("sources"), list):
+        store["sources"] = []
+        changed = True
+    if not isinstance(store.get("presets_seeded"), list):
+        store["presets_seeded"] = []
+        changed = True
+    if not isinstance(store.get("presets_deleted"), list):
+        store["presets_deleted"] = []
+        changed = True
+    if _seed_presets(store):
+        changed = True
+    return store, changed
+
+
+def _load_store_for_update() -> Optional[Dict]:
+    """读-改-写入口：读取失败返回 None（调用方必须放弃写回，防止把整表抹成空表）。"""
+    _ensure_sources_file()
+    raw = read_for_update(SOURCES_FILE)
+    if raw is None:
+        return None
+    raw_text = ""
+    try:
+        raw_text = Path(SOURCES_FILE).read_text(encoding="utf-8")
+    except Exception:
+        pass
+    store, changed = _normalize_store(raw, raw_text)
+    if changed:
+        if not safe_write_json(SOURCES_FILE, store):
+            logger.warning("写入规范化后的 sources.json 失败")
+    return store
+
+
+def _read_store() -> Dict:
+    """只读路径：返回 v2 存储（读失败时不落盘覆盖，返回内存空结构兜底）。"""
+    store = _load_store_for_update()
+    if store is None:
+        logger.warning("读取 sources.json 失败，使用内存空结构兜底（不改写磁盘）")
+        return _initial_store()
+    return store
+
+
+def _invalidate_source_caches() -> None:
+    """源数据变更后的缓存失效钩子（读取路径不缓存，保留给调用方语义）。"""
+    try:
+        from intelnexus.core.search import adapters
+        reset = getattr(adapters, "reset_adapter_cache", None)
+        if callable(reset):
+            reset()
+    except Exception:
+        pass
+
+
+def list_source_records() -> List[Dict]:
+    """返回统一存储里的全部源记录（预置 + 自建），按存储顺序。"""
+    return copy.deepcopy(_read_store().get("sources", []))
+
+
+def get_store_state() -> Dict:
+    """读取完整存储（sources / presets_seeded / presets_deleted），供诊断与测试。"""
+    return copy.deepcopy(_read_store())
+
+
+def restore_presets() -> int:
+    """恢复缺失的预置源（按默认配置重新播种），返回恢复条数；已修改的预置不覆盖。"""
+    store = _load_store_for_update()
+    if store is None:
+        logger.warning("读取 sources.json 失败，放弃恢复默认数据源")
+        return 0
+    existing = {r.get("id") for r in store.get("sources", [])}
+    seeded = set(store.get("presets_seeded") or [])
+    deleted = set(store.get("presets_deleted") or [])
+    restored = 0
+    for adapter in _preset_adapters():
+        pid = _preset_id(adapter)
+        if pid in existing:
+            continue
+        rec = _build_preset_record(adapter)
+        store["sources"].append(rec)
+        seeded.add(pid)
+        deleted.discard(pid)
+        restored += 1
+    store["presets_seeded"] = sorted(seeded)
+    store["presets_deleted"] = sorted(deleted)
+    if restored:
+        if not safe_write_json(SOURCES_FILE, store):
+            return 0
+        _invalidate_source_caches()
+    return restored
+
+
+def sync_preset_toggles(toggles: Dict[str, bool]) -> bool:
+    """把旧版 ENABLE_* 开关值同步到预置记录的 enabled（Phase 1 兼容旧界面路径）。"""
+    if not toggles:
+        return True
+    try:
+        from intelnexus.core.search.adapters import adapter_specs
+        type_to_key = {a.type: a.toggle_key for a in adapter_specs() if a.toggle_key}
+    except Exception as e:
+        logger.warning(f"读取开关映射失败: {e}")
+        return False
+    store = _load_store_for_update()
+    if store is None:
+        return False
+    changed = False
+    for rec in store.get("sources", []):
+        if rec.get("origin") != "preset":
+            continue
+        key = type_to_key.get(str(rec.get("type") or ""))
+        if key and key in toggles:
+            val = bool(toggles[key])
+            if bool(rec.get("enabled", True)) != val:
+                rec["enabled"] = val
+                changed = True
+    if changed:
+        ok = safe_write_json(SOURCES_FILE, store)
+        if ok:
+            _invalidate_source_caches()
+        return ok
+    return True
 
 
 def get_all_sources() -> Dict[str, List[Dict]]:
-    """获取所有数据源"""
-    _ensure_sources_file()
-    data = safe_read_json(SOURCES_FILE)
-    if not data:
-        return {"subscription_sources": [], "custom_sources": []}
-    return data
+    """旧版两段视图（仅自建源）：含「检索」用途 → custom_sources，否则 subscription_sources。"""
+    out: Dict[str, List[Dict]] = {"subscription_sources": [], "custom_sources": []}
+    for rec in list_source_records():
+        if rec.get("origin") == "preset":
+            continue
+        bucket = _bucket_for(source_purposes(rec))
+        out[bucket].append(rec)
+    return out
 
 
 def get_sources_by_category(category: str) -> List[Dict]:
-    """按类别获取数据源（仅返回含「简报」用途的源）。
-
-    简报采集也读 custom_sources（含检索用途的源），因此必须按用途过滤：
-    否则标了「仅检索」的源会被简报当网页内容抓取（且模板 URL 会抓出错误页）。
-    """
-    all_sources = get_all_sources()
+    """按类别获取数据源（仅返回含「简报」用途的源）。"""
     result = []
-    for bucket in ("subscription_sources", "custom_sources"):
-        for source in all_sources.get(bucket, []):
-            if source.get("category") != category or not source.get("enabled", True):
-                continue
-            if PURPOSE_BRIEFING not in source_purposes(source, bucket):
-                continue
-            result.append(source)
+    for source in list_source_records():
+        if source.get("category") != category or not source.get("enabled", True):
+            continue
+        if PURPOSE_BRIEFING not in source_purposes(source):
+            continue
+        if PURPOSE_BRIEFING not in supported_purposes(source_fetch_type(source)):
+            continue
+        result.append(source)
     return result
+
+
+def normalize_source_url(url: str) -> str:
+    """URL 归一化（去重用）：忽略大小写 / 末尾斜杠 / 查询串。
+
+    模板 URL（含 {query}）例外：保留 query 串——`?q={query}` 正是模板语义本身，
+    丢掉它会把 bing 模板与任何 bing 页面判重，也让两个不同模板撞车。
+    """
+    from urllib.parse import urlunparse
+    raw = url or ""
+    p = urlparse(raw)
+    query = p.query if _QUERY_PLACEHOLDER in raw else ""
+    return urlunparse((p.scheme.lower(), p.netloc.lower(),
+                       (p.path or "").rstrip("/"), "", query, ""))
 
 
 def add_source(source_type: str, name: str, url: str, category: str,
@@ -208,6 +556,13 @@ def add_source(source_type: str, name: str, url: str, category: str,
             logger.warning(f"数据源用途无效: {raw_purposes}")
             return False
 
+    # 能力校验：抓取方式不支持的用途直接拒绝（如网页模板/洋葱源不能用于简报）
+    if not purposes_supported(fetch_type, purposes):
+        logger.warning(
+            f"抓取方式 {fetch_type} 不支持用途 {purposes}"
+            f"（仅支持 {sorted(supported_purposes(fetch_type))}）: {url}")
+        return False
+
     # 勾选检索的网页搜索模板必须带 {query}
     if not _search_template_ok(url, fetch_type, purposes):
         logger.warning(f"网页搜索模板缺少 {_QUERY_PLACEHOLDER} 占位符: {url}")
@@ -238,41 +593,33 @@ def add_source(source_type: str, name: str, url: str, category: str,
         logger.warning(f"禁止添加内网地址: {url}")
         return False
 
-    # 读失败时绝不能落到下方「新建空结构」分支——那会把已有的
-    # subscription_sources / custom_sources 全部抹掉，只剩刚加的这一条。
-    data = read_for_update(SOURCES_FILE)
-    if data is None:
+    # 读失败时绝不能落到下方「新建空结构」分支——那会把已有源全部抹掉。
+    store = _load_store_for_update()
+    if store is None:
         logger.warning("读取 sources.json 失败，放弃添加数据源（防止已有源被覆盖）")
         return False
-    if not data:
-        data = {"subscription_sources": [], "custom_sources": []}
 
     # URL 归一化去重（忽略大小写/末尾斜杠/查询串），避免同一源被重复添加后重复抓取。
-    # 模板 URL（含 {query}）例外：保留 query 串——`?q={query}` 正是模板语义本身，
-    # 丢掉它会把 bing 模板与任何 bing 页面判重，也让两个不同模板撞车。
-    from urllib.parse import urlunparse
-
-    def _norm_url(u: str) -> str:
-        raw = u or ""
-        p = urlparse(raw)
-        query = p.query if _QUERY_PLACEHOLDER in raw else ""
-        return urlunparse((p.scheme.lower(), p.netloc.lower(), (p.path or "").rstrip("/"), "", query, ""))
-
-    norm_new = _norm_url(url)
-    for existing in data.get("subscription_sources", []) + data.get("custom_sources", []):
-        if _norm_url(existing.get("url", "")) == norm_new:
+    # 预置源与自建源一起参与判重：OPML 导入的 feed 与预置源同 URL 时也不应再添一份。
+    norm_new = normalize_source_url(url)
+    for existing in store.get("sources", []):
+        if not existing.get("url"):
+            continue
+        if normalize_source_url(existing.get("url", "")) == norm_new:
             logger.warning(f"重复数据源，取消添加: {url}")
             return False
 
     new_source = {
         "id": f"src_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
+        "type": fetch_type,
         "name": name,
         "url": url,
-        "type": source_type,
+        "source_type": source_type,
         "category": category,
         "enabled": True,
         "fetch_type": fetch_type,
         "purposes": list(purposes),
+        "origin": "user",
         "added_at": datetime.now().isoformat()
     }
     if fetch_type == "onion" or requires_proxy is not None:
@@ -283,9 +630,11 @@ def add_source(source_type: str, name: str, url: str, category: str,
         # 各类型源的附加字段（如 JSON 接口的字段路径）：只做透传
         new_source.update(extra_fields)
 
-    data.setdefault(_bucket_for(purposes), []).append(new_source)
-
-    return safe_write_json(SOURCES_FILE, data)
+    store["sources"].append(new_source)
+    ok = safe_write_json(SOURCES_FILE, store)
+    if ok:
+        _invalidate_source_caches()
+    return ok
 
 
 def add_domain_source(name: str, domain: str) -> bool:
@@ -315,38 +664,40 @@ def add_domain_source(name: str, domain: str) -> bool:
             logger.warning(f"禁止添加内网地址: {host}")
             return False
 
-    data = read_for_update(SOURCES_FILE)
-    if data is None:
+    store = _load_store_for_update()
+    if store is None:
         logger.warning("读取 sources.json 失败，放弃添加站内检索源（防止已有源被覆盖）")
         return False
-    if not data:
-        data = {"subscription_sources": [], "custom_sources": []}
 
     # 按域名去重：同一站点不重复添加（含历史遗留的 site_scoped 记录）
-    for bucket in ("custom_sources", "subscription_sources"):
-        for existing in data.get(bucket, []):
-            if existing.get("fetch_type") != SITE_SCOPED_FETCH_TYPE:
-                continue
-            prev_host = normalize_site_domain(
-                existing.get("site_domain") or existing.get("url", ""))
-            if prev_host == host:
-                logger.warning(f"重复的站内检索域名源，取消添加: {host}")
-                return False
+    for existing in store.get("sources", []):
+        if existing.get("fetch_type") != SITE_SCOPED_FETCH_TYPE:
+            continue
+        prev_host = normalize_site_domain(
+            existing.get("site_domain") or existing.get("url", ""))
+        if prev_host == host:
+            logger.warning(f"重复的站内检索域名源，取消添加: {host}")
+            return False
 
     new_source = {
         "id": f"src_{datetime.now().strftime('%Y%m%d%H%M%S%f')}",
+        "type": SITE_SCOPED_FETCH_TYPE,
         "name": clean_name,
         "url": f"https://{host}",
-        "type": "web",
+        "source_type": "web",
         "category": "custom",
         "enabled": True,
         "fetch_type": SITE_SCOPED_FETCH_TYPE,
         "site_domain": host,
         "purposes": [PURPOSE_SEARCH],
+        "origin": "user",
         "added_at": datetime.now().isoformat(),
     }
-    data.setdefault("custom_sources", []).append(new_source)
-    return safe_write_json(SOURCES_FILE, data)
+    store["sources"].append(new_source)
+    ok = safe_write_json(SOURCES_FILE, store)
+    if ok:
+        _invalidate_source_caches()
+    return ok
 
 
 def add_json_source(name: str, url: str, items: str = "", title: str = "title",
@@ -410,47 +761,32 @@ def add_css_source(name: str, url: str, item: str, title: str = "",
 
 
 def remove_source(source_id: str) -> bool:
-    """
-    删除数据源
-
-    Args:
-        source_id: 数据源ID
-
-    Returns:
-        bool: 是否删除成功
-    """
+    """删除数据源（预置源亦可删除；删除记录记入 presets_deleted，不会被自动复活）。"""
     _ensure_sources_file()
 
-    data = safe_read_json(SOURCES_FILE)
-    if not data:
+    store = _load_store_for_update()
+    if store is None:
+        logger.warning("读取 sources.json 失败，放弃删除数据源（防止误写空表）")
         return False
 
-    found = False
-    for source_type in ["subscription_sources", "custom_sources"]:
-        original_len = len(data.get(source_type, []))
-        data[source_type] = [s for s in data.get(source_type, []) if s["id"] != source_id]
-        if len(data[source_type]) < original_len:
-            found = True
-            break
-
-    if not found:
+    target = next((r for r in store.get("sources", []) if r.get("id") == source_id), None)
+    if target is None:
         return False
 
-    return safe_write_json(SOURCES_FILE, data)
+    store["sources"] = [r for r in store.get("sources", []) if r.get("id") != source_id]
+    if target.get("origin") == "preset":
+        deleted = set(store.get("presets_deleted") or [])
+        deleted.add(source_id)
+        store["presets_deleted"] = sorted(deleted)
+
+    ok = safe_write_json(SOURCES_FILE, store)
+    if ok:
+        _invalidate_source_caches()
+    return ok
 
 
 def update_source(source_id: str, updates: Dict) -> bool:
-    """
-    更新数据源（支持用途变更跨段迁移）
-
-    Args:
-        source_id: 数据源ID
-        updates: 要更新的字段（可含 purposes：用途变更时在
-                 subscription_sources / custom_sources 两段间迁移，id 不变）
-
-    Returns:
-        bool: 是否更新成功（非法 url / 非法用途 / 检索用途网页模板缺 {query} 时拒绝）
-    """
+    """更新数据源记录（预置源与自建源同一入口；预置源同样可改名/启停/删除）。"""
     _ensure_sources_file()
 
     if not isinstance(updates, dict):
@@ -469,26 +805,45 @@ def update_source(source_id: str, updates: Dict) -> bool:
             logger.warning(f"URL 校验器不可用，跳过校验: {e}")
 
     # 读-改-写：必须能区分「读取失败」与「空表」，否则一次失败的读+成功的写会抹掉整表
-    data = read_for_update(SOURCES_FILE)
-    if data is None:
+    store = _load_store_for_update()
+    if store is None:
         logger.warning("读取 sources.json 失败，放弃更新数据源（防止已有源被覆盖）")
         return False
-    if not data:
-        return False
 
-    found_bucket, target = None, None
-    for bucket in ("subscription_sources", "custom_sources"):
-        for source in data.get(bucket, []):
-            if source.get("id") == source_id:
-                found_bucket, target = bucket, source
-                break
-        if target is not None:
-            break
+    target = next((r for r in store.get("sources", []) if r.get("id") == source_id), None)
     if target is None:
         return False
 
+    # 预置适配器配置字段校验：仅允许该适配器声明过的字段，URL 字段走安全校验
+    if "config" in updates:
+        cfg_upd = updates.get("config")
+        if not isinstance(cfg_upd, dict):
+            logger.warning(f"数据源配置格式无效: {cfg_upd!r}")
+            return False
+        adapter = None
+        try:
+            from intelnexus.core.search.adapters import adapter_spec
+            adapter = adapter_spec(str(target.get("type") or target.get("fetch_type") or ""))
+        except Exception:
+            adapter = None
+        allowed = {f.key for f in (getattr(adapter, "config_fields", ()) or ())}
+        for k, v in cfg_upd.items():
+            if k not in allowed:
+                logger.warning(f"数据源 {source_id} 不支持配置字段: {k!r}")
+                return False
+            if k in ("base_url", "rss_url", "feed_url", "csv_url"):
+                try:
+                    from intelnexus.core.security.url_guard import validate_external_url
+                    ok, reason = validate_external_url(str(v))
+                    if not ok:
+                        logger.warning(f"数据源配置 URL 被安全校验拒绝 ({reason}): {v}")
+                        return False
+                except Exception as e:
+                    logger.warning(f"URL 校验器不可用，跳过校验: {e}")
+        updates = {**updates, "config": {**(target.get("config") or {}), **cfg_upd}}
+
     merged = {**target, **updates}
-    purposes = source_purposes(merged, found_bucket)
+    purposes = source_purposes(merged)
     if "purposes" in updates:
         cleaned = _clean_purposes(updates.get("purposes"))
         if not cleaned:
@@ -496,21 +851,44 @@ def update_source(source_id: str, updates: Dict) -> bool:
             return False
         purposes = cleaned
 
+    ft_now = source_fetch_type(merged)
+    # 能力校验：本次更新动到了用途或抓取方式时，结果组合必须被能力矩阵支持
+    # （只改名称/启停/测试记录时放行存量数据，不把历史脏数据锁死到无法操作）
+    if ("purposes" in updates or "fetch_type" in updates or "type" in updates) \
+            and not purposes_supported(ft_now, purposes):
+        logger.warning(f"抓取方式 {ft_now} 不支持用途 {purposes}，拒绝更新")
+        return False
+
     # 更新后仍须满足「检索用途的网页模板必须有 {query}」
-    if not _search_template_ok(merged.get("url", ""), merged.get("fetch_type", "web_engine"), purposes):
+    if not _search_template_ok(merged.get("url", ""), ft_now, purposes):
         logger.warning(f"网页搜索模板缺少 {_QUERY_PLACEHOLDER} 占位符: {merged.get('url')}")
         return False
 
     target.update(updates)
-    if "purposes" in updates:
+    if "purposes" in updates or not target.get("purposes"):
         target["purposes"] = list(purposes)
 
-    new_bucket = _bucket_for(purposes)
-    if new_bucket != found_bucket:
-        data[found_bucket] = [s for s in data.get(found_bucket, []) if s.get("id") != source_id]
-        data.setdefault(new_bucket, []).append(target)
+    ok = safe_write_json(SOURCES_FILE, store)
+    if ok:
+        _invalidate_source_caches()
+        if target.get("origin") == "preset" and "enabled" in updates:
+            _sync_preset_legacy_toggle(target)
+    return ok
 
-    return safe_write_json(SOURCES_FILE, data)
+
+def _sync_preset_legacy_toggle(record: Dict) -> None:
+    """预置记录 enabled 变化后，同步旧版 ENABLE_* 配置（暗网内部门控/启动期口径需要）。"""
+    try:
+        from intelnexus.core.search.adapters import adapter_spec
+        adapter = adapter_spec(str(record.get("type") or ""))
+        key = adapter.toggle_key if adapter else ""
+        if not key:
+            return
+        from intelnexus.config import search_settings as _ss
+        _ss.save_source_toggles({key: bool(record.get("enabled", True))})
+        _ss.apply_source_toggles({key: bool(record.get("enabled", True))})
+    except Exception as e:
+        logger.warning(f"同步预置源旧开关失败: {e}")
 
 
 def record_test_result(source_id: str, success: bool, latency_ms: float = 0,
@@ -543,14 +921,8 @@ def toggle_source(source_id: str, enabled: bool) -> bool:
 
 
 def get_enabled_sources() -> List[Dict]:
-    """获取所有已启用的数据源"""
-    all_sources = get_all_sources()
-    result = []
-    for source_type in ["subscription_sources", "custom_sources"]:
-        for source in all_sources.get(source_type, []):
-            if source.get("enabled", True):
-                result.append(source)
-    return result
+    """获取所有已启用的数据源记录（含预置源与自建源）。"""
+    return [r for r in list_source_records() if r.get("enabled", True)]
 
 
 def _proxy_reachable(proxy_url: str, timeout: float = 1.2) -> bool:
@@ -740,36 +1112,193 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
     return {"success": False, "latency_ms": 0, "message": last_msg}
 
 
-def import_sources_opml(opml_content: str, category: str) -> Dict[str, int]:
-    """从 OPML 内容批量导入 RSS 源（复用 add_source 的 URL 校验与去重）。
+def test_source_record(record: Dict, timeout: int = 8) -> Dict:
+    """统一的数据源测试入口：预置源走适配器探针，自建源沿用 test_source。"""
+    rec = record or {}
+    if rec.get("origin") == "preset":
+        try:
+            from intelnexus.core.search.adapters import probe_source
+            return probe_source(rec, timeout=timeout)
+        except Exception as e:
+            return {"success": False, "latency_ms": 0,
+                    "message": f"内置源测试失败: {type(e).__name__}"}
+    ft = source_fetch_type(rec)
+    url = str(rec.get("url") or "")
+    if ft == JSON_API_FETCH_TYPE:
+        return test_source(url, ft, timeout=timeout, json_cfg=rec)
+    if ft == CSS_LIST_FETCH_TYPE:
+        return test_source(url, ft, timeout=timeout, css_cfg=rec)
+    return test_source(url, ft, timeout=timeout)
 
-    Args:
-        opml_content: OPML 文件文本（UTF-8）
-        category: 归属关注点 ID
 
-    Returns:
-        {"imported": 成功数, "duplicates": 去重跳过数, "invalid": 无效条目数}
+#: OPML 导入的上限：防止超大/恶意文件拖垮解析
+OPML_MAX_BYTES = 2 * 1024 * 1024
+OPML_MAX_ENTRIES = 500
+
+
+def decode_opml_bytes(raw: bytes) -> str:
+    """按 BOM / XML 声明探测编码解码 OPML 字节；全部失败时回退 UTF-8(replace)。"""
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    candidates: List[str] = []
+    m = re.search(rb'encoding=["\']([A-Za-z0-9._-]+)["\']', raw[:200])
+    if m:
+        candidates.append(m.group(1).decode("ascii", errors="ignore"))
+    candidates.extend(["utf-8", "gb18030"])
+    for enc in candidates:
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_opml_feeds(opml_content: str) -> Tuple[List[Dict[str, str]], Optional[str]]:
+    """解析 OPML 文本为 feed 列表 ``[{name, url}]``。
+
+    返回 ``(entries, error)``；error 为 ``"parse"`` 表示 XML 解析失败，
+    ``"too_many"`` 表示条目数超过 ``OPML_MAX_ENTRIES``。
     """
     import xml.etree.ElementTree as ET
 
-    result = {"imported": 0, "duplicates": 0, "invalid": 0}
     try:
         root = ET.fromstring(opml_content)
     except ET.ParseError as e:
         logger.warning(f"OPML 解析失败: {e}")
-        result["invalid"] = -1  # -1 表示整个文件解析失败
-        return result
+        return [], "parse"
 
-    # 遍历所有 outline 节点，取带 xmlUrl 属性的（RSS 条目）
+    entries: List[Dict[str, str]] = []
     for outline in root.iter("outline"):
         xml_url = (outline.get("xmlUrl") or "").strip()
         if not xml_url:
             continue
         title = (outline.get("title") or outline.get("text") or xml_url).strip()
-        if add_source("rss", title[:100], xml_url, category):
+        entries.append({"name": title[:100] or xml_url[:100], "url": xml_url})
+        if len(entries) > OPML_MAX_ENTRIES:
+            return entries, "too_many"
+    return entries, None
+
+
+def _preview_opml_reason(title: str, url: str, purposes, known_urls: set) -> Tuple[str, str]:
+    """分类单条 OPML feed：返回 ``(status, reason)``，status ∈ ok/duplicate/invalid。"""
+    norm = normalize_source_url(url)
+    if norm in known_urls:
+        return "duplicate", "duplicate"
+    if not purposes_supported("rss", purposes):
+        return "invalid", "purpose_unsupported"
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return "invalid", "invalid_scheme"
+    try:
+        from intelnexus.core.security.url_guard import validate_external_url
+        ok, reason = validate_external_url(url)
+        if not ok:
+            return "invalid", reason or "rejected"
+    except Exception as e:
+        logger.warning(f"URL 校验器不可用，回退本地基础校验: {e}")
+        hostname = parsed.hostname or ""
+        blocked_prefixes = ("127.", "10.", "192.168.", "169.254.", "0.")
+        if hostname in ("localhost", "0.0.0.0") or any(
+                hostname.startswith(p) for p in blocked_prefixes):
+            return "invalid", "internal"
+    return "ok", ""
+
+
+def preview_opml_import(opml_content: str, purposes=None) -> Dict:
+    """解析 + 预检 OPML（不写盘）：给 UI 展示可导入 / 重复 / 无效明细。
+
+    ``purposes`` 为 None 时沿用历史默认（RSS → 简报订阅）；UI 显式传入用途。
+    """
+    entries, error = parse_opml_feeds(opml_content)
+    if error:
+        return {"parse_error": error, "total": 0, "importable": 0,
+                "duplicates": 0, "invalid": 0, "items": []}
+
+    try:
+        known_urls = {
+            normalize_source_url(r.get("url", ""))
+            for r in _read_store().get("sources", []) if r.get("url")
+        }
+    except Exception:
+        known_urls = set()
+
+    items = []
+    counts = {"ok": 0, "duplicate": 0, "invalid": 0}
+    for ent in entries:
+        status, reason = _preview_opml_reason(ent["name"], ent["url"], purposes, known_urls)
+        if status == "ok":
+            known_urls.add(normalize_source_url(ent["url"]))  # 文件内重复也记为重复
+        counts[status] += 1
+        items.append({"name": ent["name"], "url": ent["url"],
+                      "status": status, "reason": reason})
+    return {
+        "parse_error": None,
+        "total": len(entries),
+        "importable": counts["ok"],
+        "duplicates": counts["duplicate"],
+        "invalid": counts["invalid"],
+        "items": items,
+    }
+
+
+def import_sources_opml(opml_content: str, category: str,
+                        purposes: List[str] = None) -> Dict[str, int]:
+    """从 OPML 内容批量导入 RSS 源（复用 add_source 的 URL 校验与去重）。
+
+    Args:
+        opml_content: OPML 文件文本（UTF-8）
+        category: 归属关注点 ID（仅简报用途必填；仅检索用途可传 "custom"）
+        purposes: 用途标签；None 时保持历史默认（RSS → 仅简报订阅）
+
+    Returns:
+        {"imported": 成功数, "duplicates": 重复跳过数, "invalid": 无效条目数}
+        （解析整个文件失败时 invalid = -1）
+    """
+    result = {"imported": 0, "duplicates": 0, "invalid": 0}
+    entries, error = parse_opml_feeds(opml_content)
+    if error == "parse":
+        result["invalid"] = -1  # -1 表示整个文件解析失败
+        return result
+    if error == "too_many":
+        result["invalid"] = len(entries)
+        return result
+
+    from urllib.parse import urlparse as _urlparse
+
+    for ent in entries:
+        title, xml_url = ent["name"], ent["url"]
+        norm = normalize_source_url(xml_url)
+        if not purposes_supported("rss", purposes):
+            result["invalid"] += 1
+            continue
+        if _urlparse(xml_url).scheme not in ("http", "https"):
+            result["invalid"] += 1
+            continue
+        ok = add_source("rss", title, xml_url, category, purposes=purposes)
+        if ok:
             result["imported"] += 1
         else:
-            # add_source 失败 = URL 非法或重复；无法精确区分时按重复计（更常见）
-            result["duplicates"] += 1
+            try:
+                exists = any(
+                    normalize_source_url(r.get("url", "")) == norm
+                    for r in _read_store().get("sources", []) if r.get("url")
+                )
+            except Exception:
+                exists = True
+            if exists:
+                result["duplicates"] += 1
+            else:
+                result["invalid"] += 1
     logger.info(f"OPML import: {result}")
     return result
