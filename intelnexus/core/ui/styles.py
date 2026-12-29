@@ -646,8 +646,11 @@ def render_hermes_theme_css():
     }
     /* Main area buttons — 普通扁平：白底灰边、无光晕（exclude sidebar）。
        蓝色光晕仅保留给主行动按钮（primary / 表单提交，见下方专属规则）；
-       次要/列表行按钮一律扁平（2026-10-21 UI 纪律统一）。 */
-    [data-testid="stMain"] .stButton > button,
+       次要/列表行按钮一律扁平（2026-10-21 UI 纪律统一）。
+       用后代选择器而非直接子代：带 help 的按钮在 stButton div 内多包
+       stTooltipIcon/stTooltipHoverTarget 两层 span，直接子代选择器漏掉它们，
+       导致同行按钮灰/白混排（2026-12-29 数据源行「测试/编辑」灰、「删除」白） */
+    [data-testid="stMain"] .stButton button,
     [data-testid="stMain"] .search-button button {
         background: #FFFFFF !important;
         color: #1A1A1A !important;
@@ -658,7 +661,7 @@ def render_hermes_theme_css():
         box-shadow: none !important;
         transition: all 0.2s ease !important;
     }
-    [data-testid="stMain"] .stButton > button:hover,
+    [data-testid="stMain"] .stButton button:hover,
     [data-testid="stMain"] .search-button button:hover {
         background: #F5F5F5 !important;
         border-color: #CCCCCC !important;
@@ -1727,8 +1730,7 @@ def render_hermes_theme_css():
 # Streamlit 1.67 的箭头按钮只绑了「打开下拉」，展开后再点箭头不会收起
 # （点外面 / 按 Esc 才能关）。这里在捕获阶段拦下箭头点击：下拉已展开时
 # 吃掉这一下事件并补发 Esc，让下拉收起。
-_MULTISELECT_TOGGLE_FIX_JS = """
-<script>
+_MULTISELECT_TOGGLE_FIX_JS = """<script>
 (function () {
   var doc = document;
   if (window.__inMultiselectToggleFix) { return; }

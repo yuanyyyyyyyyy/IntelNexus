@@ -2290,82 +2290,88 @@ def render_data_sources_panel():
                 source.get("category", ""), source.get("category", "—"))
             _sub = f"[{_type_label}] {_cat_label}"
             _url_txt = f" · {str(source.get('url') or '')[:60]}..."
-        # 信息列占 3.15/6.62（≈48%，名称+徽标+上次测试一行放得下）；操作列需容下
-        # 三按钮紧排（测试/编辑/删除 含 gap 约 205px，否则第三个会折到下一行）
-        col_sel, col_info, col_toggle, col_actions = st.columns(
-            [0.32, 3.15, 0.6, 2.55], gap="small")
-        with col_sel:
-            st.checkbox(get_text("source_select_label"),
-                        key=f"bf_sel_{_sid}", label_visibility="collapsed")
-        with col_info:
-            _dot = ""
-            if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
-                _he = _health_map.get(source.get("name", ""))
-                if _he is not None and (
-                        _hv_sample_count(_he) > 0
-                        or getattr(_he, "last_attempt", None)):
-                    _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
-            _origin_tag = (get_text("source_origin_preset") if _is_preset
-                           else get_text("source_origin_user"))
-            _badge = (get_text("purpose_badge_builtin_search") if _is_preset
-                      else _purpose_badge(_ps))
-            st.markdown(
-                f'{_dot}**{_display_name(source)}**　`{_origin_tag}`　`{_badge}`',
-                unsafe_allow_html=True,
-            )
-            # 副标题与上次测试各占一行单行省略（窄列折行会出现孤零零的「...」）
+        # D2 开放式列表（方案 B 内容结构 + 行间线分隔，2026-12-29 用户选定）：
+        # 去掉每源独立边框，行间用 bf-src-divider 一条细线隔开（方案 A 的骨架）
+        with st.container():
+            _h_sel, _h_main, _h_toggle = st.columns(
+                [0.32, 4.1, 0.5], gap="small", vertical_alignment="center")
+            with _h_sel:
+                st.checkbox(get_text("source_select_label"),
+                            key=f"bf_sel_{_sid}", label_visibility="collapsed")
+            with _h_main:
+                _dot = ""
+                if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
+                    _he = _health_map.get(source.get("name", ""))
+                    if _he is not None and (
+                            _hv_sample_count(_he) > 0
+                            or getattr(_he, "last_attempt", None)):
+                        _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
+                _origin_tag = (get_text("source_origin_preset") if _is_preset
+                               else get_text("source_origin_user"))
+                _badge = (get_text("purpose_badge_builtin_search") if _is_preset
+                          else _purpose_badge(_ps))
+                st.markdown(
+                    f'{_dot}**{_display_name(source)}**　`{_origin_tag}`　`{_badge}`',
+                    unsafe_allow_html=True,
+                )
+            with _h_toggle:
+                enabled = st.toggle(
+                    get_text("enabled_label"), value=source.get("enabled", True),
+                    key=f"bf_toggle_{_sid}", label_visibility="collapsed")
+                if enabled != source.get("enabled", True):
+                    toggle_source(_sid, enabled)
+                    _invalidate_source_caches()
+                    st.rerun()
+            # 卡身：来源类型/分类 · 链接（单行省略，hover 展开）
             st.markdown(
                 f"<div class='bf-src-meta'>{html.escape(_sub + _url_txt)}</div>",
                 unsafe_allow_html=True)
-            st.markdown(
-                f"<div class='bf-src-meta'>{html.escape(_last_test_text(source))}</div>",
-                unsafe_allow_html=True)
-        with col_toggle:
-            enabled = st.toggle(
-                get_text("enabled_label"), value=source.get("enabled", True),
-                key=f"bf_toggle_{_sid}", label_visibility="collapsed")
-            if enabled != source.get("enabled", True):
-                toggle_source(_sid, enabled)
-                _invalidate_source_caches()
-                st.rerun()
-        _test_result = None
-        with col_actions:
-            # 按钮按内容宽度紧排（横向容器，不占等分列）：按钮间只留 gap，不再有大段空白
-            with st.container(horizontal=True, gap="small", vertical_alignment="center"):
-                if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
-                             help=get_text("test_source_help")):
-                    _test_result = test_source_record(source, timeout=8)
-                    try:
-                        record_test_result(
-                            _sid, bool(_test_result.get("success")),
-                            float(_test_result.get("latency_ms") or 0),
-                            str(_test_result.get("message") or ""),
-                        )
-                    except Exception:
-                        pass
-                    if PURPOSE_SEARCH in _ps:
+            # 卡脚：上次测试在左，操作按钮在右
+            _f_meta, _f_btns = st.columns(
+                [2.6, 2.1], gap="small", vertical_alignment="center")
+            with _f_meta:
+                st.markdown(
+                    f"<div class='bf-src-meta'>{html.escape(_last_test_text(source))}</div>",
+                    unsafe_allow_html=True)
+            _test_result = None
+            with _f_btns:
+                # 按钮按内容宽度紧排：gap 用像素值（"small" 实际是 1rem=16px，
+                # 视觉上三颗按钮散开；6px 对齐设计稿的紧排密度）
+                with st.container(horizontal=True, gap=6, vertical_alignment="center"):
+                    if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
+                                 help=get_text("test_source_help")):
+                        _test_result = test_source_record(source, timeout=8)
                         try:
-                            from intelnexus.core.search.health import record_probe_result
-                            record_probe_result(
-                                source.get("name", ""),
-                                bool(_test_result.get("success")),
+                            record_test_result(
+                                _sid, bool(_test_result.get("success")),
                                 float(_test_result.get("latency_ms") or 0),
-                                error=None if _test_result.get("success")
-                                else _test_result.get("message"),
+                                str(_test_result.get("message") or ""),
                             )
-                            from intelnexus.ui.status_metrics import invalidate_status_metrics
-                            invalidate_status_metrics()
                         except Exception:
                             pass
-                if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
-                             help=get_text("edit_source_help")):
-                    st.session_state["bf_editing_source_id"] = _sid
-                    st.rerun()
-                # 二次确认不放窄列里（「确认删除」会被挤成省略号），
-                # 只登记待确认 id，确认条在列表下方整行宽度渲染
-                if st.button(get_text("delete"), key=f"delbtn_src_{_sid}"):
-                    st.session_state[f"confirm_del_src_{_sid}"] = True
-                    st.rerun()
+                        if PURPOSE_SEARCH in _ps:
+                            try:
+                                from intelnexus.core.search.health import record_probe_result
+                                record_probe_result(
+                                    source.get("name", ""),
+                                    bool(_test_result.get("success")),
+                                    float(_test_result.get("latency_ms") or 0),
+                                    error=None if _test_result.get("success")
+                                    else _test_result.get("message"),
+                                )
+                                from intelnexus.ui.status_metrics import invalidate_status_metrics
+                                invalidate_status_metrics()
+                            except Exception:
+                                pass
+                    if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
+                                 help=get_text("edit_source_help")):
+                        st.session_state["bf_editing_source_id"] = _sid
+                        st.rerun()
+                    # 二次确认不放窄列里（「确认删除」会被挤成省略号），
+                    # 只登记待确认 id，确认条在列表下方整行宽度渲染
+                    if st.button(get_text("delete"), key=f"delbtn_src_{_sid}"):
+                        st.session_state[f"confirm_del_src_{_sid}"] = True
+                        st.rerun()
 
         if _test_result is not None:
             _tmsg = str(_test_result.get("message") or "")
@@ -2373,6 +2379,11 @@ def render_data_sources_panel():
                 st.success(_tmsg)
             else:
                 st.error(_tmsg)
+
+        # 行间分隔线（方案 A 骨架）：每行末尾一条，含最后一行——
+        # 兼作与下一节（系统内置通道 / 批量操作条）的视觉分隔。
+        # 用原生 st.divider（markdown 空 div 会被渲染器吞，且原生元素主题自适应）
+        st.divider()
 
     # 行内删除的二次确认条：整行宽度渲染，文案与按钮都不挤压
     _del_pending = [k for k in list(st.session_state.keys())
