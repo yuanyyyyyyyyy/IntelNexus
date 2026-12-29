@@ -181,10 +181,11 @@ def _clear_button(entry, key_prefix: str) -> None:
         st.rerun()
 
 
-def _reload_button(key_prefix: str, snapshot, use_container_width: bool = True) -> None:
+def _reload_button(key_prefix: str, snapshot, use_container_width: bool = True,
+                   help: str = None) -> None:
     """「重新读取」按钮：清僵尸条目 + 失效缓存 + 重绘，**不发起网络探测**。"""
     if st.button(get_text("health_reload"), key=f"{key_prefix}_reload",
-                 use_container_width=use_container_width):
+                 use_container_width=use_container_width, help=help):
         try:
             from intelnexus.core.search.health import purge_stale_entries
             if snapshot.active_names is not None:
@@ -433,19 +434,18 @@ def render_health_compact(snapshot) -> None:
     if problems:
         st.caption(get_text("health_only_problems"))
         for entry in problems:
-            col_main, col_action = st.columns([3, 1])
-            with col_main:
-                st.markdown(
-                    f'{_dot(status_of(entry))} **{html.escape(entry.source_name)}**'
-                    f' · {get_text(status_key(entry))}',
-                    unsafe_allow_html=True,
-                )
-                st.caption(_metrics_line(entry))
-                err = last_error_text(entry, limit=90)
-                if err:
-                    st.caption(get_text("health_last_error").format(err=err))
-            with col_action:
-                _action_for(entry, "sb_health")
+            # 侧边栏很窄：名称/指标/错误整行铺开，操作按钮单独一行（按内容宽度），
+            # 不用 st.columns 挤两列——那会把「清除标记」压成「清除…」
+            st.markdown(
+                f'{_dot(status_of(entry))} **{html.escape(entry.source_name)}**'
+                f' · {get_text(status_key(entry))}',
+                unsafe_allow_html=True,
+            )
+            st.caption(_metrics_line(entry))
+            err = last_error_text(entry, limit=90)
+            if err:
+                st.caption(get_text("health_last_error").format(err=err))
+            _action_for(entry, "sb_health")
 
     # 正常源默认折叠：侧边栏空间有限，正常项不占版面
     if healthy:
@@ -591,18 +591,22 @@ def render_health_overview():
         </div>
     ''', unsafe_allow_html=True)
 
-    _rule_caption()
+    # 判定规则属「查阅型」说明：收进折叠块（标题即摘要），顶部只留一行统计口径；
+    # 两个动作按钮并排一行，各自差异放进按钮 tooltip，不再各配一段正文
+    with st.expander(get_text("health_rules_title"), expanded=False):
+        _rule_caption()
     st.caption(get_text("health_scope_note"))
 
-    # ---- 操作层：重新读取（清僵尸 + 失效缓存 + rerun，绝不发起网络探测）----
-    _reload_button("hc", snapshot)
-    st.caption(get_text("health_reload_hint"))
-
-    # ---- 操作层：联网检测（真正刷新连通性，逐源真实检索）----
-    if st.button(get_text("health_probe_btn"), key="hc_probe",
-                 help=get_text("health_probe_btn_help")):
-        _run_online_probe("hc")
-    st.caption(get_text("health_probe_hint"))
+    # 操作层：重新读取（清僵尸 + 失效缓存 + rerun，绝不发起网络探测）
+    #         联网检测（真正刷新连通性，逐源真实检索）
+    _ops = st.columns([1, 1, 4], gap="small")
+    with _ops[0]:
+        _reload_button("hc", snapshot, help=get_text("health_reload_hint"))
+    with _ops[1]:
+        if st.button(get_text("health_probe_btn"), key="hc_probe",
+                     help=get_text("health_probe_btn_help"),
+                     use_container_width=True):
+            _run_online_probe("hc")
     _render_last_probe_results("hc")
 
     # ---- 聚合层：4 张指标卡（与明细同源，口径恒一致）----
@@ -628,8 +632,7 @@ def render_health_overview():
         st.markdown('</div>', unsafe_allow_html=True)
         return
 
-    st.caption(get_text("health_clear_flag_help"))
-
+    # 「清除标记」的语义说明在按钮 tooltip（health_clear_flag_help），此处不再重复一行灰字
     # ---- 明细层：列头 + 逐源 ----
     _render_table_header()
     for entry in snapshot.entries:
@@ -642,8 +645,13 @@ def render_health_overview():
     st.markdown('</div>', unsafe_allow_html=True)
 
 
+# 列宽按最宽内容预留：名称列给错误说明，操作列放得下「清除标记/立即重试」（4 字）不截断；
+# 「连续失败」表头 4 字比数值宽，单独给够宽度避免表头折行
+_HEALTH_TABLE_SPEC = [2.65, 0.75, 0.75, 0.8, 0.95, 1.1, 1.4]
+
+
 def _render_table_header() -> None:
-    cols = st.columns([2.6, 0.9, 0.9, 0.9, 0.9, 1.5, 1.1])
+    cols = st.columns(_HEALTH_TABLE_SPEC, gap="small")
     labels = [
         "health_col_source",
         "health_col_state",
@@ -660,7 +668,7 @@ def _render_table_header() -> None:
 
 def _render_table_row(entry) -> None:
     col_name, col_state, col_rate, col_lat, col_streak, col_last, col_action = st.columns(
-        [2.6, 0.9, 0.9, 0.9, 0.9, 1.5, 1.1])
+        _HEALTH_TABLE_SPEC, gap="small")
     with col_name:
         # source_name 用户可控（自定义源名），拼入 HTML 前必须转义防 XSS
         st.markdown(

@@ -245,6 +245,50 @@ def add_item(
         return new_item["id"] if _save_syncing_tags(kb) else None
 
 
+def filter_items(
+    items: List[Dict],
+    item_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    url: Optional[str] = None,
+    query: Optional[str] = None
+) -> List[Dict]:
+    """按类型 / 标签 / URL / 关键词过滤条目（纯函数）：保持原顺序、不修改入参。
+
+    列表页一次读全量后用本函数做内存筛选，避免为了筛一次再读一遍盘。
+    ``query`` 大小写不敏感，对标题 / 内容 / 来源做子串匹配（P2-1，2026-12-29）。
+    """
+    out = list(items)
+    if item_type:
+        out = [i for i in out if i.get("type") == item_type]
+    if tag:
+        out = [i for i in out if tag in i.get("tags", [])]
+    if url:
+        out = [i for i in out if i.get("url") == url]
+    if query:
+        needle = query.strip().lower()
+        if needle:
+            out = [
+                i for i in out
+                if needle in str(i.get("title") or "").lower()
+                or needle in str(i.get("content") or "").lower()
+                or needle in str(i.get("source") or "").lower()
+            ]
+    return out
+
+
+def sort_items(items: List[Dict], order: str = "newest") -> List[Dict]:
+    """按创建时间排序（纯函数）：``newest`` 新的在前（默认），``oldest`` 旧的在前。
+
+    以 ``created_at``（ISO 格式，字典序即时间序）为键，缺失按空串处理；
+    其余未知取值保持原顺序返回。
+    """
+    if order == "newest":
+        return sorted(items, key=lambda i: str(i.get("created_at") or ""), reverse=True)
+    if order == "oldest":
+        return sorted(items, key=lambda i: str(i.get("created_at") or ""))
+    return list(items)
+
+
 def get_items(
     item_type: Optional[str] = None,
     tag: Optional[str] = None,
@@ -264,16 +308,7 @@ def get_items(
     Returns:
         List[Dict]: 条目列表（新的在前）
     """
-    items = _load_kb()["items"]
-
-    # 筛选
-    if item_type:
-        items = [i for i in items if i.get("type") == item_type]
-    if tag:
-        items = [i for i in items if tag in i.get("tags", [])]
-    if url:
-        items = [i for i in items if i.get("url") == url]
-
+    items = filter_items(_load_kb()["items"], item_type=item_type, tag=tag, url=url)
     return items if limit is None else items[:limit]
 
 

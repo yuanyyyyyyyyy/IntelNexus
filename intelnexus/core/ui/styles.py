@@ -2048,12 +2048,35 @@ def render_workbench_css():
     }
     [data-key="bf-output"] .stButton > button,
     .bf-panel .stButton > button {
-        padding: 8px 20px !important;
+        /* 面板内按钮横向 padding 收紧：行内操作按钮（测试/编辑/删除）更紧凑，
+           窄列里 4 字按钮（清除标记/立即重试）也有足够宽度不截断 */
+        padding: 8px 14px !important;
         margin: 0 !important;
         margin-bottom: 0 !important;
         line-height: 1.5 !important;
         width: auto !important;
         white-space: nowrap !important;
+    }
+
+    /* 数据源行：副标题（类型/关注点/URL）与上次测试单行省略，悬停看全文。
+       列窄时自动折行会甩出一个孤零零的「...」并把行高撑乱 */
+    .bf-src-meta {
+        font-size: 0.875rem !important;
+        line-height: 1.5 !important;
+        color: var(--text-secondary) !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+        margin: 2px 0 4px 0 !important;
+    }
+    .bf-src-meta:hover {
+        white-space: normal !important;
+        overflow: visible !important;
+    }
+    /* URL 被 markdown 自动识别成链接：沿用副标题灰色，不做成蓝色下划线 */
+    .bf-src-meta a {
+        color: inherit !important;
+        text-decoration: none !important;
     }
 
     /* 工作台作用域内所有按钮 — 白底深色文字（primary 规则在后面自然覆盖） */

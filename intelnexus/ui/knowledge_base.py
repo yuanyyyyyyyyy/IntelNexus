@@ -3,10 +3,15 @@
 ============
 显示用户收藏的简报条目、搜索结果和笔记。
 
-列表交互（2026-12-27 审计）：
-- 分页：取全量后按 ``KB_PAGE_SIZE`` 切片，页码按「类型 + 标签」筛选组合各自记忆。
+列表交互（2026-12-27 审计 / 2026-12-29 分页复审）：
+- 分页：取全量后按 ``KB_PAGE_SIZE``（6 条/页，卡片高、12 条太长）切片；
+  分页条放在列表**下方**，列表上方常驻计数行（单页也显示「共 N 条」）；
+  筛选条件变化回到第 1 页，页码越界时把钳制后的页码写回 session_state。
   旧实现走 ``get_items()`` 默认的 50 条上限，统计卡片却显示真实总数——第 51 条起
   既看不到也删不掉。
+- 搜索与排序（P2-1）：关键词对标题 / 内容 / 来源做大小写不敏感的子串匹配，
+  独占一行全宽输入框；排序「最新优先（默认）/ 最早优先」按 ``created_at``。
+  搜索词与排序都计入筛选签名，变化即回第 1 页。
 - 删除：两段式确认（第一次点击只进入确认态，笔记额外提示不可找回），与
   briefing_viewer / search_history 的 ``_delete_with_confirm`` 同模式。确认行
   渲染在卡片自己的操作行下方，而不是挤进「删除」那一小列里。
@@ -25,7 +30,11 @@ import re
 import streamlit as st
 from intelnexus.ui.i18n import get_text
 from intelnexus.ui.icons import icon
-from intelnexus.ui.pagers import PAGE_SIZE as KB_PAGE_SIZE, paginate_entries, render_pager
+from intelnexus.ui.pagers import paginate_entries, render_pager
+
+# 知识库卡片比历史列表的行高得多（标题/标签/摘要/编辑标签/按钮/分隔线 ≈ 230–300px），
+# 12 张一页约 4~5 屏；单独用 6 条/页，搜索历史与简报历史仍用 pagers.PAGE_SIZE = 12
+KB_PAGE_SIZE = 6
 
 _TAG_ALL = "__all__"
 
@@ -75,7 +84,7 @@ def _render_tag_pick_hint(all_tags: list, selected) -> None:
 
 def render_knowledge_base():
     """渲染知识库主界面"""
-    from intelnexus.config.knowledge_base import get_items, get_tags, get_stats
+    from intelnexus.config.knowledge_base import filter_items, get_items, get_tags, get_stats
 
     _consume_note_form_clear()
 
@@ -105,7 +114,7 @@ def render_knowledge_base():
     st.markdown("<br>", unsafe_allow_html=True)
 
     # 筛选栏
-    col_filter1, col_filter2, col_filter3 = st.columns([2, 2, 1])
+    col_filter1, col_filter2, col_filter3, col_filter4 = st.columns([2, 2, 1.5, 1])
     with col_filter1:
         # value = type ID (translation only for display); avoids breakage on
         # wording changes / language switches
@@ -136,8 +145,22 @@ def render_knowledge_base():
             key="kb_tag_filter"
         )
     with col_filter3:
+        sort_order = st.selectbox(
+            get_text("kb_sort"),
+            ["newest", "oldest"],
+            format_func=lambda v: get_text("kb_sort_newest") if v == "newest" else get_text("kb_sort_oldest"),
+            key="kb_sort_order"
+        )
+    with col_filter4:
         if st.button(get_text("kb_add_note"), key="kb_add_note_btn", type="primary"):
             st.session_state.show_add_note = True
+
+    # 关键词搜索独占一行（全宽，避免挤在窄列里被截断）：标题 / 内容 / 来源子串匹配
+    query = st.text_input(
+        get_text("kb_search_query"),
+        placeholder=get_text("kb_search_placeholder"),
+        key="kb_search_query_input",
+    )
 
     # 显示添加笔记表单
     if st.session_state.get("show_add_note"):
@@ -147,30 +170,48 @@ def render_knowledge_base():
     filter_type = None if selected_type == "all" else selected_type
     tag_filter = None if selected_tag == _TAG_ALL else selected_tag
 
-    # 获取条目：取全量再分页（默认的 50 条上限会把后面的条目藏掉）
-    items = get_items(item_type=filter_type, tag=tag_filter, limit=None)
+    # 获取条目：一次读全量，再按筛选条件内存过滤（默认的 50 条上限会把后面的条目藏掉；
+    # 读全量也只读一次，标签管理行复用同一份数据）
+    from intelnexus.config.knowledge_base import sort_items
+
+    all_items = get_items(limit=None)
+    items = filter_items(all_items, item_type=filter_type, tag=tag_filter, query=query)
+    items = sort_items(items, sort_order)
 
     # 标签管理：选中某个标签时提供整表删除入口
     if tag_filter:
-        _render_tag_manager(tag_filter)
+        _render_tag_manager(tag_filter, all_items)
 
     # 显示条目列表
     if not items:
-        has_filter = bool(filter_type or tag_filter)
+        # 搜索词也算筛选条件：有搜索词时误报「知识库为空」会让人以为收藏全丢了
+        has_filter = bool(filter_type or tag_filter or query.strip())
         st.info(get_text("kb_no_matching_items") if has_filter else get_text("kb_no_items"))
     else:
-        # 页码按筛选组合各自记忆：换筛选不必从第 1 页重新翻起
-        page_key = f"kb_page_{filter_type or 'all'}_{selected_tag}"
+        # 筛选条件变化 → 回到第 1 页（与数据源管理页一致，行为可预期）
+        _sig = (filter_type or "", selected_tag, query.strip(), sort_order)
+        if st.session_state.get("_kb_filter_sig") != _sig:
+            st.session_state["kb_list_page"] = 1
+            st.session_state["_kb_filter_sig"] = _sig
         try:
-            current = int(st.session_state.get(page_key, 1))
+            current = int(st.session_state.get("kb_list_page", 1))
         except (TypeError, ValueError):
             current = 1
         page_items, total_pages, page = paginate_entries(items, current, per_page=KB_PAGE_SIZE)
-        render_pager(page, total_pages, len(items), key_prefix=page_key,
-                     on_page_change=lambda new_page: _goto_page(page_key, new_page))
+        # 回写钳制后的页码：删空最后一页后 session 里不残留越界页号
+        st.session_state["kb_list_page"] = page
+        # 计数行常驻：单页时没有分页条，也要让人看到筛选后的总数（与数据源页一致）
+        if total_pages > 1:
+            st.caption(get_text("kb_page_summary").format(
+                total=len(items), page=page, pages=total_pages))
+        else:
+            st.caption(get_text("kb_list_total").format(total=len(items)))
         with st.container(key="kb-items"):
             for item in page_items:
                 _render_kb_item(item)
+        # 分页条放列表下方：卡片较高，看完最后一页不用滚回顶部翻页
+        render_pager(page, total_pages, len(items), key_prefix="kb_list",
+                     on_page_change=lambda new_page: _goto_page("kb_list_page", new_page))
 
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -187,11 +228,16 @@ def _consume_note_form_clear() -> None:
             st.session_state.pop(key, None)
 
 
-def _render_tag_manager(tag: str) -> None:
-    """标签筛选生效时的管理行：使用条数 + [删除此标签]（两段式确认，从所有条目上移除）。"""
+def _render_tag_manager(tag: str, all_items=None) -> None:
+    """标签筛选生效时的管理行：使用条数 + [删除此标签]（两段式确认，从所有条目上移除）。
+
+    ``all_items`` 复用列表页已读到的全量条目，避免每次 rerun 再读一遍盘。
+    """
     from intelnexus.config.knowledge_base import get_items, remove_tag
 
-    in_use = sum(1 for item in get_items(limit=None) if tag in (item.get("tags") or []))
+    if all_items is None:
+        all_items = get_items(limit=None)
+    in_use = sum(1 for item in all_items if tag in (item.get("tags") or []))
     st.caption(get_text("kb_tag_in_use").format(tag=tag, n=in_use))
     col1, col2, _ = st.columns([1, 1, 4])
     flag = "kb_confirm_del_tag"

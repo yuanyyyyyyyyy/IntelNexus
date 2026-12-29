@@ -1918,7 +1918,7 @@ def render_data_sources_panel():
 
     # ---- 顶部摘要 + 主操作按钮 ----
     _abnormal_n = sum(1 for r in records if _source_is_abnormal(r, _health_map))
-    _sum_cols = st.columns([4.2, 1.5, 1.3])
+    _sum_cols = st.columns([3.7, 1.55, 1.65], gap="small")
     with _sum_cols[0]:
         if records:
             st.caption(get_text("source_summary").format(
@@ -1947,7 +1947,8 @@ def render_data_sources_panel():
     # ---- 工具栏：搜索 + 来源 / 用途 / 状态筛选 + 排序 ----
     if _preset_records:
         st.caption(get_text("builtin_sources_hint"))
-    _tcols = st.columns([2.2, 1.0, 1.2, 1.0, 1.2])
+    # 列宽按最宽文案预留（4 字下拉/按钮不被截断）：搜索框让一点，四个下拉等宽
+    _tcols = st.columns([1.85, 1.25, 1.25, 1.25, 1.25], gap="small")
     _src_search = _tcols[0].text_input(
         get_text("search_placeholder"),
         key="bf_src_search",
@@ -2289,7 +2290,10 @@ def render_data_sources_panel():
                 source.get("category", ""), source.get("category", "—"))
             _sub = f"[{_type_label}] {_cat_label}"
             _url_txt = f" · {str(source.get('url') or '')[:60]}..."
-        col_sel, col_info, col_toggle, col_actions = st.columns([0.35, 2.65, 0.8, 2.7])
+        # 信息列占 3.15/6.62（≈48%，名称+徽标+上次测试一行放得下）；操作列需容下
+        # 三按钮紧排（测试/编辑/删除 含 gap 约 205px，否则第三个会折到下一行）
+        col_sel, col_info, col_toggle, col_actions = st.columns(
+            [0.32, 3.15, 0.6, 2.55], gap="small")
         with col_sel:
             st.checkbox(get_text("source_select_label"),
                         key=f"bf_sel_{_sid}", label_visibility="collapsed")
@@ -2309,8 +2313,13 @@ def render_data_sources_panel():
                 f'{_dot}**{_display_name(source)}**　`{_origin_tag}`　`{_badge}`',
                 unsafe_allow_html=True,
             )
-            st.caption(_sub + _url_txt)
-            st.caption(_last_test_text(source))
+            # 副标题与上次测试各占一行单行省略（窄列折行会出现孤零零的「...」）
+            st.markdown(
+                f"<div class='bf-src-meta'>{html.escape(_sub + _url_txt)}</div>",
+                unsafe_allow_html=True)
+            st.markdown(
+                f"<div class='bf-src-meta'>{html.escape(_last_test_text(source))}</div>",
+                unsafe_allow_html=True)
         with col_toggle:
             enabled = st.toggle(
                 get_text("enabled_label"), value=source.get("enabled", True),
@@ -2321,8 +2330,8 @@ def render_data_sources_panel():
                 st.rerun()
         _test_result = None
         with col_actions:
-            act_cols = st.columns(3)
-            with act_cols[0]:
+            # 按钮按内容宽度紧排（横向容器，不占等分列）：按钮间只留 gap，不再有大段空白
+            with st.container(horizontal=True, gap="small", vertical_alignment="center"):
                 if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
                              help=get_text("test_source_help")):
                     _test_result = test_source_record(source, timeout=8)
@@ -2348,16 +2357,15 @@ def render_data_sources_panel():
                             invalidate_status_metrics()
                         except Exception:
                             pass
-            with act_cols[1]:
                 if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
                              help=get_text("edit_source_help")):
                     st.session_state["bf_editing_source_id"] = _sid
                     st.rerun()
-            with act_cols[2]:
-                if _delete_with_confirm(f"src_{_sid}"):
-                    if remove_source(_sid):
-                        _invalidate_source_caches()
-                        st.rerun()
+                # 二次确认不放窄列里（「确认删除」会被挤成省略号），
+                # 只登记待确认 id，确认条在列表下方整行宽度渲染
+                if st.button(get_text("delete"), key=f"delbtn_src_{_sid}"):
+                    st.session_state[f"confirm_del_src_{_sid}"] = True
+                    st.rerun()
 
         if _test_result is not None:
             _tmsg = str(_test_result.get("message") or "")
@@ -2365,6 +2373,32 @@ def render_data_sources_panel():
                 st.success(_tmsg)
             else:
                 st.error(_tmsg)
+
+    # 行内删除的二次确认条：整行宽度渲染，文案与按钮都不挤压
+    _del_pending = [k for k in list(st.session_state.keys())
+                    if isinstance(k, str) and k.startswith("confirm_del_src_")
+                    and st.session_state.get(k)]
+    for _ck in _del_pending:
+        _del_id = _ck[len("confirm_del_src_"):]
+        _del_rec = next((r for r in records if r.get("id") == _del_id), None)
+        if _del_rec is None:
+            st.session_state.pop(_ck, None)
+            continue
+        _dc = st.columns([3.4, 1.0, 1.0], gap="small", vertical_alignment="center")
+        with _dc[0]:
+            st.warning(get_text("source_delete_confirm_msg").format(
+                name=str(_del_rec.get("name") or _del_id)))
+        if _dc[1].button(get_text("confirm_delete"),
+                         key=f"delyes_src_{_del_id}", type="primary",
+                         use_container_width=True):
+            st.session_state.pop(_ck, None)
+            if remove_source(_del_id):
+                _invalidate_source_caches()
+            st.rerun()
+        if _dc[2].button(get_text("cancel"), key=f"delno_src_{_del_id}",
+                         use_container_width=True):
+            st.session_state.pop(_ck, None)
+            st.rerun()
 
     if not _page_rows:
         st.info(get_text("source_no_match"))

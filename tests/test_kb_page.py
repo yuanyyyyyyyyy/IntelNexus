@@ -11,7 +11,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from intelnexus.config import knowledge_base as kb
-from intelnexus.ui import pagers
+from intelnexus.ui import knowledge_base as kb_ui
 
 
 @pytest.fixture
@@ -77,9 +77,11 @@ class TestPagination:
         _seed(15)
         at = _run()
         visible = _visible(at)
-        assert len(visible) == pagers.PAGE_SIZE
+        assert len(visible) == kb_ui.KB_PAGE_SIZE
         assert visible[0] == "条目14", "最新的条目应排在最前"
-        assert "条目02" not in visible, "超出单页容量的条目不应出现在第 1 页"
+        assert "条目08" not in visible, "超出单页容量的条目不应出现在第 1 页"
+        assert any("共 15 条 · 第 1 / 3 页" in c.value for c in at.caption), \
+            "列表上方应有筛选后的计数行"
 
     def test_next_page_shows_the_rest(self, kb_file):
         _seed(15)
@@ -88,14 +90,17 @@ class TestPagination:
         assert nxt, "超过一页时应渲染分页条"
         nxt[0].click().run()
         assert not at.exception, at.exception
-        assert _visible(at) == ["条目02", "条目01", "条目00"]
+        assert _visible(at) == ["条目08", "条目07", "条目06", "条目05", "条目04", "条目03"]
         assert "条目14" not in _visible(at)
+        # 再翻一页到最后一页（3 条）
+        [b for b in at.button if b.key and b.key.endswith("_next")][0].click().run()
+        assert _visible(at) == ["条目02", "条目01", "条目00"]
 
     def test_every_item_is_reachable_beyond_the_old_limit_of_50(self, kb_file):
         """回归：旧实现第 51 条起永远不可见；现在逐页翻到底全部可见、可删。"""
         _seed(53)
         at = _run()
-        last_page = -(-53 // pagers.PAGE_SIZE)          # ceil
+        last_page = -(-53 // kb_ui.KB_PAGE_SIZE)          # ceil → 9
         page_btn = [b for b in at.button if b.key and b.key.endswith(f"_p{last_page}")]
         assert page_btn, "应能直接跳到最后一页"
         page_btn[0].click().run()
@@ -104,28 +109,53 @@ class TestPagination:
         oldest = kb.get_items()[-1]
         assert any(b.key == f"kb_del_{oldest['id']}" for b in at.button), "最早（第 53 条）的条目应可删除"
 
-    def test_single_page_renders_no_pager(self, kb_file):
+    def test_single_page_renders_no_pager_but_shows_count(self, kb_file):
+        """单页时不渲染分页条，但必须常驻「共 N 条」计数（否则看起来像没做分页）。"""
         _seed(3)
         at = _run()
         assert len(_visible(at)) == 3
         assert not [b for b in at.button if b.key and ("_next" in b.key or "_prev" in b.key)]
+        assert any("共 3 条" in c.value for c in at.caption)
 
-    def test_page_state_is_per_filter_combination(self, kb_file):
+    def test_filter_change_resets_to_first_page(self, kb_file):
+        """筛选条件变化回到第 1 页（与数据源管理页一致）。"""
         _seed(15)
-        kb.add_item("search_result", "结果A", url="https://a.example/x")   # 共 16 条：第 2 页 4 条
+        kb.add_item("search_result", "结果A", url="https://a.example/x")   # 共 16 条
         at = _run()
-        # 翻到第 2 页
+        # 翻到第 2 页（结果A 最新在第 1 页，第 2 页是 条目09..条目04）
         [b for b in at.button if b.key and b.key.endswith("_next")][0].click().run()
-        assert _visible(at) == ["条目03", "条目02", "条目01", "条目00"]
-        # 切换类型筛选 → 回到该筛选自己的第 1 页
+        assert _visible(at) == ["条目09", "条目08", "条目07", "条目06", "条目05", "条目04"]
+        # 切换类型筛选 → 结果只有 1 条、单页
         sb = [s for s in at.selectbox if s.key == "kb_type_filter"][0]
         sb.set_value("search_result").run()
         assert not at.exception, at.exception
         assert any("结果A" in m.value for m in at.markdown)
-        # 切回「全部」→ 仍停在上次翻到的第 2 页（每个筛选组合各自记住页码）
+        assert any("共 1 条" in c.value for c in at.caption)
+        # 切回「全部」→ 回到第 1 页，而不是停在上次的第 2 页
         sb = [s for s in at.selectbox if s.key == "kb_type_filter"][0]
         sb.set_value("all").run()
-        assert _visible(at) == ["条目03", "条目02", "条目01", "条目00"]
+        # 结果A 仍是最新一条占第 1 页首个位置，其后是 条目14..条目10
+        assert _visible(at) == ["条目14", "条目13", "条目12", "条目11", "条目10"]
+        assert at.session_state["kb_list_page"] == 1
+
+    def test_pager_renders_below_the_list(self, kb_file):
+        """分页条在卡片列表之后：卡片较高，看完最后一页不用滚回顶部翻页。"""
+        _seed(15)
+        at = _run()
+        md = [m.value for m in at.markdown]
+        card_idx = max(i for i, v in enumerate(md) if "bf-entry-row" in v)
+        pager_idx = next(i for i, v in enumerate(md) if "第 1 / 3 页" in v)
+        assert pager_idx > card_idx
+
+    def test_many_pages_render_windowed_page_numbers(self, kb_file):
+        """9 页时页码窗口为 1, 2, …, 9，不再渲染 9 个页码按钮。"""
+        _seed(53)
+        at = _run()
+        page_btns = sorted(b.key for b in at.button
+                           if b.key and b.key.startswith("kb_list_p")
+                           and b.key.rsplit("_p", 1)[-1].isdigit())
+        assert page_btns == ["kb_list_p1", "kb_list_p2", "kb_list_p9"]
+        assert any("…" in m.value for m in at.markdown)
 
     def test_empty_states(self, kb_file):
         assert any("知识库为空" in a.value for a in _run().info)
@@ -142,6 +172,66 @@ class TestPagination:
         ty.set_value("briefing_entry").run()
         assert not at.exception, at.exception
         assert any("没有符合条件" in a.value for a in at.info), "筛选无结果不应误报「知识库为空」"
+
+
+# ---------------------------------------------------------------------------
+# 关键词搜索 + 排序（P2-1，2026-12-29）
+# ---------------------------------------------------------------------------
+
+
+class TestSearchAndSort:
+    def test_filter_items_matches_title_content_source_case_insensitive(self):
+        items = [
+            {"title": "RAG Pipeline", "content": "向量检索", "source": "Bing"},
+            {"title": "笔记", "content": "提到 RAG 的正文", "source": ""},
+            {"title": "别的", "content": "无关", "source": "rag daily"},
+            {"title": "无关条目", "content": "x", "source": ""},
+        ]
+        out = kb.filter_items(items, query="rag")
+        assert len(out) == 3, "标题 / 内容 / 来源三处都应命中，且大小写不敏感"
+        assert kb.filter_items(items, query="  ") == items, "纯空白关键词不过滤"
+
+    def test_sort_items_by_created_at(self):
+        items = [
+            {"title": "旧", "created_at": "2026-01-01T00:00:00"},
+            {"title": "新", "created_at": "2026-12-01T00:00:00"},
+            {"title": "缺时间", "created_at": ""},
+        ]
+        assert [i["title"] for i in kb.sort_items(items, "newest")] == ["新", "旧", "缺时间"]
+        assert [i["title"] for i in kb.sort_items(items, "oldest")] == ["缺时间", "旧", "新"]
+        assert [i["title"] for i in kb.sort_items(items, "bogus")] == ["旧", "新", "缺时间"], \
+            "未知取值保持原顺序"
+
+    def test_search_filters_list_and_resets_page(self, kb_file):
+        _seed(15)
+        kb.add_item("note", "关键词目标", content="内容x")   # 共 16 条
+        at = _run()
+        # 先翻到第 2 页，再输入搜索词 → 应回第 1 页且只显示命中条目
+        [b for b in at.button if b.key and b.key.endswith("_next")][0].click().run()
+        _set(at, at.text_input, "kb_search_query_input", "关键词目标")
+        at.run()
+        assert not at.exception, at.exception
+        assert any("关键词目标" in m.value for m in at.markdown), "搜索应只显示命中条目"
+        assert not any("条目14" in m.value and "bf-entry-title" in m.value for m in at.markdown), \
+            "未命中的条目不应再渲染"
+        assert any("共 1 条" in c.value for c in at.caption)
+        assert at.session_state["kb_list_page"] == 1
+
+    def test_search_no_hit_shows_empty_filter_state(self, kb_file):
+        _seed(2)
+        at = _run()
+        _set(at, at.text_input, "kb_search_query_input", "不存在的词")
+        at.run()
+        assert any("没有符合条件" in a.value for a in at.info)
+
+    def test_sort_oldest_reverses_list(self, kb_file):
+        _seed(3)
+        at = _run()
+        assert _visible(at) == ["条目02", "条目01", "条目00"], "默认最新在前"
+        _set(at, at.selectbox, "kb_sort_order", "oldest")
+        at.run()
+        assert not at.exception, at.exception
+        assert _visible(at) == ["条目00", "条目01", "条目02"], "最早优先应反转列表"
 
 
 # ---------------------------------------------------------------------------
@@ -189,15 +279,17 @@ class TestDeleteConfirmation:
         assert _get(item_id) is not None
 
     def test_deleting_last_item_on_last_page_does_not_break(self, kb_file):
-        _seed(13)   # 第 2 页只有 1 条
+        _seed(13)   # 6 条/页 → 第 3 页只有 1 条
         at = _run()
+        [b for b in at.button if b.key and b.key.endswith("_next")][0].click().run()
         [b for b in at.button if b.key and b.key.endswith("_next")][0].click().run()
         last = kb.get_items()[-1]
         assert any("条目00" in m.value for m in at.markdown)
         _click(at, f"kb_del_{last['id']}")
         _click(at, f"kb_delyes_{last['id']}")
         assert kb.get_stats()["total"] == 12
-        assert len(_visible(at)) == 12, "页码越界应自动钳制回最后一页"
+        assert len(_visible(at)) == kb_ui.KB_PAGE_SIZE, "页码越界应自动钳制回最后一页"
+        assert at.session_state["kb_list_page"] == 2, "钳制后的页码应写回 session_state"
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 """搜索历史列表分页纯函数测试（R17「卡墙」残余治理）。"""
+from intelnexus.ui.pagers import page_window
 from intelnexus.ui.search_history import paginate_entries
 
 
@@ -44,3 +45,26 @@ class TestPaginateEntries:
         src = _entries(4)
         paginate_entries(src, 1, per_page=2)
         assert len(src) == 4
+
+
+class TestPageWindow:
+    def test_short_lists_show_all_pages(self):
+        assert page_window(1, 1) == [1]
+        assert page_window(4, 7) == [1, 2, 3, 4, 5, 6, 7]
+
+    def test_long_lists_window_around_current(self):
+        assert page_window(1, 25) == [1, 2, None, 25]
+        assert page_window(2, 25) == [1, 2, 3, None, 25]
+        assert page_window(13, 25) == [1, None, 12, 13, 14, None, 25]
+        assert page_window(25, 25) == [1, None, 24, 25]
+
+    def test_window_slots_bounded_for_huge_lists(self):
+        for page in (1, 2, 500, 999, 1000):
+            w = page_window(page, 1000)
+            assert len(w) <= 7
+            assert w[0] == 1 and w[-1] == 1000
+            assert page in w
+
+    def test_out_of_range_page_is_clamped(self):
+        assert page_window(0, 25) == [1, 2, None, 25]
+        assert page_window(99, 25) == [1, None, 24, 25]
