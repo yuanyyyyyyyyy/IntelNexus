@@ -33,9 +33,9 @@ class SecurityNewsSource(BaseSearchSource):
             proxies = self.get_proxies()
             session = get_session(proxies)
 
-            # 安全内参搜索
+            # 安全内参搜索（站点用 keywords 传关键词，未知参数 q 会返回无结果页）
             url = f"{self.BASE_URL}/search"
-            params = {"q": query}
+            params = {"keywords": query}
             headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
             resp = session.get(url, params=params, headers=headers, timeout=15)
@@ -44,8 +44,9 @@ class SecurityNewsSource(BaseSearchSource):
             soup = BeautifulSoup(resp.text, "html.parser")
             results = []
 
-            # 解析文章列表（带fallback选择器）
+            # 解析文章列表：现网为 ul#article-list > li.list-item，旧选择器保留兜底
             items = (
+                soup.select("li.list-item") or
                 soup.select("article") or
                 soup.select("div.article-item") or
                 soup.select("div.post-item") or
@@ -53,6 +54,7 @@ class SecurityNewsSource(BaseSearchSource):
             )
             for item in items[:max_results]:
                 title_elem = (
+                    item.select_one("h2.title a") or
                     item.select_one("h2 a") or
                     item.select_one("a.title") or
                     item.select_one("h3 a") or
@@ -67,12 +69,13 @@ class SecurityNewsSource(BaseSearchSource):
                     link = f"{self.BASE_URL}{link}"
 
                 desc_elem = (
+                    item.select_one("p.intro") or
                     item.select_one("p.summary") or
                     item.select_one("div.content") or
                     item.select_one("div.post-excerpt") or
                     item.select_one("p")
                 )
-                description = desc_elem.get_text(strip=True)[:300] if desc_elem else ""
+                description = desc_elem.get_text(" ", strip=True)[:300] if desc_elem else ""
 
                 # 提取标签
                 tags = []
@@ -83,6 +86,14 @@ class SecurityNewsSource(BaseSearchSource):
                 ):
                     tags.append(tag_elem.get_text(strip=True))
 
+                meta = {"tags": tags}
+                time_elem = item.select_one("span.time")
+                if time_elem:
+                    meta["time_text"] = time_elem.get_text(strip=True)
+                author_elem = item.select_one("span.author")
+                if author_elem:
+                    meta["author"] = author_elem.get_text(strip=True)
+
                 results.append({
                     "title": title,
                     "url": link,
@@ -90,9 +101,7 @@ class SecurityNewsSource(BaseSearchSource):
                     "source": "SecRSS",
                     "category": self.category,
                     "published_at": "",
-                    "metadata": {
-                        "tags": tags,
-                    },
+                    "metadata": meta,
                 })
 
             return results
