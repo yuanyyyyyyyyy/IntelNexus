@@ -318,26 +318,3 @@ class TestSmartRoutingCategories:
         assert "custom" in get_mode_categories("smart_general")
         assert "custom" in get_mode_categories("threat")
         assert "custom" in get_mode_categories("all")
-
-
-class TestHealthBriefingSection:
-
-    def test_lists_only_briefing_sources(self, files):
-        """源健康页「简报订阅源」小节只列仅简报用途的源（含检索用途的不重复）。"""
-        src.add_source("rss", "BriefOnly", RSS_URL, "cyber_vuln", purposes=["briefing"])
-        src.add_source("web", "SearchOnly", TEMPLATE_URL, "custom", purposes=["search"])
-        src.add_source("rss", "Both", "https://example.com/both.xml", "cyber_vuln",
-                       purposes=["search", "briefing"])
-        from intelnexus.ui import health_dashboard as hd
-        assert [s["name"] for s in hd._briefing_only_sources()] == ["BriefOnly"]
-
-    def test_last_test_cell_states(self):
-        from intelnexus.ui import health_dashboard as hd
-        assert "source_never_tested" not in hd._briefing_last_test_html({})
-        assert "status-dot muted" in hd._briefing_last_test_html({})
-        ok = hd._briefing_last_test_html({"last_test": {
-            "ts": "2026-12-27T10:00:00", "success": True, "latency_ms": 321}})
-        assert "status-dot active" in ok and "321ms" in ok
-        bad = hd._briefing_last_test_html({"last_test": {
-            "ts": "2026-12-27T10:00:00", "success": False, "latency_ms": 0}})
-        assert "status-dot error" in bad

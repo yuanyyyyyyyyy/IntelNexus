@@ -2285,6 +2285,20 @@ class TestHealthTab:
         _click(at, "hc_probe")
         assert _alert(at, "error", T("health_probe_registry_failed").format(err="注册表炸了"))
 
+    @pytest.mark.parametrize("with_health", [False, True],
+                             ids=["empty-table", "with-rows"])
+    def test_briefing_feeds_section_replaced_by_pointer_hint(
+            self, env, active_health_names, with_health):
+        """审计方案 2：「测试全部简报源」与数据源管理批量测试重复，健康页只留一行指引。"""
+        env.seed_sources(_source("FeedOnly", RSS_URL))
+        if with_health:
+            env.seed_health(health.SourceHealth(source_name="Alpha", success_count=1))
+        at = _open("health")
+        assert not at.exception, _exceptions(at)
+        assert not _has(at.button, "hc_briefing_test_all")
+        assert T("health_briefing_go_to_sources") in _text(at)
+        assert "**FeedOnly**" not in _text(at)      # 简报源不再在健康页逐行列出
+
 
 # ===========================================================================
 # 跨分区联动
