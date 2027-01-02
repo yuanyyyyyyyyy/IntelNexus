@@ -51,3 +51,191 @@ def test_site_search_masked_joins_all_credential_fields():
     assert " / " in masked
     assert "AIzaSyabcdefghijkl" not in masked
     assert "1234567890" not in masked
+
+
+# ===== 侧边栏任务进度与主区进度同步（2027-01-01 用户报「侧边栏进度条不同步」） =====
+
+import inspect
+
+from streamlit.testing.v1 import AppTest
+
+
+class _FakeTaskRunner:
+    """最小 TaskRunner 替身：只为侧边栏指示器提供快照。"""
+
+    def __init__(self, search=None, briefing=None):
+        self._states = {
+            "search": search or {"status": "idle"},
+            "briefing": briefing or {"status": "idle"},
+        }
+
+    def get_snapshot(self, task_id):
+        return self._states.get(task_id, {"status": "idle"})
+
+
+def _run_in_sidebar(monkeypatch, fake, stmt="sb._render_task_status_indicator_mount()"):
+    monkeypatch.setattr("intelnexus.core.task_runner.get_task_runner", lambda: fake)
+    script = f"""
+import streamlit as st
+import intelnexus.ui.sidebar as sb
+with st.sidebar:
+    {stmt}
+"""
+    at = AppTest.from_string(script, default_timeout=60).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def test_task_indicator_live_is_1s_polling_fragment():
+    """运行期指示器必须是 1s 轮询 fragment，与主区进度 fragment 同频。"""
+    src = inspect.getsource(sidebar._render_task_status_indicator_live)
+    assert "@st.fragment(run_every=timedelta(seconds=1))" in src
+    assert "_render_task_status_indicator()" in src
+
+
+def test_task_indicator_mount_skips_polling_when_idle(monkeypatch):
+    """空闲时不挂载轮询 fragment（否则每个会话每秒白跑一次 fragment rerun）。"""
+    called = []
+    monkeypatch.setattr(sidebar, "_render_task_status_indicator_live",
+                        lambda: called.append(1))
+    at = _run_in_sidebar(monkeypatch, _FakeTaskRunner())
+    assert called == []
+    assert at.markdown == [] or all("width:" not in m.value for m in at.markdown)
+
+
+def test_task_indicator_mount_spawns_polling_when_running(monkeypatch):
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "evidence",
+                                   "message": "追踪证据链...", "progress": 0.85})
+    called = []
+    monkeypatch.setattr(sidebar, "_render_task_status_indicator_live",
+                        lambda: called.append(1))
+    _run_in_sidebar(monkeypatch, fake)
+    assert called == [1]
+
+
+def test_task_indicator_renders_current_snapshot_progress(monkeypatch):
+    """每次渲染读的是快照当前值：任务推进到 85% 时侧边栏必须显示 85%。"""
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "evidence",
+                                   "message": "追踪证据链...", "progress": 0.85})
+    at = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html = "\n".join(m.value for m in at.markdown)
+    assert "追踪证据链..." in html
+    assert "width:85%" in html
+
+
+def test_task_indicator_follows_progress_advance(monkeypatch):
+    """同一任务进度推进后再次渲染得到新阶段与新百分比（模拟下一次轮询）。"""
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "refining",
+                                   "message": "优化查询...", "progress": 0.05})
+    at1 = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html1 = "\n".join(m.value for m in at1.markdown)
+    assert "优化查询..." in html1 and "width:5%" in html1
+
+    fake._states["search"] = {"status": "running", "phase": "evidence",
+                              "message": "追踪证据链...", "progress": 0.85}
+    at2 = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html2 = "\n".join(m.value for m in at2.markdown)
+    assert "追踪证据链..." in html2 and "width:85%" in html2
+
+
+def test_task_indicator_renders_briefing_task_too(monkeypatch):
+    fake = _FakeTaskRunner(briefing={"status": "running", "phase": "save",
+                                     "message": "保存简报...", "progress": 0.8})
+    at = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html = "\n".join(m.value for m in at.markdown)
+    assert "保存简报..." in html
+    assert "width:80%" in html
+
+
+# ===== 侧边栏任务进度与主区进度同步（2027-01-01 用户报「侧边栏进度条不同步」） =====
+
+import inspect
+
+from streamlit.testing.v1 import AppTest
+
+
+class _FakeTaskRunner:
+    """最小 TaskRunner 替身：只为侧边栏指示器提供快照。"""
+
+    def __init__(self, search=None, briefing=None):
+        self._states = {
+            "search": search or {"status": "idle"},
+            "briefing": briefing or {"status": "idle"},
+        }
+
+    def get_snapshot(self, task_id):
+        return self._states.get(task_id, {"status": "idle"})
+
+
+def _run_in_sidebar(monkeypatch, fake, stmt="sb._render_task_status_indicator_mount()"):
+    monkeypatch.setattr("intelnexus.core.task_runner.get_task_runner", lambda: fake)
+    script = f"""
+import streamlit as st
+import intelnexus.ui.sidebar as sb
+with st.sidebar:
+    {stmt}
+"""
+    at = AppTest.from_string(script, default_timeout=60).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def test_task_indicator_live_is_1s_polling_fragment():
+    """运行期指示器必须是 1s 轮询 fragment，与主区进度 fragment 同频。"""
+    src = inspect.getsource(sidebar._render_task_status_indicator_live)
+    assert "@st.fragment(run_every=timedelta(seconds=1))" in src
+    assert "_render_task_status_indicator()" in src
+
+
+def test_task_indicator_mount_skips_polling_when_idle(monkeypatch):
+    """空闲时不挂载轮询 fragment（否则每个会话每秒白跑一次 fragment rerun）。"""
+    called = []
+    monkeypatch.setattr(sidebar, "_render_task_status_indicator_live",
+                        lambda: called.append(1))
+    at = _run_in_sidebar(monkeypatch, _FakeTaskRunner())
+    assert called == []
+    assert at.markdown == [] or all("width:" not in m.value for m in at.markdown)
+
+
+def test_task_indicator_mount_spawns_polling_when_running(monkeypatch):
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "evidence",
+                                   "message": "追踪证据链...", "progress": 0.85})
+    called = []
+    monkeypatch.setattr(sidebar, "_render_task_status_indicator_live",
+                        lambda: called.append(1))
+    _run_in_sidebar(monkeypatch, fake)
+    assert called == [1]
+
+
+def test_task_indicator_renders_current_snapshot_progress(monkeypatch):
+    """每次渲染读的是快照当前值：任务推进到 85% 时侧边栏必须显示 85%。"""
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "evidence",
+                                   "message": "追踪证据链...", "progress": 0.85})
+    at = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html = "\n".join(m.value for m in at.markdown)
+    assert "追踪证据链..." in html
+    assert "width:85%" in html
+
+
+def test_task_indicator_follows_progress_advance(monkeypatch):
+    """同一任务进度推进后再次渲染得到新阶段与新百分比（模拟下一次轮询）。"""
+    fake = _FakeTaskRunner(search={"status": "running", "phase": "refining",
+                                   "message": "优化查询...", "progress": 0.05})
+    at1 = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html1 = "\n".join(m.value for m in at1.markdown)
+    assert "优化查询..." in html1 and "width:5%" in html1
+
+    fake._states["search"] = {"status": "running", "phase": "evidence",
+                              "message": "追踪证据链...", "progress": 0.85}
+    at2 = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html2 = "\n".join(m.value for m in at2.markdown)
+    assert "追踪证据链..." in html2 and "width:85%" in html2
+
+
+def test_task_indicator_renders_briefing_task_too(monkeypatch):
+    fake = _FakeTaskRunner(briefing={"status": "running", "phase": "save",
+                                     "message": "保存简报...", "progress": 0.8})
+    at = _run_in_sidebar(monkeypatch, fake, "sb._render_task_status_indicator()")
+    html = "\n".join(m.value for m in at.markdown)
+    assert "保存简报..." in html
+    assert "width:80%" in html

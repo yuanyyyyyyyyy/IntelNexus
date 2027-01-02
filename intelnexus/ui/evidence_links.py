@@ -10,10 +10,12 @@
 2. ``build_claim_entry_html``：面板条目 HTML，带 ``id="ev-claim-<i>"`` 锚点
    与 ``[n]`` 编号芯片（与报告角标同编号，双向可对）。
 
-联动机制全部交给浏览器原生能力：点击锚点 → fragment 导航滚动到目标条目，
-并自动展开包裹它的 ``<details>``（Streamlit expander）；高亮由全局主题表
-``core/ui/styles.py`` 中的 ``.ev-claim:target`` 动画触发。实测
-``st.html`` 的脚本在沙箱内执行、拿不到主文档，故不走 JS 路线。
+联动机制：点击锚点的默认 fragment 导航会被全局脚本（``core/ui/styles.py``
+的 ``_EVIDENCE_ANCHOR_FIX_JS``，经 ``st.html(unsafe_allow_javascript=True)``
+注入主文档）接管——先点 ``<summary>`` 让 React 自己展开证据面板，再滚动到
+目标条目并设页内 hash；高亮由 ``.ev-claim:target`` 动画触发。原因是浏览器
+原生展开 ``<details>`` 不在 React 展开状态里，内容可见却无法命中点击
+（「查看原文」点了没反应，2027-01-01 修复）。脚本不可用时退回原生锚点跳转。
 """
 import re
 

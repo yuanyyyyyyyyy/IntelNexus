@@ -2,6 +2,7 @@ import streamlit as st
 import base64
 import json
 import os
+from datetime import timedelta
 from intelnexus.core.logger import get_logger
 from intelnexus.ui.i18n import get_text, localize_llm_test_error
 from intelnexus.ui.icons import icon
@@ -977,24 +978,11 @@ def _render_task_status_indicator():
     搜索或简报任务运行期间显示可见的进度信息，
     让用户知道后台有任务在运行（即使他们已切换到其他 Tab）。
     无任务时不渲染任何内容。
+
+    注意：本函数只读当前快照、负责单次渲染；运行期的每秒刷新由
+    ``_render_task_status_indicator_live`` 的 fragment 轮询驱动。
     """
-    try:
-        from intelnexus.core.task_runner import get_task_runner
-        runner = get_task_runner()
-    except ImportError:
-        return
-
-    search_state = runner.get_snapshot("search")
-    briefing_state = runner.get_snapshot("briefing")
-
-    tasks = []
-    if search_state["status"] == "running":
-        tasks.append(("search", search_state))
-    if briefing_state["status"] == "running":
-        tasks.append(("briefing", briefing_state))
-
-    if not tasks:
-        return
+    tasks = _collect_running_tasks()
 
     for task_id, state in tasks:
         phase = state.get("phase", "")
@@ -1013,6 +1001,46 @@ def _render_task_status_indicator():
         )
 
 
+def _collect_running_tasks():
+    """读取 TaskRunner 快照，返回当前 running 的 (task_id, state) 列表。"""
+    try:
+        from intelnexus.core.task_runner import get_task_runner
+        runner = get_task_runner()
+    except ImportError:
+        return []
+
+    search_state = runner.get_snapshot("search")
+    briefing_state = runner.get_snapshot("briefing")
+
+    tasks = []
+    if search_state["status"] == "running":
+        tasks.append(("search", search_state))
+    if briefing_state["status"] == "running":
+        tasks.append(("briefing", briefing_state))
+    return tasks
+
+
+@st.fragment(run_every=timedelta(seconds=1))
+def _render_task_status_indicator_live():
+    """运行期每秒重绘侧边栏进度（与主区进度 fragment 同源同频）。
+
+    仅在任务 running 时由 ``_render_task_status_indicator_mount`` 挂载；
+    任务结束由主区/简报进度 fragment 的整页 rerun 卸载本 fragment。
+    """
+    _render_task_status_indicator()
+
+
+def _render_task_status_indicator_mount():
+    """决定是否挂载轮询 fragment。
+
+    空闲时不挂载——避免空闲会话每秒空转一次 fragment rerun；
+    任务一启动，search_pipeline 会整页 rerun 重新进入这里，届时挂载。
+    """
+    if not _collect_running_tasks():
+        return
+    _render_task_status_indicator_live()
+
+
 def render_sidebar():
     """
     Sidebar: cold-gray workbench style.
@@ -1026,8 +1054,8 @@ def render_sidebar():
         # Brand
         st.markdown(f'<div class="sidebar-title">{get_text("title")}</div>', unsafe_allow_html=True)
 
-        # 后台任务状态指示器（搜索/简报运行期间显示进度）
-        _render_task_status_indicator()
+        # 后台任务状态指示器（搜索/简报运行期间显示进度；运行期每秒刷新）
+        _render_task_status_indicator_mount()
 
         # Core: Search Mode
         search_mode = _render_search_mode()

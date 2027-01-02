@@ -287,6 +287,7 @@ _BRIEFING_ZH = {
     "no_model_error": "未配置可用模型：请在左侧栏启动 Ollama 或添加自定义模型后再搜索。",
     "search_failed": "搜索失败",
     "cancel_task": "停止搜索",
+    "search_elapsed": "已用时",
     "task_cancelled": "搜索已取消，可随时重新发起。",
     "settings_tabs_label": "简报设置分区",
     # 第二阶段：反馈机制
@@ -410,6 +411,7 @@ _BRIEFING_ZH = {
     "level_mid": "中",
     "level_low": "低",
     "results_conflict_title": "跨源信息冲突",
+    "results_conflict_none": "未检测到跨源冲突（跨源正文 {total} 对，同事件比对 {compared} 对）",
     "label_type": "类型",
     "label_severity": "严重度",
     "label_involved_sources": "涉及来源",
@@ -1222,6 +1224,7 @@ _BRIEFING_EN = {
     "no_model_error": "No model configured: start Ollama or add a custom model in the sidebar, then search again.",
     "search_failed": "Search failed",
     "cancel_task": "Stop search",
+    "search_elapsed": "Elapsed",
     "task_cancelled": "Search cancelled — start a new one anytime.",
     "settings_tabs_label": "Briefing settings section",
     # Phase 2: Feedback mechanism
@@ -1370,6 +1373,7 @@ _BRIEFING_EN = {
     "level_mid": "Mid",
     "level_low": "Low",
     "results_conflict_title": "Cross-Source Conflicts",
+    "results_conflict_none": "No cross-source conflicts detected ({total} cross-source pairs, {compared} compared as same event)",
     "label_type": "Type",
     "label_severity": "Severity",
     "label_involved_sources": "Involved sources",

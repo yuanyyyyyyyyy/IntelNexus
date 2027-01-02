@@ -216,7 +216,16 @@ def render_results_detail(view=None, key_prefix: str = "", page_key: str = "resu
                 st.markdown('</div>', unsafe_allow_html=True)
                 st.markdown("---")
 
-    filtered = _get("filtered", []) or []
+    # 展示主列表从全量 results 派生（剔除 weak_related）：results 是本次检索
+    # 全部结果（相关性降序、弱相关沉底）。不能直接用 filtered——它是分析管线
+    # 的 20 条截断池（抓取/可信度/证据链只消费前 20 条），拿它当展示列表会让
+    # 「43 条结果」的页面只显示 20 条、分页永远 1/1（2027-01-01 用户报）。
+    # 旧快照 / 测试夹具可能只提供 filtered（无 results）→ 退回原口径。
+    _raw_results = _get("results", []) or []
+    if _raw_results:
+        filtered = [r for r in _raw_results if not r.get("weak_related", False)]
+    else:
+        filtered = _get("filtered", []) or []
     if len(filtered) == 0:
         st.markdown("---")
         # R15（2026-10-21）：主列表 0 条但弱相关有结果时，直接展开弱相关区——
@@ -233,11 +242,16 @@ def render_results_detail(view=None, key_prefix: str = "", page_key: str = "resu
 
     if page_key not in st.session_state:
         st.session_state[page_key] = 1
+    if st.session_state[page_key] < 1:
+        st.session_state[page_key] = 1
 
     all_results = filtered
     total_results = len(all_results)
 
     total_pages = (total_results + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+    # 游标越界钳回第 1 页（上一轮结果页数更多时残留的页码；主列表真的会分页后必须兜底）
+    if total_pages and st.session_state[page_key] > total_pages:
+        st.session_state[page_key] = 1
 
     col1, col2 = st.columns([3, 1])
     with col1:

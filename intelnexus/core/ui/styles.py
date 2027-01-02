@@ -350,7 +350,9 @@ def render_hermes_theme_css():
         /* 原生 fragment 滚动的落点留白，避免条目贴住容器顶端 */
         scroll-margin-top: 48px;
     }
-    .ev-claim:target { animation: ev-claim-flash 1.6s ease-out; }
+    /* 原生 fragment 导航用 :target；脚本接管跳转（replaceState 不刷新
+       :target）时由 _EVIDENCE_ANCHOR_FIX_JS 加 .ev-flash 触发同款高亮 */
+    .ev-claim:target, .ev-claim.ev-flash { animation: ev-claim-flash 1.6s ease-out; }
     @keyframes ev-claim-flash {
         0%   { background: rgba(0, 85, 255, 0.18); }
         100% { background: transparent; }
@@ -1724,6 +1726,52 @@ def render_hermes_theme_css():
 </script>
 """, unsafe_allow_html=True)
     st.html(_MULTISELECT_TOGGLE_FIX_JS, unsafe_allow_javascript=True)
+    st.html(_EVIDENCE_ANCHOR_FIX_JS, unsafe_allow_javascript=True)
+
+
+# 证据角标（报告正文 <sup>[n]</sup> → 证据链面板条目）跳转修复脚本。
+# 原生 fragment 导航（href="#ev-claim-N"）会由浏览器直接展开 Streamlit 的
+# <details> 展开器，但该展开不在 React 的展开状态里：条目肉眼可见，却无法
+# 命中点击——点「查看原文」什么反应也没有（2027-01-01 用户实测）。
+# 这里在捕获阶段接管角标点击：先模拟点击 <summary> 让 React 自己展开证据
+# 面板，待渲染完成再滚动到目标条目并设页内 hash 触发 :target 高亮。
+_EVIDENCE_ANCHOR_FIX_JS = """<script>
+(function () {
+  var doc = document;
+  if (window.__evAnchorFix) { return; }
+  window.__evAnchorFix = true;
+  function jump(id, attempt) {
+    var t = doc.getElementById(id);
+    if (!t) {
+      if (attempt < 25) { setTimeout(function () { jump(id, attempt + 1); }, 150); }
+      return;
+    }
+    var d = t.closest ? t.closest('details') : null;
+    if (d && !d.open) {
+      var s = d.querySelector('summary');
+      if (s) { s.click(); }
+    }
+    setTimeout(function () {
+      var el = doc.getElementById(id) || t;
+      if (el.scrollIntoView) { el.scrollIntoView({behavior: 'smooth', block: 'center'}); }
+      try { history.replaceState(null, '', '#' + id); } catch (e) {}
+      el.classList.remove('ev-flash');
+      void el.offsetWidth;
+      el.classList.add('ev-flash');
+      setTimeout(function () { el.classList.remove('ev-flash'); }, 1700);
+    }, 120);
+  }
+  doc.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a.ev-ref-link') : null;
+    if (!a) { return; }
+    var href = a.getAttribute('href') || '';
+    if (href.indexOf('#ev-claim-') !== 0) { return; }
+    e.preventDefault();
+    jump(href.slice(1), 0);
+  }, true);
+})();
+</script>
+"""
 
 
 # 多选框（st.multiselect）右侧箭头修复脚本。

@@ -1,3 +1,13 @@
+"""
+结果可视化面板：可信度 / 冲突 / 知识图谱 / 证据链 / 行动项清单
+=====================
+- 可信度：平均分、低可信数、高可信数、整体一致性 + 雷达图 + 逐条来源可信度表格
+- 冲突：冲突列表，按严重度排序，展开可见涉及来源
+- 知识图谱：iframe 展示 KG HTML + 关键实体列表
+- 证据链：覆盖率指标 + 逐条 claim 展示，带角标锚点联动（点击角标跳转到对应来源）
+- 行动项清单：按优先级/截止时间排序，带图标标记
+"""
+
 import os
 import html
 from pathlib import Path
@@ -122,6 +132,9 @@ def render_results_panels(view=None):
             st.markdown(md)
 
     conflicts = _get("conflicts", [])
+    conflict_stats = _get("conflict_stats")
+    if not isinstance(conflict_stats, dict):
+        conflict_stats = {}
     if conflicts:
         st.markdown("---")
         st.markdown(f"## {icon('warning', 'lg', 'warning')} {get_text('results_conflict_title')}", unsafe_allow_html=True)
@@ -135,6 +148,14 @@ def render_results_panels(view=None):
                 for src in c.get("sources", []):
                     val = src.get('value', '')
                     st.markdown(f"- {_esc(src.get('name', '?'))}: _{_esc(val)}_")
+    elif conflict_stats.get("cross_source_pairs", 0) > 0:
+        # 无冲突也显式可见：交代检测覆盖面（跨源对/同事件比对对数），
+        # 避免板块静默消失被误读为功能失效；旧快照无此字段时保持原样不渲染
+        st.markdown("---")
+        st.markdown(f"## {icon('warning', 'lg', 'warning')} {get_text('results_conflict_title')}", unsafe_allow_html=True)
+        st.caption(get_text("results_conflict_none").format(
+            total=conflict_stats.get("cross_source_pairs", 0),
+            compared=conflict_stats.get("compared_pairs", 0)))
 
     kg_path = _get("kg_html_path", "")
     if kg_path and os.path.exists(kg_path):

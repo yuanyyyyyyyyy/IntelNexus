@@ -178,3 +178,28 @@ class TestClaimEntryHtml:
         html_out = build_claim_entry_html(claim, 0)
         assert "<strong>样本不足</strong>" in html_out
         assert "**" not in html_out
+
+
+class TestEvidenceAnchorClickFix:
+    """角标跳转修复脚本必须存在并覆盖关键动作（2027-01-01 用户实测修复）。
+
+    原生 fragment 导航展开的 Streamlit expander 不在 React 展开状态里，
+    内容可见却无法命中点击（点「查看原文」无反应）。脚本需拦截角标点击、
+    用 summary 点击让 React 展开、再滚动并加高亮类。
+    """
+
+    def test_injected_script_intercepts_badge_click(self):
+        from intelnexus.core.ui.styles import _EVIDENCE_ANCHOR_FIX_JS
+        js = _EVIDENCE_ANCHOR_FIX_JS
+        assert "a.ev-ref-link" in js
+        assert "#ev-claim-" in js
+        assert "preventDefault()" in js
+        assert "closest('details')" in js and "summary" in js
+        assert "scrollIntoView" in js
+        assert "ev-flash" in js  # replaceState 不刷新 :target，靠类触发高亮
+
+    def test_click_fix_injected_next_to_global_scripts(self):
+        import inspect
+        from intelnexus.core.ui import styles
+        src = inspect.getsource(styles.render_hermes_theme_css)
+        assert "_EVIDENCE_ANCHOR_FIX_JS" in src

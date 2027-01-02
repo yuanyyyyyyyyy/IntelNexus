@@ -302,8 +302,17 @@ def run_search_computation(
     # resolved_map 收集抓取时解析出的真实地址：scrape_multiple 已按真实地址换键，
     # 这里再据此同步 results 的 url，保证两侧键一致（错位会让可信度评估落空）
     resolved_map = {}
+
+    # 抓取阶段进度在 30%→44% 区间按「完成页数/总页数」连续推进：
+    # 旧实现整段只报一次 30%，抓取慢时进度条能一动不动好几分钟，看起来像卡死。
+    def _scrape_progress(done, total):
+        frac = (done / total) if total else 1.0
+        progress_callback("scraping", f"抓取网页内容 ({done}/{total})...",
+                          0.30 + 0.14 * frac)
+
     scraped = scrape_multiple(result["filtered"], max_workers=threads,
-                              resolved_map=resolved_map)
+                              resolved_map=resolved_map,
+                              on_progress=_scrape_progress)
     result["scraped"] = scraped
 
     # ---- 5.5 重定向 URL 回填（baidu/link 等包装在抓取时才解析出真实地址）----
@@ -365,7 +374,10 @@ def run_search_computation(
             consistency_data = analyzer.analyze(_results, scraped_data, emb_by_url=_emb_by_url)
 
             detector = ConflictDetector()
-            _conflicts = detector.detect(_results, scraped_data)
+            # 传入与一致性分析同一批 embedding：冲突检测的「同事件」门控
+            # 用正文语义相似度（替代中文失效的标题分词），不重复编码
+            _conflicts = detector.detect(_results, scraped_data,
+                                         emb_by_url=_emb_by_url)
 
             scores_list = []
             for r in _results[:30]:
@@ -412,6 +424,7 @@ def run_search_computation(
             return {
                 "results": _results,
                 "conflicts": _conflicts,
+                "conflict_stats": dict(detector.last_stats or {}),
                 "credibility_data": _credibility_data,
                 "credibility_context": credibility_context,
                 "conflicts_context": conflicts_context,
@@ -421,6 +434,7 @@ def run_search_computation(
             return {
                 "results": base_results,
                 "conflicts": [],
+                "conflict_stats": {},
                 "credibility_data": None,
                 "credibility_context": "",
                 "conflicts_context": "",
@@ -478,6 +492,7 @@ def run_search_computation(
 
     result["results"] = _cred_out["results"]
     result["conflicts"] = _cred_out["conflicts"]
+    result["conflict_stats"] = _cred_out.get("conflict_stats") or {}
     result["credibility_data"] = _cred_out["credibility_data"]
     result["kg_entities"] = _kg_out["kg_entities"]
     result["kg_relations"] = _kg_out["kg_relations"]
@@ -487,6 +502,22 @@ def run_search_computation(
     credibility_context = _cred_out["credibility_context"]
     conflicts_context = _cred_out["conflicts_context"]
     kg_context = _kg_out["kg_context"]
+
+    # ---- 7.5 舆情分布（逐条分类 + 程序化聚合）----
+    # LLM 只做逐条分类，候选集/剔除/计数/百分比/样本阈值全部由 analysis.stance
+    # 计算；失败或样本不足时不给比例（storing None / insufficient）。
+    progress_callback("stance", "逐条评价分类...", 0.62)
+    try:
+        from intelnexus.analysis.stance import analyze_stance
+        result["stance_data"] = analyze_stance(
+            query,
+            result.get("results", []),
+            scraped=result.get("scraped") or {},
+            llm=llm,
+        )
+    except Exception as e:
+        logger.warning(f"舆情分布统计失败，按不可用降级: {e}")
+        result["stance_data"] = None
 
     # 缓存中间产物（查询级缓存）
     try:
@@ -500,6 +531,7 @@ def run_search_computation(
             "scraped": result["scraped"],
             "credibility_data": result.get("credibility_data"),
             "conflicts": result.get("conflicts", []),
+            "conflict_stats": result.get("conflict_stats", {}),
             "kg_entities": result.get("kg_entities", []),
             "kg_relations": result.get("kg_relations", []),
             "kg_html_path": result.get("kg_html_path", ""),
@@ -508,6 +540,7 @@ def run_search_computation(
             "conflicts_context": conflicts_context,
             "kb_context": kb_context,
             "kb_hits": kb_hits,
+            "stance_data": result.get("stance_data"),
             "streamed_summary": "",
             "evidence_data": None,
         })
@@ -652,6 +685,7 @@ def run_search_computation(
         # + 相关率折算）。此前快照用全量结果、报告用过滤后子集，两边数字
         # 对不上，「热度变化」也就无从对表。
         from intelnexus.export.report_builder import compute_snapshot_heat
+        from intelnexus.analysis.stance import summarize_stance_snapshot
         snapshot = {
             "identity_status": identity_status,
             "heat_level": compute_snapshot_heat(results_list,
@@ -661,6 +695,8 @@ def run_search_computation(
             "key_findings": [r.get("title", "") for r in results_list[:5] if r.get("title")],
             "source_count": len(result.get("source_counts", {})),
             "result_count": len(results_list),
+            # 仅当次舆情分布有效（n>=阈值、status=ok）时写入聚合，供跨轮对比
+            "stance": summarize_stance_snapshot(result.get("stance_data")),
         }
 
         # 先检测变化（在保存之前）
@@ -720,6 +756,7 @@ def run_search_computation(
             report_id=report_id,
             risk_level=result.get("risk_level"),
             risk_reason=result.get("risk_reason", ""),
+            stance_data=result.get("stance_data"),
         )
         result["streamed_summary"] = assembled
     except Exception as e:

@@ -251,3 +251,75 @@ def test_snapshot_cached_load_signature_and_copy(tmp_path, monkeypatch):
     assert sig2 != sig, "mtime 变化后签名必须不同"
     s3 = _load_snapshot_cached(entry["id"], sig2)
     assert s3["streamed_summary"] == "# 快照报告"
+
+
+# ---------------------------------------------------------------------------
+# 6. 主列表用全量 results 展示，不再被 filtered 的 20 条分析池截断
+#    （2027-01-01 用户报：统计卡 43 条结果，明细只显示「共 20 条」1/1 页）
+# ---------------------------------------------------------------------------
+
+def _analysis_pool_snapshot(n_main: int, n_weak: int, pool: int = 20) -> dict:
+    """模拟真实搜索快照：results 全量排序结果，filtered 只是分析管线的前 N 条池。"""
+    main = [
+        {"title": f"主结果{i:02d}", "url": f"https://a.example/m{i}",
+         "source": "NVD", "description": "主结果描述",
+         "relevance_score": 0.9 - i * 0.01, "weak_related": False}
+        for i in range(n_main)
+    ]
+    weak = [
+        {"title": f"弱相关条目{i:02d}", "url": f"https://a.example/w{i}",
+         "source": "NVD", "description": "弱相关描述",
+         "relevance_score": 0.1, "weak_related": True}
+        for i in range(n_weak)
+    ]
+    return {
+        "results": main + weak,
+        "filtered": main[:pool],
+        "source_counts": {"NVD": n_main + n_weak},
+    }
+
+
+def test_main_list_not_truncated_to_analysis_pool():
+    from intelnexus.ui.i18n import get_text
+
+    snap = _analysis_pool_snapshot(n_main=39, n_weak=4)
+    at = _run(_render_results_script, snap)
+    assert not at.exception, at.exception
+    values = [m.value for m in at.markdown]
+    expected_title = get_text("results_detail_title").format(count=39)
+    assert any(expected_title in v for v in values), f"应显示 {expected_title}，实际未出现"
+
+    body = "\n".join(values)
+    assert any("主结果19" in v for v in values)
+    assert not any("主结果20 " in v for v in values), "第 1 页不应渲染第 21 条主结果"
+    # 分页按钮应出现（39 条 → 2 页），不再 1/1
+    assert any(b.key == "hist_test_next_page" for b in at.button)
+    assert "主结果00" in body
+    # 弱相关 4 条仍按全量 results 折叠展示
+    assert any("弱相关条目00" in m.value for m in at.markdown)
+
+
+def test_main_list_page2_reaches_tail_results():
+    from intelnexus.ui.results_detail import ITEMS_PER_PAGE
+
+    snap = _analysis_pool_snapshot(n_main=ITEMS_PER_PAGE * 2 - 1, n_weak=3)
+    at = _run(_render_results_script, snap)
+    assert not at.exception, at.exception
+    nxt = [b for b in at.button if b.key == "hist_test_next_page"]
+    assert nxt, "超过一页应出现下一页按钮"
+    nxt[0].click().run()
+    assert not at.exception, at.exception
+    values = [m.value for m in at.markdown]
+    assert not any(f"主结果{i:02d}" in v for v in values for i in [0]), "第 2 页不应再渲染第 1 条"
+    tail = f"主结果{ITEMS_PER_PAGE * 2 - 2:02d}"
+    assert any(tail in v for v in values), f"第 2 页应含最后一条 {tail}"
+
+
+def test_filtered_only_fixture_still_renders():
+    """兼容旧口径：results 缺失/为空时退回 filtered 列表渲染。"""
+    at = _run(_render_results_script, {
+        "filtered": [{"title": "仅filtered主结果", "url": "https://a.example/f0",
+                      "source": "Web", "description": "d"}],
+    })
+    assert not at.exception, at.exception
+    assert any("仅filtered主结果" in m.value for m in at.markdown)

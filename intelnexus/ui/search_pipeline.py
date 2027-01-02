@@ -13,6 +13,7 @@
 
 import html
 import re
+import time
 import streamlit as st
 from datetime import datetime, timedelta
 
@@ -79,7 +80,7 @@ def _start_search_task(query: str, search_mode: str, model: str, threads: int):
         st.session_state.model_cache = model
         # 清除上一轮结果（避免显示旧数据）
         for k in ["refined", "results", "filtered", "scraped", "streamed_summary",
-                   "credibility_data", "conflicts", "kg_entities", "kg_relations",
+                   "credibility_data", "conflicts", "conflict_stats", "kg_entities", "kg_relations",
                    "kg_html_path", "kg_context", "evidence_data", "action_items",
                    "source_stats", "source_counts", "source_info",
                    "query_variants", "search_query", "kb_hits"]:
@@ -147,11 +148,25 @@ def _search_progress_fragment(status_slot_key: str = ""):
         phase_svg = icon(_ic, size="sm", color=_cc)
 
         st.progress(min(1.0, max(0.0, progress_pct)))
+        # 已用时：任务跑得久时让用户能区分「慢」和「卡死」
+        _elapsed_html = ""
+        try:
+            _started = float(state.get("started_at") or 0)
+            if _started > 0:
+                _secs = max(0, int(time.time() - _started))
+                _elapsed_html = (
+                    f'<span style="margin-left:10px;'
+                    f'color:var(--wb-text-secondary);">'
+                    f'{get_text("search_elapsed")} {_secs // 60:02d}:{_secs % 60:02d}</span>'
+                )
+        except Exception:
+            _elapsed_html = ""
         st.markdown(
             f'<div class="result-card">'
             f'<div class="section-header">{get_text("searching")}</div>'
             f'<div class="progress-phase-row">'
             f'{phase_svg} <strong>{message}</strong>'
+            f'{_elapsed_html}'
             f' <span style="margin-left:auto;color:var(--wb-text-secondary);">{int(progress_pct*100)}%</span>'
             f'</div></div>',
             unsafe_allow_html=True,
@@ -207,7 +222,7 @@ def _apply_search_results(result: dict):
         # （完成态 fragment 渲染的内容会随随后的整页 rerun 丢弃，故查询卡由
         # 主页面 render_full_results 持久渲染，见 ui.py）
         for key in ["query", "refined", "results", "filtered", "scraped", "streamed_summary",
-                     "credibility_data", "conflicts", "kg_entities", "kg_relations",
+                     "credibility_data", "conflicts", "conflict_stats", "kg_entities", "kg_relations",
                      "kg_html_path", "kg_context", "evidence_data", "action_items",
                      "source_stats", "report_timestamp", "credibility_radar_chart",
                      "tldr_card", "structured_summary", "query_variants", "search_query",
