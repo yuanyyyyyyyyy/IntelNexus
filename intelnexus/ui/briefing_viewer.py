@@ -928,6 +928,52 @@ def _adapter_of(rec):
         return None
 
 
+def _registry_source_names():
+    """注册表内的源名集合；注册表不可用时返回 None（调用方按「不写健康表」处理）。
+
+    registry 是按构造参数缓存的进程级单例，任何源增删改后由
+    ``_invalidate_source_caches()`` 失效，渲染期反复调用只有首次构造的开销。
+    """
+    try:
+        from intelnexus.core.search.registry import get_registry
+        from intelnexus.config.search_settings import get_news_api_key
+        return {s.name for s in get_registry(news_api_key=get_news_api_key()).all_sources()}
+    except Exception as e:
+        logger.warning(f"数据源管理：构造注册表失败，本次不写健康表: {e}")
+        return None
+
+
+def _record_probe_if_exercised(rec, result, registry_names) -> bool:
+    """把一次「测试」结论写入健康表——仅当它真的走了检索路径。
+
+    两道闸门缺一不可：
+    - 源名在注册表内：健康表是检索管线的熔断依据，不在管线里的源（简报源、
+      已停用的预置源）写进去只会制造僵尸条目；
+    - 结论带 ``exercised_search=True``：预置源的「测试」只是前置条件 / HTTP
+      可达性检查（web / news 甚至零网络直接成功），把它当成功写进健康表会把
+      down 源刷回 healthy 并清零失败链。预置源的真实连通性只认
+      「源健康检查 → 联网检测」。
+
+    返回是否实际写入；写盘异常只记日志，不影响测试结论展示。
+    """
+    name = str((rec or {}).get("name") or "")
+    if not registry_names or name not in registry_names:
+        return False
+    res = result or {}
+    if not res.get("exercised_search"):
+        return False
+    try:
+        from intelnexus.core.search.health import record_probe_result
+        success = bool(res.get("success"))
+        record_probe_result(
+            name, success, float(res.get("latency_ms") or 0),
+            error=None if success else res.get("message"))
+        return True
+    except Exception as e:
+        logger.warning(f"写入探测结论失败 [{name}]: {e}")
+        return False
+
+
 def _source_is_abnormal(rec, health_map: dict) -> bool:
     """源是否处于需关注状态：健康表降级/不可用/过期，或上次手动测试失败。"""
     name = str(rec.get("name") or "")
@@ -2010,6 +2056,8 @@ def render_data_sources_panel():
         _health_map = get_health_map(_hn) if _hn else {}
     except Exception:
         _health_map, _hv_dot_class, _hv_sample_count = {}, None, None
+    # 注册表内的源名：测试结论写健康表的闸门之一（见 _record_probe_if_exercised）
+    _registry_names = _registry_source_names()
 
     # ---- 顶部摘要 + 主操作按钮 ----
     _abnormal_n = sum(1 for r in records if _source_is_abnormal(r, _health_map))
@@ -2246,14 +2294,6 @@ def render_data_sources_panel():
     if _batch_clicked:
         st.session_state.bf_src_batch_running = True
     if st.session_state.get("bf_src_batch_running"):
-        _probe_names = set()
-        try:
-            from intelnexus.core.search.registry import get_registry
-            from intelnexus.config.search_settings import get_news_api_key
-            _probe_names = {s.name for s in get_registry(
-                news_api_key=get_news_api_key()).all_sources()}
-        except Exception:
-            pass
         _rows = []
         _batch_targets = [r for r, _ in _filtered_user] + list(_preset_filtered_all)
         if _only_abnormal:
@@ -2291,17 +2331,8 @@ def render_data_sources_panel():
                         "success": bool(_br.get("success")),
                         "latency_ms": _br.get("latency_ms", "—"),
                     })
-                    try:
-                        if _bs.get("name") in _probe_names:
-                            from intelnexus.core.search.health import record_probe_result
-                            record_probe_result(
-                                _bs["name"],
-                                bool(_br.get("success")),
-                                float(_br.get("latency_ms") or 0),
-                                error=None if _br.get("success") else _br.get("message"),
-                            )
-                    except Exception:
-                        pass
+                    # 只有走了检索路径的结论才写健康表（预置源探针不写，见闸门说明）
+                    _record_probe_if_exercised(_bs, _br, _registry_names)
                     try:
                         record_test_result(
                             _bs.get("id", ""), bool(_br.get("success")),
@@ -2444,16 +2475,9 @@ def render_data_sources_panel():
                             )
                         except Exception:
                             pass
-                        if PURPOSE_SEARCH in _ps:
+                        # 只有走了检索路径的结论才写健康表（预置源探针不写，见闸门说明）
+                        if _record_probe_if_exercised(source, _test_result, _registry_names):
                             try:
-                                from intelnexus.core.search.health import record_probe_result
-                                record_probe_result(
-                                    source.get("name", ""),
-                                    bool(_test_result.get("success")),
-                                    float(_test_result.get("latency_ms") or 0),
-                                    error=None if _test_result.get("success")
-                                    else _test_result.get("message"),
-                                )
                                 from intelnexus.ui.status_metrics import invalidate_status_metrics
                                 invalidate_status_metrics()
                             except Exception:

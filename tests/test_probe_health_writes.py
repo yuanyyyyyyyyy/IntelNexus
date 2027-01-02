@@ -1,0 +1,273 @@
+"""「测试」结论写健康表的闸门：``exercised_search``。
+
+背景（2027-01-02 审计）：数据源管理的行内「测试」/「批量测试」与健康面板的
+「联网检测」写同一张健康表，但前者的预置源探针只做前置条件 / HTTP 可达性检查
+（``web`` / ``news`` 零网络直接成功）。健康表是检索管线熔断的依据，弱结论当
+成功写入会把 down 源刷回 healthy 并清零失败链。
+
+钉住三件事，全部离线：
+1. 预置源探针 ``probe_source`` 恒 ``exercised_search=False``；
+2. 自建源 ``test_source`` 的标志与被动口径等价（成功≈真实检索取到结果 /
+   失败≈真实检索报错；被动只记观测的结果为 False）；
+3. 面板闸门 ``_record_probe_if_exercised``：注册表内 + 标志为真才写，缺一不写。
+"""
+
+import pytest
+import requests
+
+from intelnexus.config import sources as src
+from intelnexus.core.search import adapters as ad
+from intelnexus.core.search import health
+
+FEED = '<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>'
+LIST_HTML = ('<html><body><ul><li><a href="/x1">t1</a></li>'
+             '<li><a href="/x2">t2</a></li></ul></body></html>')
+ITEMS = [{"title": "t", "url": "https://e.com/1"}]
+
+
+class _Resp:
+    def __init__(self, status_code=200, text="", payload=None):
+        self.status_code = status_code
+        self.text = text
+        self._payload = payload
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+
+def _http(resp, calls=None):
+    """``http_get`` 桩：返回固定响应，可选记录请求过的 URL。"""
+    def _stub(url, **kwargs):
+        if calls is not None:
+            calls.append(url)
+        return resp
+    return _stub
+
+
+def _boom(url, **kwargs):
+    raise requests.Timeout("slow")
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch, tmp_path):
+    monkeypatch.setattr("intelnexus.core.search.get_http_proxies", lambda: None)
+    monkeypatch.setattr(health, "HEALTH_FILE", str(tmp_path / "source_health.json"))
+
+
+# ---------------------------------------------------------------------------
+# 1. 预置源探针：恒不写健康表
+# ---------------------------------------------------------------------------
+
+class TestPresetProbeNeverExercisesSearch:
+
+    @pytest.mark.parametrize("typ", ["web", "news"])
+    def test_composite_sources_succeed_without_network(self, typ, monkeypatch):
+        calls = []
+        monkeypatch.setattr("intelnexus.core.net.http_get", _http(_Resp(500), calls))
+        r = ad.probe_source({"type": typ, "name": typ})
+        assert r["success"] is True and r["latency_ms"] == 0
+        assert r["exercised_search"] is False
+        assert calls == []
+
+    @pytest.mark.parametrize("typ,ok", [("darkweb", True), ("darkweb", False),
+                                        ("xiaohongshu", False)])
+    def test_readiness_checks_do_not_exercise_search(self, typ, ok, monkeypatch):
+        # is_available 是 search_app.darkweb 里真实存在的名字；此前探针误导入裸名
+        # darkweb_available，ImportError 被吞，暗网「测试」恒报不可用
+        monkeypatch.setattr("intelnexus.search_app.darkweb.is_available", lambda: ok)
+        monkeypatch.setattr("intelnexus.config.search_settings.get_site_search_config",
+                            lambda: {})
+        r = ad.probe_source({"type": typ, "name": typ})
+        assert r["success"] is ok
+        assert r["exercised_search"] is False
+
+    @pytest.mark.parametrize("record", [
+        {"type": "secrss"},
+        {"type": "nvd"},
+        {"type": "otx", "config": {"api_key": "k"}},
+    ])
+    def test_http_reachability_does_not_exercise_search(self, record, monkeypatch):
+        monkeypatch.setattr("intelnexus.core.net.http_get", _http(_Resp(200)))
+        r = ad.probe_source(record)
+        assert r["success"] is True
+        assert r["exercised_search"] is False
+
+    def test_unsupported_probe(self):
+        r = ad.probe_source({"type": "no-such-adapter"})
+        assert r["success"] is False and r["exercised_search"] is False
+
+    def test_custom_adapter_probe_defaults_to_false(self, monkeypatch):
+        """适配器自定义 probe 未显式声明时按 False（fail-closed）。"""
+        class _Adapter:
+            probe = staticmethod(lambda rec, timeout=8: {"success": True, "latency_ms": 1,
+                                                         "message": "自定义探针"})
+        monkeypatch.setattr(ad, "adapter_spec", lambda typ: _Adapter())
+        r = ad.probe_source({"type": "whatever"})
+        assert r["success"] is True and r["exercised_search"] is False
+
+
+# ---------------------------------------------------------------------------
+# 2. 自建源 test_source：标志与被动口径等价
+# ---------------------------------------------------------------------------
+
+class TestUserSourceFlagMatchesPassiveSemantics:
+
+    def _run(self, monkeypatch, resp, fetch_type, **kw):
+        monkeypatch.setattr(src, "http_get", _http(resp))
+        return src.test_source("https://example.com/x", fetch_type, **kw)
+
+    def test_rss_feed_ok(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, FEED), "rss")
+        assert r["success"] is True and r["exercised_search"] is True
+
+    def test_rss_200_but_not_feed_only_records_observation(self, monkeypatch):
+        # 真实抓取对同一响应只得到空列表且无 last_error：被动不记失败
+        r = self._run(monkeypatch, _Resp(200, "<html>ok</html>"), "rss")
+        assert r["success"] is False and r["exercised_search"] is False
+
+    def test_rss_http_error_only_records_observation(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(503), "rss")
+        assert r["success"] is False and r["exercised_search"] is False
+
+    def test_rss_timeout_only_records_observation(self, monkeypatch):
+        monkeypatch.setattr(src, "http_get", _boom)
+        r = src.test_source("https://example.com/x", "rss")
+        assert r["success"] is False and r["exercised_search"] is False
+
+    def test_web_engine_is_reachability_only(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, "<html>ok</html>"), "web_engine")
+        assert r["success"] is True and r["exercised_search"] is False
+
+    @pytest.mark.parametrize("payload,success,exercised", [
+        ({"items": ITEMS}, True, True),      # 取到结果 ≈ 真实检索成功
+        ({"items": []}, True, False),        # 路径正确但 0 条：被动只记观测
+        ({"data": []}, False, True),         # 路径不匹配：真实抓取置 last_error
+    ])
+    def test_json_api_200(self, monkeypatch, payload, success, exercised):
+        r = self._run(monkeypatch, _Resp(200, payload=payload), "json_api",
+                      json_cfg={"json_items": "items"})
+        assert r["success"] is success and r["exercised_search"] is exercised
+
+    def test_json_api_invalid_json(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, text="nope"), "json_api",
+                      json_cfg={"json_items": "items"})
+        assert r["success"] is False and r["exercised_search"] is True
+
+    @pytest.mark.parametrize("fetch_type,kwargs", [
+        ("json_api", {"json_cfg": {"json_items": "items"}}),
+        ("css_list", {"css_cfg": {"css_item": "li"}}),
+    ])
+    def test_json_and_css_http_errors_are_passive_failures(self, monkeypatch, fetch_type, kwargs):
+        r = self._run(monkeypatch, _Resp(503), fetch_type, **kwargs)
+        assert r["success"] is False and r["exercised_search"] is True
+
+    def test_json_timeout_is_passive_failure(self, monkeypatch):
+        monkeypatch.setattr(src, "http_get", _boom)
+        r = src.test_source("https://example.com/x", "json_api", json_cfg={"json_items": "items"})
+        assert r["success"] is False and r["exercised_search"] is True
+
+    def test_css_missing_selector_is_passive_failure(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, "<html></html>"), "css_list", css_cfg={})
+        assert r["success"] is False and r["exercised_search"] is True
+
+    def test_css_selector_hit(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, LIST_HTML), "css_list",
+                      css_cfg={"css_item": "li", "css_title": "a", "css_link": "a"})
+        assert r["success"] is True and r["exercised_search"] is True
+
+    def test_css_selector_miss_only_records_observation(self, monkeypatch):
+        r = self._run(monkeypatch, _Resp(200, LIST_HTML), "css_list",
+                      css_cfg={"css_item": "article"})
+        assert r["success"] is False and r["exercised_search"] is False
+
+    @pytest.mark.parametrize("res,success,exercised", [
+        ({"ok": True, "configured": True, "provider": "bocha", "latency_ms": 88}, True, True),
+        ({"ok": False, "configured": True, "kind": "auth", "message": "bad key",
+          "latency_ms": 30}, False, True),
+        ({"ok": False, "configured": False, "kind": "unconfigured", "latency_ms": 0},
+         False, False),   # 没发起查询：未配置不是检索路径的观测
+    ])
+    def test_site_scoped(self, monkeypatch, res, success, exercised):
+        monkeypatch.setattr("intelnexus.config.search_settings.get_site_search_config", lambda: {})
+        monkeypatch.setattr("intelnexus.core.search.sitesearch.probe_site_search",
+                            lambda cfg, domain=None: res)
+        r = src.test_source("https://example.com/x", "site_scoped")
+        assert r["success"] is success and r["exercised_search"] is exercised
+
+    @pytest.mark.parametrize("url", ["ftp://example.com/x", "http://127.0.0.1/x"])
+    def test_rejected_before_any_request(self, monkeypatch, url):
+        calls = []
+        monkeypatch.setattr(src, "http_get", _http(_Resp(200), calls))
+        r = src.test_source(url, "json_api", json_cfg={"json_items": "items"})
+        assert r["success"] is False and r["exercised_search"] is False
+        assert calls == []
+
+    def test_record_normalizes_flag_for_preset(self):
+        r = src.test_source_record({"origin": "preset", "type": "web", "name": "Web"})
+        assert r["exercised_search"] is False
+
+    def test_record_fallback_when_probe_raises(self, monkeypatch):
+        def _raise(rec, timeout=8):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(ad, "probe_source", _raise)
+        r = src.test_source_record({"origin": "preset", "type": "web"})
+        assert r["success"] is False and r["exercised_search"] is False
+
+
+# ---------------------------------------------------------------------------
+# 3. 面板闸门：注册表内 + exercised_search 才写
+# ---------------------------------------------------------------------------
+
+class TestPanelGate:
+
+    def _seed_down(self, name="Web"):
+        health.save_health(health.SourceHealth(
+            source_name=name, status="down", consecutive_failures=6, fail_count=12))
+
+    def test_preset_probe_success_cannot_clear_down_breaker(self):
+        """审计 P1：零网络的「成功」曾把熔断中的源刷回 healthy。"""
+        from intelnexus.ui import briefing_viewer as bv
+        self._seed_down("Web")
+        result = ad.probe_source({"type": "web", "name": "Web"})
+        assert result["success"] is True
+        assert bv._record_probe_if_exercised({"name": "Web"}, result, {"Web"}) is False
+        after = health.get_health("Web")
+        assert after.status == "down" and after.consecutive_failures == 6
+
+    def test_exercised_result_in_registry_writes(self):
+        from intelnexus.ui import briefing_viewer as bv
+        self._seed_down("Web")
+        ok = {"success": True, "latency_ms": 120.0, "exercised_search": True}
+        assert bv._record_probe_if_exercised({"name": "Web"}, ok, {"Web"}) is True
+        after = health.get_health("Web")
+        assert after.status == "healthy" and after.consecutive_failures == 0
+
+    def test_exercised_failure_in_registry_writes(self):
+        from intelnexus.ui import briefing_viewer as bv
+        bad = {"success": False, "latency_ms": 30.0, "message": "HTTP 503",
+               "exercised_search": True}
+        assert bv._record_probe_if_exercised({"name": "Alpha"}, bad, {"Alpha"}) is True
+        assert health.get_health("Alpha").status == "degraded"
+
+    def test_source_outside_registry_never_writes(self):
+        """简报源 / 已停用预置源：即便走了检索路径也不写，避免制造僵尸条目。"""
+        from intelnexus.ui import briefing_viewer as bv
+        bad = {"success": False, "latency_ms": 5, "message": "x", "exercised_search": True}
+        assert bv._record_probe_if_exercised({"name": "Ghost"}, bad, {"Web"}) is False
+        ghost = health.get_health("Ghost")
+        assert ghost.success_count == 0 and ghost.fail_count == 0
+
+    def test_registry_unavailable_writes_nothing(self):
+        from intelnexus.ui import briefing_viewer as bv
+        ok = {"success": True, "latency_ms": 1.0, "exercised_search": True}
+        assert bv._record_probe_if_exercised({"name": "Web"}, ok, None) is False
+
+    def test_write_failure_does_not_raise(self, monkeypatch):
+        from intelnexus.ui import briefing_viewer as bv
+        def _raise(*args, **kwargs):
+            raise OSError("disk full")
+        monkeypatch.setattr(health, "record_probe_result", _raise)
+        ok = {"success": True, "latency_ms": 1.0, "exercised_search": True}
+        assert bv._record_probe_if_exercised({"name": "Web"}, ok, {"Web"}) is False

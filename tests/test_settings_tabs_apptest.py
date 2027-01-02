@@ -751,20 +751,24 @@ class TestSourcesTab:
         assert seen == [(RSS_URL, "rss")]
         assert _alert(at, kind, result["message"])
 
-    def test_batch_test_records_rows_and_health_for_whitelisted_names(
+    def test_batch_test_writes_health_only_for_exercised_registry_sources(
             self, env, monkeypatch):
+        # 注册表只含 Alpha 与预置 Web；Beta 不在注册表内
         monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
-                            lambda **kwargs: _StubRegistry(_StubSource("Alpha")))
+                            lambda **kwargs: _StubRegistry(_StubSource("Alpha"),
+                                                           _StubSource("Web")))
         preset_ids = {r["id"] for r in src_store.list_source_records()
                       if r.get("origin") == "preset"}
         assert preset_ids, "预置源应已播种"
 
         def _stub(rec, timeout=8):
             if rec.get("origin") == "preset":
-                return _ok(rec.get("name"), 20, "内置源可用")
+                # 预置源探针只做前置条件检查：自述没走检索路径
+                return {**_ok(rec.get("name"), 20, "内置源可用"), "exercised_search": False}
             if rec.get("url") == RSS_URL:
-                return _ok(RSS_URL, 150)
-            return _fail(rec.get("url"), message="连接失败，请检查 URL 或代理配置")
+                return {**_ok(RSS_URL, 150), "exercised_search": True}
+            return {**_fail(rec.get("url"), message="连接失败，请检查 URL 或代理配置"),
+                    "exercised_search": True}
 
         monkeypatch.setattr(src_store, "test_source_record", _stub)
         env.seed_sources(_source("Alpha", RSS_URL), _source("Beta", "https://beta.example.com/rss"))
@@ -780,9 +784,13 @@ class TestSourcesTab:
         text = _text(at)
         assert "Alpha — " + T("source_ok") in text
         assert "Beta — " + T("source_fail") in text
-        # 只有注册表白名单内的源名写入健康表：Alpha 记一次成功，Beta 完全不落盘
+        # 只有「注册表内 + 走了检索路径」的结论才写健康表：Alpha 记一次成功；
+        # 预置 Web 虽在注册表内且测试成功，但没走检索路径，不落盘；
+        # Beta 走了检索路径但不在注册表内，也不落盘
         alpha = health.get_health("Alpha")
         assert alpha.success_count == 1 and alpha.fail_count == 0 and alpha.status == "healthy"
+        web = health.get_health("Web")
+        assert web.success_count == 0 and web.fail_count == 0
         beta = health.get_health("Beta")
         assert beta.success_count == 0 and beta.fail_count == 0
 
@@ -1110,6 +1118,22 @@ class TestSourcesTab:
         rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_secrss")
         assert rec["last_test"]["success"] is True
         assert rec["last_test"]["latency_ms"] == 42
+        # 预置源探针没走检索路径：last_test 照记，健康表不写
+        assert health.get_health("SecRSS").success_count == 0
+
+    def test_preset_test_success_cannot_clear_down_breaker(self, env, monkeypatch):
+        """审计 P1：预置源探针的「成功」不得把熔断中的源刷回 healthy。"""
+        monkeypatch.setattr("intelnexus.core.search.adapters.probe_source",
+                            lambda rec, timeout=8: _ok("Web", 0, "复合来源，无需单独测试"))
+        env.seed_health(health.SourceHealth(
+            source_name="Web", status="down", consecutive_failures=6, fail_count=12))
+        at = _open("sources")
+        _click(at, "bf_test_preset_web")
+        assert not at.exception, _exceptions(at)
+        rec = next(r for r in src_store.list_source_records() if r["id"] == "preset_web")
+        assert rec["last_test"]["success"] is True          # 上次测试照常落盘
+        web = health.get_health("Web")
+        assert web.status == "down" and web.consecutive_failures == 6   # 熔断状态原样
 
     def test_preset_row_edit_renames_and_shows_note(self, env):
         at = _open("sources")
@@ -2271,8 +2295,12 @@ class TestCrossTab:
     def test_batch_test_result_shows_up_in_health_tab(self, env, active_health_names, monkeypatch):
         monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
                             lambda **kwargs: _StubRegistry(_StubSource("Alpha")))
+        # 桩：声明本次测试走了真实抓取路径（真实 test_source 只在结论与被动口径
+        # 等价时置 exercised_search）
         monkeypatch.setattr(src_store, "test_source", lambda url, fetch_type="web_engine",
-                            timeout=10: _fail(url, message="连接失败，请检查 URL 或代理配置"))
+                            timeout=10: {
+                                **_fail(url, message="连接失败，请检查 URL 或代理配置"),
+                                "exercised_search": True})
         env.seed_sources(_source("Alpha", RSS_URL))
         at = _open("sources")
         _click(at, "bf_src_batch_test")

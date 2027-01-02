@@ -958,7 +958,16 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
         css_cfg: css_list 源的字段映射（css_item 等），用于验证选择器能命中条目
 
     Returns:
-        dict: {"success": bool, "latency_ms": int, "message": str}
+        dict: {"success": bool, "latency_ms": int, "message": str,
+            "exercised_search": bool}
+
+    ``exercised_search``——本次结论能否作为检索路径的健康观测写入健康表
+    （数据源管理的「测试」据此决定是否调用 ``record_probe_result``）。
+    取值原则是**与被动口径等价**：True 表示「成功 ≈ 真实检索取到结果 / 失败 ≈
+    真实检索报错」，被动路径会分别记成功 / 失败；False 表示本次没走到检索路径，
+    或真实抓取对同一情况只返回空列表且无 last_error（被动只记观测、不记成败），
+    测试结论不得改写熔断状态。因此只查状态码的 web_engine、URL 非法、RSS
+    「200 但不是 feed」、JSON/CSS「路径正确但 0 条」等均为 False。
     """
     import time
     import requests
@@ -967,13 +976,15 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
     # URL 格式校验
     parsed = urlparse(source_url)
     if parsed.scheme not in ("http", "https"):
-        return {"success": False, "latency_ms": 0, "message": "URL 必须以 http:// 或 https:// 开头"}
+        return {"success": False, "latency_ms": 0, "exercised_search": False,
+                "message": "URL 必须以 http:// 或 https:// 开头"}
 
     # 禁止内网地址
     hostname = parsed.hostname or ""
     blocked_prefixes = ("127.", "10.", "192.168.", "169.254.", "0.")
     if hostname in ("localhost", "0.0.0.0") or any(hostname.startswith(p) for p in blocked_prefixes):
-        return {"success": False, "latency_ms": 0, "message": "禁止访问内网地址"}
+        return {"success": False, "latency_ms": 0, "exercised_search": False,
+                "message": "禁止访问内网地址"}
 
     if fetch_type == SITE_SCOPED_FETCH_TYPE:
         # 域名源的真实可用性取决于站内检索后端（不是站点首页能否打开）
@@ -982,17 +993,18 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
             from intelnexus.core.search.sitesearch import probe_site_search, provider_label
             res = probe_site_search(get_site_search_config(), domain=hostname)
         except Exception as e:
-            return {"success": False, "latency_ms": 0,
+            return {"success": False, "latency_ms": 0, "exercised_search": False,
                     "message": f"站内检索自检失败: {type(e).__name__}"}
         latency = int(round(float(res.get("latency_ms") or 0)))
         if res.get("ok"):
             prov = provider_label(str(res.get("provider") or ""))
-            return {"success": True, "latency_ms": latency,
+            return {"success": True, "latency_ms": latency, "exercised_search": True,
                     "message": f"站内检索可用（{prov}，{latency}ms）"}
         if not res.get("configured"):
-            return {"success": False, "latency_ms": 0,
+            # 没发起查询：未配置不是检索路径的观测
+            return {"success": False, "latency_ms": 0, "exercised_search": False,
                     "message": "未配置站内检索服务（在侧边栏「搜索服务设置」填写 Key）"}
-        return {"success": False, "latency_ms": latency,
+        return {"success": False, "latency_ms": latency, "exercised_search": True,
                 "message": f"站内检索不可用: {res.get('message') or res.get('kind') or '未知错误'}"}
 
     # 与采集器同款代理策略（未配置代理时为 None，行为同直连）
@@ -1030,6 +1042,10 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
         from urllib.parse import quote
         probe_url = probe_url.replace(_QUERY_PLACEHOLDER, quote("test"))
 
+    # 共用收尾（非 200 / 换 UA 重试仍被拒 / 超时 / 连接失败）是否等价于被动口径的
+    # 失败：json_api / css_list 的真实抓取在同类情况下会置 last_error（被动记失败）；
+    # rss / web_engine 只返回空列表且无 last_error（被动只记观测，不记失败）。
+    exercised_on_fail = fetch_type in (JSON_API_FETCH_TYPE, CSS_LIST_FETCH_TYPE)
     last_msg = "测试失败"
     for headers in header_sets:
         try:
@@ -1044,10 +1060,13 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
                     msg = f"RSS 源可用 ({elapsed}ms)"
                     if proxy_note:
                         msg += f"；{proxy_note}，本次直连"
-                    return {"success": True, "latency_ms": elapsed, "message": msg}
+                    return {"success": True, "latency_ms": elapsed, "message": msg,
+                            "exercised_search": True}
                 if resp.status_code == 200:
-                    # 内容确定不是 feed，换 UA 也无意义，直接返回
+                    # 内容确定不是 feed，换 UA 也无意义，直接返回。
+                    # 真实抓取对同一响应只得到空列表且无 last_error（被动只记观测）
                     return {"success": False, "latency_ms": elapsed,
+                            "exercised_search": False,
                             "message": "响应 200 但内容不是 RSS/Atom 格式"}
             elif fetch_type == JSON_API_FETCH_TYPE:
                 if resp.status_code == 200:
@@ -1055,25 +1074,32 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
                     try:
                         payload = resp.json()
                     except Exception:
+                        # 真实抓取对同一响应置 last_error（被动记失败）
                         return {"success": False, "latency_ms": elapsed,
+                                "exercised_search": True,
                                 "message": "响应 200 但内容不是有效 JSON"}
                     cfg = json_cfg if isinstance(json_cfg, dict) else {}
                     items = extract_json_items(payload, cfg.get("json_items", ""))
                     if items is None:
                         _ip = str(cfg.get("json_items") or "").strip()
                         return {"success": False, "latency_ms": elapsed,
+                                "exercised_search": True,
                                 "message": (f"JSON 结果数组路径未匹配到数组: {_ip}"
                                             if _ip else "响应 JSON 不是数组，请填写结果数组路径")}
                     msg = f"JSON 接口可用（{len(items)} 条，{elapsed}ms）"
                     if proxy_note:
                         msg += f"；{proxy_note}，本次直连"
-                    return {"success": True, "latency_ms": elapsed, "message": msg}
+                    # 路径正确但 0 条：真实检索同样得到空结果且无错误（被动只记观测）
+                    return {"success": True, "latency_ms": elapsed, "message": msg,
+                            "exercised_search": bool(items)}
             elif fetch_type == CSS_LIST_FETCH_TYPE:
                 if resp.status_code == 200:
                     cfg = css_cfg if isinstance(css_cfg, dict) else {}
                     item_sel = str(cfg.get("css_item") or "").strip()
                     if not item_sel:
+                        # 真实抓取对同一配置置 last_error（被动记失败）
                         return {"success": False, "latency_ms": elapsed,
+                                "exercised_search": True,
                                 "message": "未填写列表项选择器"}
                     got = extract_css_items(
                         getattr(resp, "text", "") or "", probe_url,
@@ -1084,18 +1110,23 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
                         date=str(cfg.get("css_date") or ""),
                         max_items=5)
                     if not got:
+                        # 选择器未命中：真实抓取得到空列表且无 last_error（被动只记观测）
                         return {"success": False, "latency_ms": elapsed,
+                                "exercised_search": False,
                                 "message": f"CSS 选择器未命中任何条目: {item_sel}"}
                     msg = f"网页列表可用（{len(got)} 条，{elapsed}ms）"
                     if proxy_note:
                         msg += f"；{proxy_note}，本次直连"
-                    return {"success": True, "latency_ms": elapsed, "message": msg}
+                    return {"success": True, "latency_ms": elapsed, "message": msg,
+                            "exercised_search": True}
             else:
                 if resp.status_code == 200:
                     msg = f"网页可达 ({elapsed}ms)"
                     if proxy_note:
                         msg += f"；{proxy_note}，本次直连"
-                    return {"success": True, "latency_ms": elapsed, "message": msg}
+                    # 只查了状态码、没解析结果：不代表检索能取到条目
+                    return {"success": True, "latency_ms": elapsed, "message": msg,
+                            "exercised_search": False}
             if resp.status_code in (401, 403):
                 last_msg = f"HTTP {resp.status_code}（站点拒绝访问），尝试浏览器 UA 重试…"
             else:
@@ -1109,18 +1140,23 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
 
     if proxy_note:
         last_msg = f"{proxy_note}；{last_msg}"
-    return {"success": False, "latency_ms": 0, "message": last_msg}
+    return {"success": False, "latency_ms": 0, "message": last_msg,
+            "exercised_search": exercised_on_fail}
 
 
 def test_source_record(record: Dict, timeout: int = 8) -> Dict:
-    """统一的数据源测试入口：预置源走适配器探针，自建源沿用 test_source。"""
+    """统一的数据源测试入口：预置源走适配器探针，自建源沿用 test_source。
+
+    返回值恒带 ``exercised_search``（语义见 ``test_source`` / ``probe_source``）；
+    探针自身异常时的兜底结论没有走过检索路径，按 False。
+    """
     rec = record or {}
     if rec.get("origin") == "preset":
         try:
             from intelnexus.core.search.adapters import probe_source
             return probe_source(rec, timeout=timeout)
         except Exception as e:
-            return {"success": False, "latency_ms": 0,
+            return {"success": False, "latency_ms": 0, "exercised_search": False,
                     "message": f"内置源测试失败: {type(e).__name__}"}
     ft = source_fetch_type(rec)
     url = str(rec.get("url") or "")

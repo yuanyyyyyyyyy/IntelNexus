@@ -441,7 +441,23 @@ def _http_probe(url: str, timeout: int = 8, headers: Dict = None) -> Dict:
 
 
 def probe_source(record: Dict, timeout: int = 8) -> Dict:
-    """对一条预置源记录做轻量可用性测试（返回 test_source 同款结构）。"""
+    """对一条预置源记录做轻量可用性测试（返回 test_source 同款结构）。
+
+    返回值恒带 ``exercised_search``：本函数的各个分支只做**前置条件 / HTTP
+    可达性**检查，不执行检索（``web`` / ``news`` 更是零网络直接返回成功），
+    因此恒为 False——适配器自定义 ``probe`` 未显式声明时同样按 False 处理。
+    调用方据此只写 ``last_test``，不经 ``record_probe_result`` 写健康表：
+    健康表是检索管线熔断（``registry.get_sources_by_mode``）的依据，一次没测
+    任何东西的「成功」会把 down 源刷回 healthy 并清零失败链。预置源的真实
+    连通性由「源健康检查 → 联网检测」（``core.search.probe``）给出。
+    """
+    result = _probe_preset_source(record, timeout)
+    result["exercised_search"] = bool(result.get("exercised_search", False))
+    return result
+
+
+def _probe_preset_source(record: Dict, timeout: int = 8) -> Dict:
+    """``probe_source`` 的判定主体（各分支自返回，``exercised_search`` 由外层补齐）。"""
     typ = str((record or {}).get("type") or "")
     adapter = adapter_spec(typ)
     if adapter is not None and callable(getattr(adapter, "probe", None)):
@@ -451,7 +467,9 @@ def probe_source(record: Dict, timeout: int = 8) -> Dict:
                 "message": "复合来源：随实际检索自动验证并写入健康统计，无需单独测试"}
     if typ == "darkweb":
         try:
-            from intelnexus.search_app.darkweb import darkweb_available
+            # 与 probe.py / darkweb_source.py 同款别名：此前误写裸名 darkweb_available
+            # （模块里不存在），ImportError 被下方 except 吞掉，测试恒报「不可用」
+            from intelnexus.search_app.darkweb import is_available as darkweb_available
             ok = bool(darkweb_available())
         except Exception:
             ok = False
