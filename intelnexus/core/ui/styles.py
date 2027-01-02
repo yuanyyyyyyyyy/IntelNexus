@@ -2195,6 +2195,114 @@ def render_workbench_css():
         text-decoration: none !important;
     }
 
+    /* ===== 数据源面板（2026-01-02 审计后小切口：页头三段式 · 两行式行 · 发丝分隔）=====
+       只收紧行距与页头，不引入新控件类型；整页白卡 / 分段控件 / 药丸 / ⋯ 菜单一概不加。
+       这段注释会随 <style> 进入页面文本：别在这里写任何界面文案（测试按文案找元素） */
+    /* 标题卡在标题行里收紧：与右侧两颗按钮等高中对齐（.bf-panel 默认 20px 内边距 + 20px 下留白） */
+    [class*="st-key-bf_src_title"] .bf-panel {
+        padding: 9px 18px !important;
+        margin: 0 !important;
+    }
+    [class*="st-key-bf_src_title"] .bf-panel > .bf-label {
+        margin-bottom: 0 !important;
+    }
+    /* 「导入 OPML」次按钮：与主按钮同高同内边距（框架默认 44px 高、左右 24px，
+       在 1440 宽下被截成「导入 OP…」） */
+    [data-testid="stMain"] div[class*="st-key-bf_src_opml"] button {
+        height: 34px !important;
+        min-height: 34px !important;
+        padding: 0 14px !important;
+        font-size: 13px !important;
+        font-weight: 500 !important;
+        white-space: nowrap !important;
+    }
+    /* 列表容器：行与行 0 间距，只隔 1px 发丝线（不再每行插一条 49px 的 <hr>） */
+    [class*="st-key-bf_src_list"] {
+        gap: 0 !important;
+    }
+    /* 中和框架对 markdown 容器的补偿性负 margin（同侧边栏 5b-2）：第二行是裸 HTML，
+       内部没有 <p> 的 1rem 下边距可抵消，-1rem 会把盒子缩到 5px——第二行文字溢出
+       行容器、发丝线从文字中间穿过、贴到下一行的名称上（实测名称→第二行 15px，
+       第二行→下一行名称只有 4px） */
+    [class*="st-key-bf_src_list"] [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+    [class*="st-key-bf_src_list"] [data-testid="stMarkdownContainer"] p {
+        margin-top: 0 !important;
+        margin-bottom: 0 !important;
+    }
+    /* 行内：名称与第二行贴近（2px）；行与行靠行容器的上下内边距 + 发丝线隔开 */
+    [class*="st-key-bf_row_"] [data-testid="stVerticalBlock"] {
+        gap: 2px !important;
+    }
+    [class*="st-key-bf_row_"] {
+        padding: 8px 4px 10px !important;
+        border-radius: 0 !important;
+        border-bottom: 1px solid #E3E3E0;
+    }
+    .bf-sec-head {
+        font-size: 0.95rem;
+        font-weight: 650;
+        color: var(--text-primary);
+        margin: 14px 0 8px;
+    }
+    [class*="st-key-bf_src_list"] > [data-testid="stMarkdownContainer"]:first-child .bf-sec-head {
+        margin-top: 4px;
+    }
+    .bf-sec-note {
+        font-size: 0.78rem;
+        font-weight: 400;
+        color: var(--text-tertiary);
+        margin-left: 8px;
+    }
+    /* 行内标签：来源 · 用途，灰字无边框（原先是两枚等权的代码块徽章） */
+    .bf-src-tags {
+        font-size: 0.8rem;
+        font-weight: 400;
+        color: var(--text-tertiary);
+        margin-left: 8px;
+    }
+    /* 第二行：类型 / 状态 / 上次测试，单行省略、悬停展开 */
+    .bf-src-line2 {
+        font-size: 0.875rem !important;
+        line-height: 1.5 !important;
+        color: var(--text-secondary) !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+        margin: 0 !important;
+    }
+    .bf-src-line2:hover {
+        white-space: normal !important;
+        overflow: visible !important;
+    }
+    .bf-src-line2 a {
+        color: inherit !important;
+        text-decoration: none !important;
+    }
+    /* 第二行里的健康状态：正常绿 / 降级琥珀 / 不可用红 / 待复核灰 */
+    .bf-src-st-healthy { color: #067647; }
+    .bf-src-st-degraded { color: #B54708; }
+    .bf-src-st-down { color: #B42318; }
+    .bf-src-st-stale { color: var(--text-tertiary); }
+    /* 「恢复 N 个已删除的内置源」：弱化文字链，只在真有缺失时出现 */
+    [data-testid="stMain"] div[class*="st-key-bf_src_restore_presets"] button {
+        background: transparent !important;
+        border: none !important;
+        box-shadow: none !important;
+        color: var(--wb-accent) !important;
+        font-size: 0.8rem !important;
+        font-weight: 500 !important;
+        height: 26px !important;
+        min-height: 0 !important;
+        padding: 0 4px !important;
+        white-space: nowrap !important;
+    }
+    [data-testid="stMain"] div[class*="st-key-bf_src_restore_presets"] button:hover {
+        background: transparent !important;
+        text-decoration: underline;
+    }
+
     /* 工作台作用域内所有按钮 — 白底深色文字（primary 规则在后面自然覆盖） */
     [data-testid="stMain"]:has(.bf-workbench-scope) .element-container:has(.app-main-scope) ~ .element-container div[data-testid="stButton"] > button {
         background: #FFFFFF !important;

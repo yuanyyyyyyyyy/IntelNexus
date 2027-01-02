@@ -862,7 +862,7 @@ def _provider_ready(kind: str) -> bool:
 
 
 def _last_test_text(source_model: dict) -> str:
-    """列表行的「上次测试」文案（手动测试落盘的 last_test 字段）。"""
+    """批量测试结果面板的「上次测试」文案（手动测试落盘的 last_test 字段）。"""
     last = source_model.get("last_test")
     if not isinstance(last, dict) or not last.get("ts"):
         return get_text("source_never_tested")
@@ -876,6 +876,28 @@ def _last_test_text(source_model: dict) -> str:
     if reason:
         text += f" · {reason[:60]}"
     return text
+
+
+def _last_test_brief(source_model: dict) -> tuple:
+    """列表行第二行的「上次测试」短形 → ``(结论, 月日时间)``，结论词按成败着色。
+
+    与 ``_last_test_text`` 的区别：那个给批量测试结果面板用，带完整标签和年份；
+    列表行的主列只有 ~400px，这里省掉标签与年份。时间单独返回，由调用方排在
+    网址后面（列宽不够时先截时间，域名留得住）。
+    """
+    last = source_model.get("last_test")
+    if not isinstance(last, dict) or not last.get("ts"):
+        return html.escape(get_text("source_never_tested")), ""
+    ts = html.escape(str(last.get("ts", ""))[5:16].replace("T", " "))
+    if last.get("success"):
+        return (f'<span class="bf-src-st-healthy">'
+                f'{html.escape(get_text("source_ok"))}</span>'
+                f' · {int(last.get("latency_ms") or 0)}ms'), ts
+    reason = str(last.get("message") or "").strip()
+    out = f'<span class="bf-src-st-down">{html.escape(get_text("source_fail"))}</span>'
+    if reason:
+        out += " · " + html.escape(reason[:60])
+    return out, ts
 
 
 # ============================================================================
@@ -2026,14 +2048,37 @@ def _show_edit_dialog(source, categories, lang):
 
 
 def render_data_sources_panel():
-    """数据源管理面板：列表常驻 + 筛选/分页 + 添加/导入/编辑弹窗。"""
-    st.markdown(f'''
-    <div class="bf-panel bf-panel--source">
-        <div class="bf-label">
-            <span class="bf-label__tag">Sources</span>
-            <span class="bf-label__title">{get_text("data_source_management")}</span>
-        </div>
-    ''', unsafe_allow_html=True)
+    """数据源管理面板：列表常驻 + 筛选/分页 + 添加/导入/编辑弹窗。
+
+    页头三段式（2027-01-02 审计后小切口，此前四段纵向堆叠、12 个同级控件）：
+    ① 标题行——卡片左、「导入 OPML / 添加数据源」右（主按钮比次按钮宽，原先
+       1.55 : 1.65 倒挂）；② 摘要行——统计左、「仅测试异常 / 批量测试」右（原先
+       批量测试独占一段，复选框漂在行中间）；③ 工具条。原先常驻正文的两行说明
+       文案移到「系统内置通道」分区头。底部「恢复默认数据源」不再常驻，只在真有
+    已删除的内置源时出现（见 ``_restore_link``）。
+    """
+    # 列宽按按钮实际需求预留：「导入 OPML」在 1440 宽下被截成「导入 OP…」（次按钮默认
+    # 左右内边距 24px），这里让出宽度并在 CSS 里把它收成与主按钮同高同内边距
+    _title_cols = st.columns([3.9, 1.6, 1.65], gap="small", vertical_alignment="center")
+    with _title_cols[0]:
+        with st.container(key="bf_src_title"):
+            st.markdown('''
+            <div class="bf-panel bf-panel--source">
+                <div class="bf-label">
+                    <span class="bf-label__tag">Sources</span>
+                    <span class="bf-label__title">''' + html.escape(get_text("data_source_management")) + '''</span>
+                </div>
+            </div>
+            ''', unsafe_allow_html=True)
+    with _title_cols[1]:
+        with st.container(key="bf_src_opml"):
+            st.button(get_text("import_opml_short"), key="bf_open_opml_dialog",
+                      use_container_width=True,
+                  on_click=_open_add_dialog_cb, args=("opml",))
+    with _title_cols[2]:
+        st.button(get_text("add_data_source"), key="bf_open_add_dialog",
+                  type="primary", use_container_width=True,
+                  on_click=_open_add_dialog_cb, args=("single",))
 
     try:
         from intelnexus.config.sources import (
@@ -2048,7 +2093,6 @@ def render_data_sources_panel():
 
     if not SOURCES_AVAILABLE:
         st.markdown(f"<p class='bf-hint bf-hint--warn'>{get_text('module_unavailable')}</p>", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
         return
 
     # 批量启停等外部改动存储后，行内 toggle 的控件状态已过期（会把值翻回去），
@@ -2067,19 +2111,21 @@ def render_data_sources_panel():
         from intelnexus.core.search.health import get_health_map
         from intelnexus.ui.health_view import (
             dot_class as _hv_dot_class, sample_count as _hv_sample_count,
+            format_rate as _hv_format_rate, status_of as _hv_status_of,
         )
         _hn = [str(r.get("name", "")) for r in records
                if PURPOSE_SEARCH in source_purposes(r)]
         _health_map = get_health_map(_hn) if _hn else {}
     except Exception:
         _health_map, _hv_dot_class, _hv_sample_count = {}, None, None
+        _hv_format_rate = _hv_status_of = None
     # 注册表内的源名：测试结论写健康表的闸门之一（见 _record_probe_if_exercised）
     _registry_names = _registry_source_names()
 
-    # ---- 顶部摘要 + 主操作按钮 ----
+    # ---- 摘要行：统计（左）+ 批量测试 / 仅测试异常（右，原先独占一段）----
     _abnormal_n = sum(1 for r in records
                       if _source_is_abnormal(r, _health_map, _registry_names))
-    _sum_cols = st.columns([3.7, 1.55, 1.65], gap="small")
+    _sum_cols = st.columns([3.4, 2.4, 1.2], gap="small", vertical_alignment="center")
     with _sum_cols[0]:
         if records:
             st.caption(get_text("source_summary").format(
@@ -2088,26 +2134,23 @@ def render_data_sources_panel():
         else:
             st.caption(get_text("no_sources"))
     with _sum_cols[1]:
-        st.button(get_text("add_data_source"), key="bf_open_add_dialog",
-                  type="primary", use_container_width=True,
-                  on_click=_open_add_dialog_cb, args=("single",))
+        _only_abnormal = st.checkbox(
+            get_text("source_test_only_abnormal"), value=False,
+            key="bf_src_test_only_abnormal")
     with _sum_cols[2]:
-        st.button(get_text("import_opml_short"), key="bf_open_opml_dialog",
-                  use_container_width=True,
-                  on_click=_open_add_dialog_cb, args=("opml",))
+        _batch_clicked = st.button(get_text("batch_test"), key="bf_src_batch_test",
+                                   use_container_width=True)
 
     if not records:
         st.markdown(
             f"<p class='bf-hint'>{get_text('no_sources')} —— {get_text('welcome_step_sources_desc')}</p>",
             unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
         if st.session_state.get("bf_show_add_dialog"):
             _show_add_dialog()
         return
 
-    # ---- 工具栏：搜索 + 来源 / 用途 / 状态筛选 + 排序 ----
-    if _preset_records:
-        st.caption(get_text("builtin_sources_hint"))
+    # ---- 工具条：搜索 + 来源 / 用途 / 状态筛选 + 排序 ----
+    # 「系统随版本内置…」两行说明不再常驻这里，收进下方「系统内置通道」分区头
     # 列宽按最宽文案预留（4 字下拉/按钮不被截断）：搜索框让一点，四个下拉等宽
     _tcols = st.columns([1.85, 1.25, 1.25, 1.25, 1.25], gap="small")
     _src_search = _tcols[0].text_input(
@@ -2303,12 +2346,8 @@ def render_data_sources_panel():
     _start_i = (_page - 1) * _SRC_PAGE_SIZE
     _page_rows = _display_rows[_start_i:_start_i + _SRC_PAGE_SIZE]
 
-    # 批量测试（当前筛选出的全部行；折叠的预置也测试，与旧行为一致）
-    _batch_btn_col, _batch_opt_col = st.columns([1.2, 2.2])
-    _batch_clicked = _batch_btn_col.button(get_text("batch_test"), key="bf_src_batch_test")
-    _only_abnormal = _batch_opt_col.checkbox(
-        get_text("source_test_only_abnormal"), value=False,
-        key="bf_src_test_only_abnormal")
+    # 批量测试：按钮与「仅测试异常」在摘要行；测的是当前筛选出的全部行
+    # （折叠的预置也测，与旧行为一致）。进度条在本位渲染
     if _batch_clicked:
         st.session_state.bf_src_batch_running = True
     if st.session_state.get("bf_src_batch_running"):
@@ -2402,125 +2441,209 @@ def render_data_sources_panel():
                 return html.escape(_ad.label.resolve(_lang))
         return html.escape(nm)
 
-    # 两节共用同一套行渲染：自建源在前（我的数据源），预置源在后（系统内置通道）
-    _last_section = None
-    for _sec_key, source, _ps, _is_preset in _page_rows:
-        _sid = source.get("id", "")
-        if _sec_key != _last_section:
-            _last_section = _sec_key
-            if _sec_key == "user":
-                st.markdown(f"**{get_text('my_sources_section_title')}（{len(_filtered_user)}）**")
+    # 已删除的内置源数量：>0 才渲染恢复入口，不再常驻一个「恢复默认数据源」大按钮
+    _missing_presets = 0
+    try:
+        from intelnexus.config.sources import _preset_adapters, _preset_id
+        _missing_presets = len({_preset_id(a) for a in _preset_adapters()}
+                               - {str(r.get("id") or "") for r in records})
+    except Exception:
+        _missing_presets = 0
+    _restore_rendered = False
+
+    def _restore_link() -> None:
+        """「恢复 N 个已删除的内置源」文字链；同一 key 一次运行只渲染一次。
+
+        优先落在「系统内置通道」分区头；分区头没渲染到时（预置区折叠、本页没有
+        预置行）跟着底部的内置区开关走。被删的内置源按默认配置找回，已改过的不覆盖。
+        """
+        nonlocal _restore_rendered
+        if _missing_presets <= 0 or _restore_rendered:
+            return
+        if st.button(get_text("restore_deleted_presets_btn").format(n=_missing_presets),
+                     key="bf_src_restore_presets",
+                     help=get_text("restore_deleted_presets_help")):
+            _restored = restore_presets()
+            _invalidate_source_caches()
+            if _restored:
+                _flash_then_rerun(
+                    get_text("restore_default_sources_done").format(count=_restored))
             else:
-                st.markdown(f"**{get_text('builtin_section_title')}（{len(_preset_filtered_all)}）**")
-        if _is_preset:
-            _ad = _adapter_of(source)
-            _type_txt = _ad.label.resolve(_lang) if _ad else str(source.get("type") or "")
-            _cat_txt = _builtin_cat_label(str(source.get("category") or ""))
-            _sub = f"[{_type_txt}] {_cat_txt}"
+                _flash_then_rerun(get_text("restore_default_sources_none"))
+        _restore_rendered = True
+
+    def _row_line2(rec, is_preset: bool) -> str:
+        """两行式行的第二行（单行省略，悬停展开）。
+
+        主列只有 ~400px，重要的放前面、次要的放后面，截断只截末尾：实测把网址放在
+        上次测试前面时，12 行自建源的测试结论在常驻列宽下被整个截掉。
+
+        - 注册表内的源走检索管线，给**健康表**状态：已停用 · 前置条件警告 · 状态 ·
+          成功率 · 最近成功 / 连续失败次数 · 类别。预置源的「测试」只是配置校验
+          （探针不写健康表），15 行「未测试」没有任何信息量；已停用且不在管线里的
+          预置源没有健康统计，只给「已停用 · 类别」。
+        - 自建源：类型 · 关注点 · 上次测试结论 · 网址 · 时间。行首的测试按钮产出的
+          就是这条结论，点完立刻能在本行看到。
+        """
+        parts = []
+        if is_preset:
+            if not rec.get("enabled", True):
+                parts.append(html.escape(get_text("source_status_disabled")))
+            _ad = _adapter_of(rec)
             if (_ad is not None and getattr(_ad, "requires_provider", "")
                     and not _provider_ready(_ad.requires_provider)):
-                _sub += f" · ⚠ {get_text('builtin_row_needs_site_search')}"
-            _url_txt = ""
+                parts.append("⚠ " + html.escape(get_text("builtin_row_needs_site_search")))
+            _name = str(rec.get("name") or "")
+            if _registry_names is not None:
+                in_pipeline = _name in _registry_names
+            else:   # 注册表不可用：按用途推断（与 _source_is_abnormal 同口径）
+                in_pipeline = PURPOSE_SEARCH in (source_purposes(rec) or [])
+            _he = _health_map.get(_name)
+            observed = _he is not None and (
+                _hv_sample_count(_he) > 0 or getattr(_he, "last_attempt", None))
+            if in_pipeline and observed and _hv_status_of is not None:
+                _st = _hv_status_of(_he)
+                parts.append(f'<span class="bf-src-st-{_st}">'
+                             f'{html.escape(get_text("source_" + _st))}</span>')
+                if _hv_sample_count(_he) > 0:
+                    parts.append(html.escape(get_text("src_meta_rate").format(
+                        rate=_hv_format_rate(_he))))
+                _ls = getattr(_he, "last_success", None)
+                if _ls:
+                    parts.append(html.escape(get_text("src_meta_last_ok").format(
+                        ts=str(_ls)[5:16].replace("T", " "))))
+                else:
+                    parts.append(html.escape(get_text("src_meta_never_ok").format(
+                        n=getattr(_he, "consecutive_failures", 0) or 0)))
+            elif in_pipeline:
+                parts.append(html.escape(get_text("src_meta_no_obs")))
+            if _ad is not None:
+                parts.append(html.escape(
+                    _builtin_cat_label(str(rec.get("category") or ""))))
         else:
-            _ft_now = source.get("fetch_type") or source.get("type") or "web_engine"
+            _ft_now = rec.get("fetch_type") or rec.get("type") or "web_engine"
             _type_label = {
-                "rss": "RSS",
-                "onion": get_text("source_type_onion"),
-                "json_api": get_text("source_type_json_api"),
-                "css_list": get_text("source_type_css_list"),
-                "site_scoped": get_text("source_type_site_scoped"),
-            }.get(_ft_now, get_text("source_type_web"))
+                "rss": get_text("src_type_short_rss"),
+                "onion": get_text("src_type_short_onion"),
+                "json_api": get_text("src_type_short_json_api"),
+                "css_list": get_text("src_type_short_css_list"),
+                "site_scoped": get_text("src_type_short_site_scoped"),
+            }.get(_ft_now, get_text("src_type_short_web"))
             _cat_label = categories.get(
-                source.get("category", ""), source.get("category", "—"))
-            _sub = f"[{_type_label}] {_cat_label}"
-            _url_txt = f" · {str(source.get('url') or '')[:60]}..."
-        # D2 开放式列表（方案 B 内容结构 + 行间线分隔，2026-12-29 用户选定）：
-        # 去掉每源独立边框，行间用 bf-src-divider 一条细线隔开（方案 A 的骨架）
-        with st.container():
-            _h_sel, _h_main, _h_toggle = st.columns(
-                [0.32, 4.1, 0.5], gap="small", vertical_alignment="center")
-            with _h_sel:
-                st.checkbox(get_text("source_select_label"),
-                            key=f"bf_sel_{_sid}", label_visibility="collapsed")
-            with _h_main:
-                _dot = ""
-                if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
-                    _he = _health_map.get(source.get("name", ""))
-                    if _he is not None and (
-                            _hv_sample_count(_he) > 0
-                            or getattr(_he, "last_attempt", None)):
-                        _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
-                _origin_tag = (get_text("source_origin_preset") if _is_preset
-                               else get_text("source_origin_user"))
-                _badge = (get_text("purpose_badge_builtin_search") if _is_preset
-                          else _purpose_badge(_ps))
-                st.markdown(
-                    f'{_dot}**{_display_name(source)}**　`{_origin_tag}`　`{_badge}`',
-                    unsafe_allow_html=True,
-                )
-            with _h_toggle:
-                enabled = st.toggle(
-                    get_text("enabled_label"), value=source.get("enabled", True),
-                    key=f"bf_toggle_{_sid}", label_visibility="collapsed")
-                if enabled != source.get("enabled", True):
-                    toggle_source(_sid, enabled)
-                    _invalidate_source_caches()
-                    st.rerun()
-            # 卡身：来源类型/分类 · 链接（单行省略，hover 展开）
-            st.markdown(
-                f"<div class='bf-src-meta'>{html.escape(_sub + _url_txt)}</div>",
-                unsafe_allow_html=True)
-            # 卡脚：上次测试在左，操作按钮在右
-            _f_meta, _f_btns = st.columns(
-                [2.6, 2.1], gap="small", vertical_alignment="center")
-            with _f_meta:
-                st.markdown(
-                    f"<div class='bf-src-meta'>{html.escape(_last_test_text(source))}</div>",
-                    unsafe_allow_html=True)
+                rec.get("category", ""), rec.get("category", "—"))
+            parts.append(html.escape(f"[{_type_label}] {_cat_label}"))
+            _headline, _ts = _last_test_brief(rec)
+            parts.append(_headline)
+            # 网址去掉协议头（省 8 个字符，域名留得住）；时间排在最后，列宽不够先截它
+            _u = re.sub(r"^https?://", "", str(rec.get("url") or ""))
+            if _u:
+                parts.append(html.escape(_u[:72] + ("…" if len(_u) > 72 else "")))
+            if _ts:
+                parts.append(_ts)
+        return " · ".join(parts)
+
+    # 两节共用同一套行渲染：自建源在前（我的数据源），预置源在后（系统内置通道）。
+    # 列表容器 key 供 CSS 把行间距归零（行间只隔 1px 发丝线）
+    with st.container(key="bf_src_list"):
+        _last_section = None
+        for _sec_key, source, _ps, _is_preset in _page_rows:
+            _sid = source.get("id", "")
+            if _sec_key != _last_section:
+                _last_section = _sec_key
+                if _sec_key == "user":
+                    st.markdown(
+                        f"<div class='bf-sec-head'>{html.escape(get_text('my_sources_section_title'))}"
+                        f"（{len(_filtered_user)}）</div>", unsafe_allow_html=True)
+                else:
+                    # 「系统随版本内置…」说明从页头正文挪到这里，只留一句
+                    _sh = st.columns([5.2, 1.8], gap="small", vertical_alignment="center")
+                    with _sh[0]:
+                        st.markdown(
+                            f"<div class='bf-sec-head'>{html.escape(get_text('builtin_section_title'))}"
+                            f"（{len(_preset_filtered_all)}）<span class='bf-sec-note'>"
+                            f"· {html.escape(get_text('builtin_sources_section_note'))}</span></div>",
+                            unsafe_allow_html=True)
+                    with _sh[1]:
+                        _restore_link()
+            _dot = ""
+            if PURPOSE_SEARCH in _ps and _hv_dot_class is not None:
+                _he = _health_map.get(source.get("name", ""))
+                if _he is not None and (
+                        _hv_sample_count(_he) > 0
+                        or getattr(_he, "last_attempt", None)):
+                    _dot = f'<span class="status-dot {_hv_dot_class(_he)}"></span> '
+            _origin_tag = (get_text("source_origin_preset") if _is_preset
+                           else get_text("source_origin_user"))
+            _badge = (get_text("purpose_badge_builtin_search") if _is_preset
+                      else _purpose_badge(_ps))
             _test_result = None
-            with _f_btns:
-                # 按钮按内容宽度紧排：gap 用像素值（"small" 实际是 1rem=16px，
-                # 视觉上三颗按钮散开；6px 对齐设计稿的紧排密度）
-                with st.container(horizontal=True, gap=6, vertical_alignment="center"):
-                    if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
-                                 help=get_text("test_source_help")):
-                        _test_result = test_source_record(source, timeout=8)
-                        try:
-                            record_test_result(
-                                _sid, bool(_test_result.get("success")),
-                                float(_test_result.get("latency_ms") or 0),
-                                str(_test_result.get("message") or ""),
-                            )
-                        except Exception:
-                            pass
-                        # 只有走了检索路径的结论才写健康表（预置源探针不写，见闸门说明）
-                        if _record_probe_if_exercised(source, _test_result, _registry_names):
+            # 两行式（2026-01-02 审计后小切口）：第 1 行 名称+标签 ｜ 测试/编辑/删除 ｜ 开关，
+            # 第 2 行 单行元信息。行间只隔 1px 发丝线——原先每行末尾一条 49px 的
+            # st.divider，实测行距 129px 里 80px 是纯空白；按钮原先落在第三行约
+            # 55% 宽处、开关却在第一行最右，视线要折返。操作列实测只需 ~220px
+            # （三颗按钮 213px + 开关间隙），主列多让一档宽度给第二行
+            with st.container(key=f"bf_row_{_sid}"):
+                _h_sel, _h_main, _h_side = st.columns(
+                    [0.3, 3.6, 2.4], gap="small", vertical_alignment="center")
+                with _h_sel:
+                    st.checkbox(get_text("source_select_label"),
+                                key=f"bf_sel_{_sid}", label_visibility="collapsed")
+                with _h_main:
+                    st.markdown(
+                        f'{_dot}**{_display_name(source)}**'
+                        f'<span class="bf-src-tags">{html.escape(_origin_tag)} · '
+                        f'{html.escape(_badge)}</span>',
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(
+                        f"<div class='bf-src-line2'>{_row_line2(source, _is_preset)}</div>",
+                        unsafe_allow_html=True)
+                with _h_side:
+                    # 操作按钮紧排并靠右，与开关同排（gap 用像素值："small" 实际是
+                    # 1rem=16px，视觉上三颗按钮散开；6px 对齐设计稿的紧排密度）
+                    with st.container(horizontal=True, gap=6, vertical_alignment="center",
+                                      horizontal_alignment="right"):
+                        if st.button(get_text("test_source_btn"), key=f"bf_test_{_sid}",
+                                     help=get_text("test_source_help")):
+                            _test_result = test_source_record(source, timeout=8)
                             try:
-                                from intelnexus.ui.status_metrics import invalidate_status_metrics
-                                invalidate_status_metrics()
+                                record_test_result(
+                                    _sid, bool(_test_result.get("success")),
+                                    float(_test_result.get("latency_ms") or 0),
+                                    str(_test_result.get("message") or ""),
+                                )
                             except Exception:
                                 pass
-                    if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
-                                 help=get_text("edit_source_help"),
-                                 on_click=_open_edit_dialog_cb, args=(_sid,)):
-                        st.rerun()
-                    # 二次确认不放窄列里（「确认删除」会被挤成省略号），
-                    # 只登记待确认 id，确认条在列表下方整行宽度渲染
-                    if st.button(get_text("delete"), key=f"delbtn_src_{_sid}"):
-                        st.session_state[f"confirm_del_src_{_sid}"] = True
-                        st.rerun()
+                            # 只有走了检索路径的结论才写健康表（预置源探针不写，见闸门说明）
+                            if _record_probe_if_exercised(source, _test_result, _registry_names):
+                                try:
+                                    from intelnexus.ui.status_metrics import invalidate_status_metrics
+                                    invalidate_status_metrics()
+                                except Exception:
+                                    pass
+                        if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
+                                     help=get_text("edit_source_help"),
+                                     on_click=_open_edit_dialog_cb, args=(_sid,)):
+                            st.rerun()
+                        # 二次确认不放窄列里（「确认删除」会被挤成省略号），
+                        # 只登记待确认 id，确认条在列表下方整行宽度渲染
+                        if st.button(get_text("delete"), key=f"delbtn_src_{_sid}"):
+                            st.session_state[f"confirm_del_src_{_sid}"] = True
+                            st.rerun()
+                        enabled = st.toggle(
+                            get_text("enabled_label"), value=source.get("enabled", True),
+                            key=f"bf_toggle_{_sid}", label_visibility="collapsed")
+                        if enabled != source.get("enabled", True):
+                            toggle_source(_sid, enabled)
+                            _invalidate_source_caches()
+                            st.rerun()
 
-        if _test_result is not None:
-            _tmsg = str(_test_result.get("message") or "")
-            if _test_result.get("success"):
-                st.success(_tmsg)
-            else:
-                st.error(_tmsg)
-
-        # 行间分隔线（方案 A 骨架）：每行末尾一条，含最后一行——
-        # 兼作与下一节（系统内置通道 / 批量操作条）的视觉分隔。
-        # 用原生 st.divider（markdown 空 div 会被渲染器吞，且原生元素主题自适应）
-        st.divider()
+            if _test_result is not None:
+                _tmsg = str(_test_result.get("message") or "")
+                if _test_result.get("success"):
+                    st.success(_tmsg)
+                else:
+                    st.error(_tmsg)
 
     # 行内删除的二次确认条：整行宽度渲染，文案与按钮都不挤压
     _del_pending = [k for k in list(st.session_state.keys())
@@ -2551,16 +2674,22 @@ def render_data_sources_panel():
     if not _page_rows:
         st.info(get_text("source_no_match"))
 
-    # 预置区折叠门控：折叠时不渲染行，仅保留一个展开按钮
+    # 预置区折叠门控：折叠时不渲染行，仅保留一个展开按钮。
+    # 分区头没渲染到时（预置区折叠 / 本页无预置行），恢复入口跟着这行的内置区开关
     if _preset_records and not _hide_presets_by_purpose and _origin_filter != "user":
+        _fc = st.columns([2.4, 2.0, 2.6], gap="small", vertical_alignment="center")
         if _show_presets and _override is not None:
-            st.button(get_text("source_presets_expanded").format(
-                count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
-                on_click=_set_presets_visible_cb, args=(False,))
+            with _fc[0]:
+                st.button(get_text("source_presets_expanded").format(
+                    count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
+                    on_click=_set_presets_visible_cb, args=(False,))
         elif not _show_presets:
-            st.button(get_text("source_presets_collapsed").format(
-                count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
-                on_click=_set_presets_visible_cb, args=(True,))
+            with _fc[0]:
+                st.button(get_text("source_presets_collapsed").format(
+                    count=len(_preset_filtered_all)), key="bf_src_toggle_presets",
+                    on_click=_set_presets_visible_cb, args=(True,))
+        with _fc[1]:
+            _restore_link()
 
     # ---- 分页器（>20 条才出现）----
     if _total_rows > 0:
@@ -2578,19 +2707,6 @@ def render_data_sources_panel():
                           disabled=_page >= _pages, on_click=_page_step_cb, args=(1,))
         else:
             st.caption(get_text("source_page_only").format(total=_total_rows))
-
-    st.markdown("---")
-    if st.button(get_text("restore_default_sources_btn"),
-                 key="bf_src_restore_presets"):
-        _restored = restore_presets()
-        _invalidate_source_caches()
-        if _restored:
-            _flash_then_rerun(
-                get_text("restore_default_sources_done").format(count=_restored))
-        else:
-            _flash_then_rerun(get_text("restore_default_sources_none"))
-
-    st.markdown('</div>', unsafe_allow_html=True)
 
     # ---- 弹窗：添加数据源 / 编辑数据源 ----
     # 互斥：同一次脚本运行里只能开一个 dialog（Streamlit 会抛

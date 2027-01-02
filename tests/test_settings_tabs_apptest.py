@@ -366,6 +366,16 @@ def _metric(at, label):
     return next(m for m in at.metric if m.label == label).value
 
 
+def _src_rows(at):
+    """数据源列表的行 → [(第 1 行 名称+标签, 第 2 行 元信息)]，按渲染顺序。
+
+    两行式行的每一行是相邻的两个 st.markdown（第 2 行以 .bf-src-line2 包裹）。
+    """
+    vals = [e.value for e in at.markdown]
+    return [(v, vals[i + 1]) for i, v in enumerate(vals[:-1])
+            if 'class="bf-src-tags"' in v]
+
+
 def open_app():
     at = AppTest.from_file(str(REPO / "ui.py"), default_timeout=120)
     at.session_state["onboarding_completed"] = True  # 跳过首次引导向导，直达主界面
@@ -597,7 +607,7 @@ class TestSourcesTab:
         assert rec["purposes"] == ["search"]
         # 列表出现新源并标出类型，用途勾选框隐藏（固定检索）
         assert "**知乎**" in _text(at)
-        assert T("source_type_site_scoped") in _text(at)
+        assert T("src_type_short_site_scoped") in _text(at)
         assert not _has(at.checkbox, "bf_source_purpose_briefing")
         # 重复域名（不同写法）被拒：弹窗已在保存后关闭，重新打开再填
         _open_add(at)
@@ -646,7 +656,7 @@ class TestSourcesTab:
         assert "json_token" not in rec
         # 列表出现新源并标出类型，用途勾选框隐藏（固定检索）
         assert "**演练接口**" in _text(at)
-        assert T("source_type_json_api") in _text(at)
+        assert T("src_type_short_json_api") in _text(at)
         assert not _has(at.checkbox, "bf_source_purpose_briefing")
 
     def test_add_json_api_requires_query_placeholder(self, env, monkeypatch):
@@ -685,7 +695,7 @@ class TestSourcesTab:
         assert rec["fetch_type"] == "css_list"
         assert rec["css_item"] == "article.item"
         assert rec["purposes"] == ["search"]
-        assert T("source_type_css_list") in _text(at)
+        assert T("src_type_short_css_list") in _text(at)
         assert not _has(at.checkbox, "bf_source_purpose_briefing")
 
     def test_template_prefills_form_then_preview_and_save(self, env):
@@ -1064,21 +1074,127 @@ class TestSourcesTab:
     def test_preset_rows_join_unified_list_with_same_controls(self, env):
         at = _open("sources")
         text = _text(at)
-        # 预置源与自建源同表：默认名显示本地化标签，徽章「预置」+「检索」
+        # 预置源与自建源同表：默认名显示本地化标签，行内标签「预置 · 检索」
         assert "**网页(Web)**" in text and "**NVD 漏洞库**" in text
         assert T("source_origin_preset") in text
         assert T("purpose_badge_builtin_search") in text
         assert T("purpose_badge_both") not in text
-        assert T("builtin_sources_hint") in text
+        # 两行说明不再常驻页头正文，收进「系统内置通道」分区头的一句
+        assert T("builtin_sources_section_note") in text
         assert _has(at.text_input, "bf_src_search")    # 有预置源即可筛选，不再空态
         assert T("no_custom_sources") in text
-        # 每行同构控件：开关 / 测试 / 编辑 / 删除 / 恢复默认
+        # 每行同构控件：开关 / 测试 / 编辑 / 删除
         for pid in ("preset_web", "preset_nvd"):
             assert _has(at.toggle, f"bf_toggle_{pid}")
             assert _has(at.button, f"bf_test_{pid}")
             assert _has(at.button, f"bf_edit_{pid}")
             assert _has(at.button, f"delbtn_src_{pid}")
-        assert _has(at.button, "bf_src_restore_presets")
+        # 没有已删除的内置源时，不渲染恢复入口（原先是一个常驻的居中大按钮）
+        assert not _has(at.button, "bf_src_restore_presets")
+
+    def test_header_is_three_bands(self, env):
+        """页头三段：标题行挂「导入 OPML / 添加」、摘要行挂「仅测试异常 / 批量测试」、工具条。"""
+        at = _open("sources")
+        assert not at.exception, _exceptions(at)
+        assert _has(at.button, "bf_open_add_dialog") and _has(at.button, "bf_open_opml_dialog")
+        assert _has(at.button, "bf_src_batch_test")            # 批量测试不再独占一段
+        assert _has(at.checkbox, "bf_src_test_only_abnormal")
+        # 内置说明只留分区头一句：页头不再常驻两行说明，也不在两处重复
+        assert _text(at).count(T("builtin_sources_section_note")) == 1
+
+    def test_rows_are_two_line_without_divider(self, env, monkeypatch):
+        """行间不再插 st.divider；预置源第二行给健康表状态，不再重复显示名、不再「未测试」。"""
+        import sys
+
+        import intelnexus.ui.briefing_viewer as bv
+        callers = []
+        monkeypatch.setattr(bv.st, "divider",
+                            lambda *a, **k: callers.append(sys._getframe(1).f_code.co_name))
+        # 注册表含 Web / NVD / HackerNews；CNVD 已停用不在其中
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(
+                                _StubSource("Web"), _StubSource("NVD"),
+                                _StubSource("HackerNews")))
+        src_store.toggle_source("preset_nvd", True)
+        src_store.toggle_source("preset_cnvd", False)
+        env.seed_health(health.SourceHealth(
+            source_name="Web", status="healthy", success_count=9, fail_count=1,
+            last_success="2027-01-02T13:56:29"))
+        # 带时间锚点才是 down：没有时间戳的失败信号读作「待复核」
+        env.seed_health(health.SourceHealth(
+            source_name="NVD", status="down", consecutive_failures=6, fail_count=6,
+            last_attempt=datetime.now().isoformat()))
+        at = _open("sources")
+        assert not at.exception, _exceptions(at)
+        assert "render_data_sources_panel" not in callers        # 列表里一条分隔线都没有
+        rows = _src_rows(at)
+        assert len(rows) == len(src_store.list_source_records())
+        text = "\n".join(line2 for _, line2 in rows)
+
+        def _line1(fragment):
+            return next(l1 for l1, _ in rows if fragment in l1)
+
+        def _line2(fragment):
+            return next(l2 for l1, l2 in rows if fragment in l1)
+
+        # 有观测的注册表源：状态 · 成功率 · 最近成功 / 从未成功 · 类别（重要的在前，
+        # 主列 ~400px 截断只截得到末尾的类别）
+        assert "[网页(Web)] 网页" not in text                      # 不再把显示名重复一遍
+        assert "系统内置" not in text and "未测试" not in text     # 分区头已说明来源
+        assert "status-dot active" in _line1("**网页(Web)**")
+        web = _line2("**网页(Web)**")
+        assert web.startswith('<div class=\'bf-src-line2\'><span class="bf-src-st-healthy">')
+        assert T("src_meta_rate").format(rate="90%") in web
+        assert T("src_meta_last_ok").format(ts="01-02 13:56") in web   # 省去年份
+        assert web.endswith("网页</div>")                               # 类别排在最后
+        assert "status-dot error" in _line1("**NVD 漏洞库**")
+        nvd = _line2("**NVD 漏洞库**")
+        assert 'class="bf-src-st-down"' in nvd
+        assert T("src_meta_never_ok").format(n=6) in nvd
+        # 从未观测过的注册表源：明说「尚无检索记录」，不冒充「未测试」也不假装正常
+        assert T("src_meta_no_obs") in _line2("**Hacker News**")
+        assert "status-dot" not in _line1("**Hacker News**")
+        # 已停用且不在注册表内的预置源：没有健康统计，第二行只给「已停用 · 类别」
+        # （默认就有若干停用的预置源，如 CNVD / 暗网），不再挂「未测试」
+        disabled = [l2 for _, l2 in rows if T("source_status_disabled") in l2]
+        assert disabled, "默认应有停用的预置源"
+        for l2 in disabled:
+            head = f"<div class='bf-src-line2'>{T('source_status_disabled')}"
+            assert l2 == head + "</div>" or l2.startswith(head + " · "), l2
+            assert not any(k in l2 for k in ("bf-src-st-", "成功率", "未测试"))
+
+    def test_disabled_but_registered_preset_shows_both_state_and_health(self, env, monkeypatch):
+        """常驻注册表的预置源（如暗网）停用后仍在管线里：第二行同时给「已停用」与健康状态。"""
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(_StubSource("Web")))
+        src_store.toggle_source("preset_web", False)
+        env.seed_health(health.SourceHealth(
+            source_name="Web", status="healthy", success_count=3))
+        at = _open("sources")
+        line2 = _src_rows(at)[0][1]
+        assert line2.startswith(
+            f"<div class='bf-src-line2'>{T('source_status_disabled')} · "
+            '<span class="bf-src-st-healthy">')
+
+    def test_user_row_line2_has_type_category_url_and_last_test(self, env):
+        env.seed_sources(_source("Alpha", RSS_URL),
+                         _source("Beta", "https://example.org/b.xml", sid="src_beta"),
+                         _source("Gamma", "https://example.org/c.xml", sid="src_gamma"))
+        src_store.record_test_result("src_alpha", True, 88, "")
+        src_store.record_test_result("src_beta", False, 0, "HTTP 403 Forbidden")
+        at = _open("sources")
+        assert not at.exception, _exceptions(at)
+        rows = {l1: l2 for l1, l2 in _src_rows(at)}
+        ok = next(l2 for l1, l2 in rows.items() if "**Alpha**" in l1)
+        # 上次测试结论排在网址前面（原先网址在前，常驻列宽下结论被整个截掉）；结论着色
+        assert "[RSS]" in ok
+        assert ok.index("连通") < ok.index("example.com/feed.xml")    # 网址去协议头
+        assert "https://" not in ok
+        assert f'<span class="bf-src-st-healthy">{T("source_ok")}</span> · 88ms' in ok
+        bad = next(l2 for l1, l2 in rows.items() if "**Beta**" in l1)
+        assert f'<span class="bf-src-st-down">{T("source_fail")}</span> · HTTP 403 Forbidden' in bad
+        never = next(l2 for l1, l2 in rows.items() if "**Gamma**" in l1)
+        assert T("source_never_tested") in never and "bf-src-st-" not in never
 
     def test_purpose_filter_hides_presets_in_briefing_and_keeps_in_search(self, env):
         at = _open("sources")
@@ -1287,12 +1403,16 @@ class TestSourcesTab:
         assert "**奇安信**" not in _text(at2)
         assert "preset_qianxin" not in {
             r["id"] for r in src_store.list_source_records()}
+        # 有缺失时恢复入口才出现：内置区分区头上的文字链，带缺失数量
+        assert at2.button(key="bf_src_restore_presets").label == \
+            T("restore_deleted_presets_btn").format(n=1)
         # 恢复默认：缺失的预置回来，已删除标记清除
         _click(at2, "bf_src_restore_presets")
         assert _alert(at2, "success", T("restore_default_sources_done").format(count=1))
         ids = {r["id"] for r in src_store.list_source_records()}
         assert "preset_qianxin" in ids
         assert "**奇安信**" in _text(at2)
+        assert not _has(at2.button, "bf_src_restore_presets")   # 没有缺失了，入口随之消失
 
     def test_edit_search_only_source_keeps_custom_category(self, env):
         src_store.add_source("web", "模板源", "https://example.com/s?q={query}",
