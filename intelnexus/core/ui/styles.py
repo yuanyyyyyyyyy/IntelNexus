@@ -1314,15 +1314,12 @@ def render_hermes_theme_css():
         border-color: var(--accent-orange);
     }
 
-    /* Selectbox z-index fix (Streamlit 1.62 RAC) */
-    div[data-testid="stSelectbox"] {
-        pointer-events: auto !important;
-    }
-    div[data-testid="stSelectbox"] ul,
-    div[data-testid="stSelectbox"] [role="listbox"],
+    /* Selectbox 下拉弹层（Streamlit 1.67 RAC，门户渲染在 body 下）。
+       主题层级：modal=1000059 / popup=1000060，弹层原生就盖在模态框之上。
+       不可覆盖 position——弹层靠 position:fixed 由 RAC 算坐标；也不可把
+       z-index 压到 modal 以下。旧规则（relative + z-index:999999）会让
+       弹层错位/藏进弹窗遮罩后面，表现为「点下拉框毫无反应」。 */
     div[data-testid="stSelectboxVirtualDropdown"] {
-        z-index: 999999 !important;
-        position: relative !important;
         pointer-events: auto !important;
     }
 
@@ -1704,6 +1701,60 @@ def render_hermes_theme_css():
     section[data-testid="stSidebar"] hr {
         border-color: #E0E0E0 !important;
         opacity: 0.6 !important;
+    }
+
+    /* ============================================================
+       DIALOG（st.dialog，Streamlit 1.67 RAC）
+       弹窗经门户渲染在 stMain 之外，主区域那套按钮规则不命中；这里补
+       弹窗专属规则，否则会回落到全局 `.stButton > button:hover` 的
+       #333 黑底 + 深色字，悬停时变成「黑底黑字」。
+       ============================================================ */
+    /* 容器自适应：窄/矮视口留小边距、垂直居中，长表单在弹窗内滚动 */
+    div[data-testid="stDialog"] {
+        padding: 16px !important;
+        align-items: center !important;
+    }
+    div[data-testid="stDialog"] > div {
+        max-height: calc(100vh - 32px) !important;
+        margin: 0 auto !important;
+    }
+    div[data-testid="stDialog"] [role="dialog"] {
+        min-height: 0 !important;
+        overflow-y: auto !important;
+    }
+    /* 弹窗内按钮：白底灰边扁平样式（与主区域统一） */
+    div[data-testid="stDialog"] .stButton button {
+        background: #FFFFFF !important;
+        color: #1A1A1A !important;
+        border: 1px solid #E0E0E0 !important;
+        border-radius: 6px !important;
+        font-weight: 600 !important;
+        font-size: 13px !important;
+        box-shadow: none !important;
+        transition: all 0.2s ease !important;
+    }
+    div[data-testid="stDialog"] .stButton button:hover {
+        background: #F5F5F5 !important;
+        color: #1A1A1A !important;
+        border-color: #CCCCCC !important;
+        box-shadow: none !important;
+        transform: none !important;
+    }
+    div[data-testid="stDialog"] .stButton button:active {
+        transform: scale(0.98) !important;
+    }
+    /* 弹窗内主按钮：白底深字 + 蓝色阴影（与主区域一致） */
+    div[data-testid="stDialog"] div[data-testid="stBaseButton-primary"] > button,
+    div[data-testid="stDialog"] button[data-testid="stBaseButton-primary"] {
+        background: #FFFFFF !important;
+        color: #1A1A1A !important;
+        border: 1px solid #E0E0E0 !important;
+        box-shadow: 0 4px 12px rgba(0,85,255,0.45) !important;
+    }
+    div[data-testid="stDialog"] div[data-testid="stBaseButton-primary"] > button:hover,
+    div[data-testid="stDialog"] button[data-testid="stBaseButton-primary"]:hover {
+        background: #F5F5F5 !important;
+        box-shadow: 0 4px 16px rgba(0,85,255,0.4) !important;
     }
 </style>
 <script>

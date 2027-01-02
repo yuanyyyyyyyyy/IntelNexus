@@ -896,6 +896,10 @@ _SOURCE_TYPE_LABEL_KEYS = {
 #: 列表每页条数（数据源很多时限制单次渲染的控件数量）
 _SRC_PAGE_SIZE = 20
 
+#: 数据源弹窗宽度（px）：表单单列布局，760 足够舒适；Streamlit 在窄视口
+#: 会自动收缩到视口宽度，避免 large 预设（1280）把输入框拉成一条长条
+_SOURCE_DIALOG_WIDTH = 760
+
 #: 单条添加表单涉及的 session_state 键（保存成功后清空，避免误重复提交）
 _ADD_FORM_KEYS = (
     "bf_source_name_input", "bf_source_url_input", "bf_source_preview_query",
@@ -1858,13 +1862,13 @@ def _dialog_add_source():
 
 
 def _show_add_dialog():
-    st.dialog(get_text("add_data_source"), width="large")(_dialog_add_source)()
+    st.dialog(get_text("add_data_source"), width=_SOURCE_DIALOG_WIDTH)(_dialog_add_source)()
 
 
 def _show_edit_dialog(source, categories, lang):
     def _body():
         _render_source_edit_body(source, categories, lang)
-    st.dialog(get_text("edit_source_dialog_title"), width="large")(_body)()
+    st.dialog(get_text("edit_source_dialog_title"), width=_SOURCE_DIALOG_WIDTH)(_body)()
 
 
 def render_data_sources_panel():
