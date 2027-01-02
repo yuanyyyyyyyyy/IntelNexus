@@ -1135,6 +1135,32 @@ class TestSourcesTab:
         web = health.get_health("Web")
         assert web.status == "down" and web.consecutive_failures == 6   # 熔断状态原样
 
+    def test_abnormal_ignores_stale_failed_test_when_health_is_ok(self, env, monkeypatch):
+        """审计方案 3：注册表内的源只认健康表，旧的 last_test=False 不再把正常源算成异常。"""
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(_StubSource("Web")))
+        env.seed_health(health.SourceHealth(source_name="Web", status="healthy", success_count=1))
+        src_store.record_test_result("preset_web", False, 0, "HTTP 403")
+        at = _open("sources")
+        n = len(src_store.list_source_records())
+        assert T("source_summary").format(total=n, user=0, preset=n, abnormal=0) in _text(at)
+        at.selectbox(key="bf_src_status_filter").select("abnormal").run()
+        assert not at.exception, _exceptions(at)
+        assert not _has(at.button, "bf_test_preset_web")
+
+    def test_abnormal_follows_health_even_when_last_test_ok(self, env, monkeypatch):
+        monkeypatch.setattr("intelnexus.core.search.registry.get_registry",
+                            lambda **kwargs: _StubRegistry(_StubSource("Web")))
+        env.seed_health(health.SourceHealth(source_name="Web", status="degraded",
+                                            consecutive_failures=4))
+        src_store.record_test_result("preset_web", True, 10, "可达")
+        at = _open("sources")
+        n = len(src_store.list_source_records())
+        assert T("source_summary").format(total=n, user=0, preset=n, abnormal=1) in _text(at)
+        at.selectbox(key="bf_src_status_filter").select("abnormal").run()
+        assert not at.exception, _exceptions(at)
+        assert _has(at.button, "bf_test_preset_web")
+
     def test_preset_row_edit_renames_and_shows_note(self, env):
         at = _open("sources")
         _click(at, "bf_edit_preset_secrss")
@@ -2315,6 +2341,12 @@ class TestCrossTab:
                             timeout=10: {
                                 **_fail(url, message="连接失败，请检查 URL 或代理配置"),
                                 "exercised_search": True})
+        # 预置源探针也打桩：此前这里对 14 个预置源发起真实 HTTP 探测，单条用例
+        # 耗时随网络在 20–60s 间波动，网络差时会撞上 AppTest 的脚本超时而偶发失败
+        monkeypatch.setattr("intelnexus.core.search.adapters.probe_source",
+                            lambda rec, timeout=8: {
+                                **_ok(rec.get("name"), 1, "内置源可用"),
+                                "exercised_search": False})
         env.seed_sources(_source("Alpha", RSS_URL))
         at = _open("sources")
         _click(at, "bf_src_batch_test")

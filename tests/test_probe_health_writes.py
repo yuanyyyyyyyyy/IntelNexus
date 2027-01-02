@@ -5,12 +5,16 @@
 （``web`` / ``news`` 零网络直接成功）。健康表是检索管线熔断的依据，弱结论当
 成功写入会把 down 源刷回 healthy 并清零失败链。
 
-钉住三件事，全部离线：
+钉住四件事，全部离线：
 1. 预置源探针 ``probe_source`` 恒 ``exercised_search=False``；
 2. 自建源 ``test_source`` 的标志与被动口径等价（成功≈真实检索取到结果 /
    失败≈真实检索报错；被动只记观测的结果为 False）；
-3. 面板闸门 ``_record_probe_if_exercised``：注册表内 + 标志为真才写，缺一不写。
+3. 面板闸门 ``_record_probe_if_exercised``：注册表内 + 标志为真才写，缺一不写；
+4. 数据源管理的「异常」判定 ``_source_is_abnormal``：注册表内的源只认健康表，
+   其余源只认上次测试——两处面板的异常数因此对得上。
 """
+
+from datetime import datetime
 
 import pytest
 import requests
@@ -271,3 +275,53 @@ class TestPanelGate:
         monkeypatch.setattr(health, "record_probe_result", _raise)
         ok = {"success": True, "latency_ms": 1.0, "exercised_search": True}
         assert bv._record_probe_if_exercised({"name": "Web"}, ok, {"Web"}) is False
+
+
+# ---------------------------------------------------------------------------
+# 4. 「异常」口径：按注册表归属只认一个真源
+# ---------------------------------------------------------------------------
+
+def _entry(name, status, streak=0, ok=0):
+    return health.SourceHealth(source_name=name, status=status,
+                               consecutive_failures=streak, success_count=ok,
+                               last_attempt=datetime.now().isoformat())
+
+
+class TestAbnormalSingleSourceOfTruth:
+
+    HEALTHY = {"NVD": _entry("NVD", "healthy", ok=3)}
+    DOWN = {"Web": _entry("Web", "down", streak=6)}
+
+    def test_registry_source_ignores_failed_last_test_when_healthy(self):
+        """健康面板说正常，数据源管理不能因一条旧的 last_test=False 说异常。"""
+        from intelnexus.ui import briefing_viewer as bv
+        rec = {"name": "NVD", "purposes": ["search"], "last_test": {"success": False}}
+        assert bv._source_is_abnormal(rec, self.HEALTHY, {"NVD"}) is False
+
+    def test_registry_source_follows_health_even_if_last_test_ok(self):
+        from intelnexus.ui import briefing_viewer as bv
+        rec = {"name": "Web", "last_test": {"success": True}}
+        assert bv._source_is_abnormal(rec, self.DOWN, {"Web"}) is True
+
+    def test_registry_source_without_health_entry_is_not_abnormal(self):
+        from intelnexus.ui import briefing_viewer as bv
+        rec = {"name": "Web", "last_test": {"success": False}}
+        assert bv._source_is_abnormal(rec, {}, {"Web"}) is False
+
+    def test_feed_source_follows_last_test_only(self):
+        """简报源不在注册表内：健康表里即便有同名条目也不看。"""
+        from intelnexus.ui import briefing_viewer as bv
+        failed = {"name": "Feed", "purposes": ["briefing"], "last_test": {"success": False}}
+        passed = {"name": "Feed", "purposes": ["briefing"], "last_test": {"success": True}}
+        registry = {"Web", "NVD"}
+        assert bv._source_is_abnormal(
+            failed, {"Feed": _entry("Feed", "healthy", ok=1)}, registry) is True
+        assert bv._source_is_abnormal(
+            passed, {"Feed": _entry("Feed", "down", streak=6)}, registry) is False
+
+    def test_falls_back_to_purpose_when_registry_unavailable(self):
+        from intelnexus.ui import briefing_viewer as bv
+        search_rec = {"name": "Web", "purposes": ["search"], "last_test": {"success": False}}
+        assert bv._source_is_abnormal(search_rec, {}, None) is False
+        feed_rec = {"name": "Feed", "purposes": ["briefing"], "last_test": {"success": False}}
+        assert bv._source_is_abnormal(feed_rec, {}, None) is True

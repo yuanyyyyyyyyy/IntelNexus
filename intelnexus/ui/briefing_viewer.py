@@ -974,21 +974,38 @@ def _record_probe_if_exercised(rec, result, registry_names) -> bool:
         return False
 
 
-def _source_is_abnormal(rec, health_map: dict) -> bool:
-    """源是否处于需关注状态：健康表降级/不可用/过期，或上次手动测试失败。"""
+def _source_is_abnormal(rec, health_map: dict, registry_names=None) -> bool:
+    """源是否处于需关注状态——按归属只认一个真源。
+
+    - 在检索注册表内的源：**只看健康表**（down / degraded / stale）。它的上次
+      测试只是配置校验（预置源探针不写健康表，见 ``_record_probe_if_exercised``），
+      一条旧的 ``last_test=False`` 不该推翻健康表的结论，否则这里的「异常」数
+      会与健康面板对不上。
+    - 不在注册表内的源（简报订阅源、已停用的预置源）：不经过检索管线、没有
+      健康统计，**只看上次测试**。
+    ``registry_names`` 为 None（注册表不可用）时按用途推断：勾了「参与检索」
+    的按注册表内处理。
+    """
     name = str(rec.get("name") or "")
-    he = (health_map or {}).get(name)
-    if he is not None:
+    if registry_names is not None:
+        in_pipeline = name in registry_names
+    else:
+        try:
+            from intelnexus.config.sources import PURPOSE_SEARCH, source_purposes
+            in_pipeline = PURPOSE_SEARCH in source_purposes(rec)
+        except Exception:
+            in_pipeline = False
+    if in_pipeline:
+        he = (health_map or {}).get(name)
+        if he is None:
+            return False
         try:
             from intelnexus.ui.health_view import PROBLEM_STATUSES, status_of
-            if status_of(he) in PROBLEM_STATUSES:
-                return True
+            return status_of(he) in PROBLEM_STATUSES
         except Exception:
-            pass
+            return False
     lt = rec.get("last_test")
-    if isinstance(lt, dict) and lt.get("success") is False:
-        return True
-    return False
+    return isinstance(lt, dict) and lt.get("success") is False
 
 
 def _clear_add_form_state() -> None:
@@ -2060,7 +2077,8 @@ def render_data_sources_panel():
     _registry_names = _registry_source_names()
 
     # ---- 顶部摘要 + 主操作按钮 ----
-    _abnormal_n = sum(1 for r in records if _source_is_abnormal(r, _health_map))
+    _abnormal_n = sum(1 for r in records
+                      if _source_is_abnormal(r, _health_map, _registry_names))
     _sum_cols = st.columns([3.7, 1.55, 1.65], gap="small")
     with _sum_cols[0]:
         if records:
@@ -2176,7 +2194,7 @@ def render_data_sources_panel():
         if _status_filter == "disabled":
             return not bool(rec.get("enabled", True))
         if _status_filter == "abnormal":
-            return _source_is_abnormal(rec, _health_map)
+            return _source_is_abnormal(rec, _health_map, _registry_names)
         return True
 
     def _sort_pairs(pairs):
@@ -2189,7 +2207,7 @@ def render_data_sources_panel():
             return sorted(pairs, key=_ts, reverse=True)
         if _sort_key == "health":
             return sorted(pairs, key=lambda p: (
-                0 if _source_is_abnormal(p[0], _health_map) else 1,
+                0 if _source_is_abnormal(p[0], _health_map, _registry_names) else 1,
                 str(p[0].get("name", "")).lower()))
         return pairs
 
@@ -2298,7 +2316,7 @@ def render_data_sources_panel():
         _batch_targets = [r for r, _ in _filtered_user] + list(_preset_filtered_all)
         if _only_abnormal:
             _batch_targets = [r for r in _batch_targets
-                              if _source_is_abnormal(r, _health_map)]
+                              if _source_is_abnormal(r, _health_map, _registry_names)]
         from concurrent.futures import ThreadPoolExecutor, as_completed
         _total_t = len(_batch_targets)
         _results_by_id = {}
