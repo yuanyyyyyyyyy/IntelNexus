@@ -460,27 +460,27 @@ def _render_delete_confirmation(item: dict):
 
 
 def _convert_item_to_topic(item: dict):
-    """把知识库条目转为常驻 Topic 进入简报巡防；已存在同类 Topic 时返回 None。"""
-    from intelnexus.topics.store import add_topic, find_by_query
-    from intelnexus.topics.registry import Topic
+    """把知识库条目转为常驻关注点进入简报巡防；已存在同类关注点时返回 None。"""
+    from intelnexus.config.watch_categories import add_category, find_category_by_query
     import hashlib
 
     title = (item.get("title") or "").strip()
     if not title:
         return None
-    if find_by_query(title):
+    if find_category_by_query(title):
         return None
 
     keywords = list(dict.fromkeys(
         [title] + [t for t in (item.get("tags") or []) if t]))[:5]
     topic_id = f"topic_{hashlib.md5(title.encode()).hexdigest()[:8]}"
-    new_topic = Topic(
-        id=topic_id,
-        name=title[:50],
-        description=get_text("kb_convert_desc").format(title=title[:100]),
-        search_queries=[title],
-        keywords_zh=keywords,
-        keywords_en=[title],
-        origin="kb_item",
-    )
-    return topic_id if add_topic(new_topic) else None
+    cfg = {
+        "name": title[:50],
+        "name_en": title[:50],
+        "description": get_text("kb_convert_desc").format(title=title[:100]),
+        "icon": "search",
+        "search_queries": [title],
+        "keywords_zh": keywords,
+        "keywords_en": [title],
+        "origin": "kb_item",
+    }
+    return topic_id if add_category(topic_id, cfg) else None

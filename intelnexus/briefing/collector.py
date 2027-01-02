@@ -11,13 +11,12 @@ import random
 
 from bs4 import BeautifulSoup
 
-from intelnexus.briefing.config import get_all_categories, WATCH_CATEGORIES
+from intelnexus.briefing.config import get_all_categories
 from intelnexus.config.sources import (
     PURPOSE_BRIEFING, get_sources_by_category, source_fetch_type, supported_purposes,
 )
 from intelnexus.config.briefing_drafts import consume_drafts
 from intelnexus.core.logger import get_logger
-from intelnexus.topics.store import topic_to_category_map
 from intelnexus.config.search_settings import get_news_api_key as NEWS_API_KEY
 from config import ENABLE_DARKWEB, TOR_PROXY_PORT
 
@@ -48,13 +47,11 @@ def _rss_link(node) -> str:
 
 
 def _resolve_categories() -> dict:
-    """优先使用 Topic Registry（用户可固化常驻关注点），回退 WATCH_CATEGORIES。"""
-    try:
-        topics_map = topic_to_category_map()
-        if topics_map:
-            return topics_map
-    except Exception as e:
-        logger.warning(f"Topic Registry 读取失败，回退预设关注点: {e}")
+    """返回当前关注点配置（代码默认 + data/watch_categories.json 用户覆盖/自建）。
+
+    唯一真源是关注点配置：UI 关注点管理、数据源归属下拉、知识库转关注点都写这份，
+    采集侧直接读它，不再读旧的 data/topics.json（双存储曾导致 UI 增删改关注点不生效）。
+    """
     return get_all_categories()
 
 logger = get_logger(__name__)

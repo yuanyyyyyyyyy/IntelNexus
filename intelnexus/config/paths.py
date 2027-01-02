@@ -65,7 +65,6 @@ _MIGRATABLE_FILES = [
     "subscriptions.json",
     "sources.json",
     "watch_categories.json",
-    "topics.json",
     "briefing_drafts.json",
     "email_settings.json",
     "knowledge_base.json",

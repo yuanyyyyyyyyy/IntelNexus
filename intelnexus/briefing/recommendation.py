@@ -21,11 +21,11 @@ def get_related_topics(user_searches: List[str] = None, user_feedback: List[Dict
         List[Dict]: 推荐的主题列表
     """
     try:
-        from intelnexus.topics.store import get_all_topics
-        
+        from intelnexus.briefing.config import get_all_categories
+
         # 获取用户关注的关键词
         user_keywords = set()
-        
+
         # 从搜索历史提取关键词
         if user_searches:
             for search in user_searches:
@@ -34,7 +34,7 @@ def get_related_topics(user_searches: List[str] = None, user_feedback: List[Dict
                 elif isinstance(search, dict):
                     query = search.get("query", "")
                     user_keywords.update(query.split())
-        
+
         # 从反馈历史提取关键词
         if user_feedback:
             for feedback in user_feedback:
@@ -43,35 +43,38 @@ def get_related_topics(user_searches: List[str] = None, user_feedback: List[Dict
                     # 从URL提取关键词（简化版）
                     parts = url.split("/")[-1].split("-")
                     user_keywords.update(parts[:3])  # 取前3个部分
-        
+
         if not user_keywords:
             return []
-        
-        # 计算每个主题的相关度
-        topics = get_all_topics()
+
+        # 计算每个关注点的相关度（唯一真源：代码默认 + data/watch_categories.json）
+        categories = get_all_categories()
         scored_topics = []
-        
-        for topic in topics:
-            topic_keywords = set(topic.keywords_zh + topic.keywords_en)
+
+        for cid, cfg in categories.items():
+            if not isinstance(cfg, dict):
+                continue
+            topic_keywords = set((cfg.get("keywords_zh") or [])
+                                 + (cfg.get("keywords_en") or []))
             # 移除空字符串
             topic_keywords = {kw for kw in topic_keywords if kw}
-            
+
             if not topic_keywords:
                 continue
-            
+
             # 计算关键词重叠
             overlap = len(user_keywords & topic_keywords)
             if overlap > 0:
                 score = overlap / len(user_keywords)
                 scored_topics.append({
-                    "topic": topic,
+                    "topic": {**cfg, "id": cid},
                     "score": score
                 })
-        
+
         # 按相关度排序
         scored_topics.sort(key=lambda x: x["score"], reverse=True)
         return scored_topics[:5]
-        
+
     except Exception as e:
         logger.warning(f"获取相关主题失败: {e}")
         return []

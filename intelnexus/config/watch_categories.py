@@ -97,6 +97,35 @@ def _load_overrides() -> Optional[Dict]:
     return data if isinstance(data, dict) else {}
 
 
+def _norm_query(text) -> str:
+    """规范化文本用于匹配：去首尾空白 + casefold；非字符串按空串处理。"""
+    return text.strip().casefold() if isinstance(text, str) else ""
+
+
+def find_category_by_query(query: str) -> Optional[str]:
+    """按查询文本精确匹配已有/默认关注点，返回其 id；无匹配返回 None。
+
+    规则与旧 topics.store.find_by_query 一致：规范化（strip + casefold）后整串
+    相等，名称 / search_queries / 中英文关键词任一命中即算；不做子串包含，
+    避免短查询（如 "AI"）误命中长名称、或更长标题反被漏判成重复。
+    """
+    q = _norm_query(query)
+    if not q:
+        return None
+    for cid, cfg in get_all_categories().items():
+        if not isinstance(cfg, dict):
+            continue
+        if q == _norm_query(cfg.get("name")):
+            return cid
+        if q in {_norm_query(x) for x in (cfg.get("search_queries") or [])}:
+            return cid
+        if q in {_norm_query(k) for k in (cfg.get("keywords_zh") or [])}:
+            return cid
+        if q in {_norm_query(k) for k in (cfg.get("keywords_en") or [])}:
+            return cid
+    return None
+
+
 def generate_category_id(name: str) -> str:
     """按关注点名称生成一个未占用的内部 ID（只作主键，不在界面展示）。
 

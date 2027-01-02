@@ -13,7 +13,7 @@ API key 配置，且函数返回「成功」，用户毫无感知。实测读失
 
 修复：新增 ``read_for_update``——读取失败返回 None，调用方必须放弃写回。
 
-本文件对**全部 25 个读-改-写入口**做参数化回归：mock 掉读取失败，断言
+本文件对**全部 20 个读-改-写入口**做参数化回归：mock 掉读取失败，断言
 (a) 函数拒绝执行，(b) 磁盘上的文件字节未被改写。
 
 两个必须显式处理的坑：
@@ -39,11 +39,8 @@ from intelnexus.config import (  # noqa: E402
 )
 from intelnexus.core.llm import models  # noqa: E402
 from intelnexus.core.search import health  # noqa: E402
-from intelnexus.topics import store  # noqa: E402
-from intelnexus.topics.registry import Topic  # noqa: E402
 
 MODULES = {
-    "topics": (store, ["TOPICS_FILE"]),
     "watch": (watch_categories, ["WATCH_CATEGORIES_FILE"]),
     "drafts": (briefing_drafts, ["DRAFTS_FILE"]),
     "email": (email_settings, ["EMAIL_SETTINGS_FILE"]),
@@ -58,7 +55,6 @@ MODULES = {
 
 # 每个模块用到的文件名 → 常量名
 CONST_BY_FILENAME = {
-    "topics": {"topics.json": "TOPICS_FILE"},
     "watch": {"watch_categories.json": "WATCH_CATEGORIES_FILE"},
     "drafts": {"briefing_drafts.json": "DRAFTS_FILE"},
     "email": {"email_settings.json": "EMAIL_SETTINGS_FILE"},
@@ -121,7 +117,7 @@ class TestReadForUpdateContract:
 
 
 # ---------------------------------------------------------------------------
-# 25 个读-改-写入口的参数化防抹除表
+# 20 个读-改-写入口的参数化防抹除表
 # ---------------------------------------------------------------------------
 
 # 知识库种子条目：带一个标签，让 remove_tag / update_item 的 happy path 都能改到文件
@@ -136,22 +132,12 @@ def _build_cases():
     )
     from intelnexus.core.llm import models
     from intelnexus.core.search import health
-    from intelnexus.topics import store
-    from intelnexus.topics.registry import Topic
 
     # 用真实的默认 ID，否则函数在读之前就早退，测到的只是参数校验而非防抹除逻辑
     cat = "ai_gov_usage"
     toggle = "ENABLE_CNVD"
 
     return [
-        # ---- topics/store.py：3 个 RMW 入口 ----
-        ("topics.add_topic", "topics", "topics.json",
-         lambda: store.add_topic(Topic(id="t_new", name="新", search_queries=["q"])), False),
-        ("topics.update_topic", "topics", "topics.json",
-         lambda: store.update_topic("t_seed", {"enabled": False}), False),
-        ("topics.remove_topic", "topics", "topics.json",
-         lambda: store.remove_topic("t_seed"), False),
-
         # ---- watch_categories.py：4 个 RMW 入口 ----
         ("watch.add_category", "watch", "watch_categories.json",
          lambda: watch_categories.add_category("my_cat", {"name": "我的"}), False),
@@ -215,10 +201,6 @@ def _build_cases():
 CASES = _build_cases()
 
 SEEDS = {
-    "topics.add_topic": {"t_a": {"id": "t_a"}, "t_b": {"id": "t_b"}},
-    "topics.update_topic": {"t_seed": {"id": "t_seed", "enabled": True}},
-    "topics.remove_topic": {"t_seed": {"id": "t_seed"}, "t_other": {"id": "t_other"}},
-
     "watch.add_category": {"ai_data_leak": {"name": "已有"}},
     "watch.update_category": {"ai_gov_usage": {"name": "已有"}},
     "watch.remove_category": {"ai_gov_usage": {"name": "已有"}},

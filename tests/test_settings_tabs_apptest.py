@@ -52,7 +52,6 @@ from intelnexus.config import watch_categories as cat_store  # noqa: E402
 from intelnexus.core.search import health  # noqa: E402
 from intelnexus.core.search.probe import ProbeOutcome  # noqa: E402
 from intelnexus.core.security import url_guard  # noqa: E402
-from intelnexus.topics import store as topic_store  # noqa: E402
 from intelnexus.ui import _caches  # noqa: E402
 from intelnexus.ui import health_dashboard as hd  # noqa: E402
 from intelnexus.ui import main_tabs  # noqa: E402
@@ -231,7 +230,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(src_store, "SOURCES_FILE", str(stores.sources))
     monkeypatch.setattr(sub_store, "SUBSCRIPTIONS_FILE", str(stores.subs))
     monkeypatch.setattr(cat_store, "WATCH_CATEGORIES_FILE", str(stores.watch))
-    monkeypatch.setattr(topic_store, "TOPICS_FILE", str(tmp_path / "topics.json"))
     monkeypatch.setattr(push_log, "PUSH_LOG_FILE", str(tmp_path / "push_log.json"))
     monkeypatch.setattr(feedback, "FEEDBACK_FILE", str(tmp_path / "feedback.json"))
     monkeypatch.setattr(feedback, "BEHAVIOR_FILE", str(tmp_path / "user_behavior.json"))
