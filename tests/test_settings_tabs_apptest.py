@@ -819,6 +819,95 @@ class TestSourcesTab:
         assert env.all_sources()[0]["name"] == "Alpha"
         assert not _has(at.button, "bf_save_src_alpha")
 
+    def test_edit_dialog_shows_meta_header(self, env):
+        """编辑弹窗头部给出来源身份（来源 · 上次测试），类型由类型选择器显式展示。"""
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        cap = "\n".join(e.value for e in at.caption)
+        assert T("source_origin_user") in cap
+        assert T("source_never_tested") in cap
+        assert at.selectbox(key="bf_edit_type_src_alpha").value == "rss"
+
+    def test_edit_dialog_type_switch_updates_fetch_type(self, env):
+        """编辑弹窗可选数据源类型：RSS → 网页搜索模板，保存后 fetch_type 跟随变化。"""
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        assert at.selectbox(key="bf_edit_type_src_alpha").value == "rss"
+        assert _has(at.button, "bf_edit_preview_src_alpha")  # RSS 可试抓
+        at.selectbox(key="bf_edit_type_src_alpha").select("web_engine").run()
+        assert not at.exception, _exceptions(at)
+        assert at.text_input(key="bf_edit_url_src_alpha").value == RSS_URL
+        # 网页搜索模板只支持检索：简报复选框消失，URL 需带 {query} 才能保存
+        assert not _has(at.checkbox, "bf_edit_brief_src_alpha")
+        at.text_input(key="bf_edit_url_src_alpha").input(
+            "https://example.com/search?q={query}")
+        _click(at, "bf_save_src_alpha")
+        rec = env.all_sources()[0]
+        assert rec["fetch_type"] == "web_engine"
+        assert rec["type"] == "web_engine"
+        assert rec["url"] == "https://example.com/search?q={query}"
+        assert rec["purposes"] == ["search"]
+
+    def test_edit_dialog_preset_type_locked(self, env):
+        """预置源的类型字段只读展示，不能切换。"""
+        at = _open("sources")
+        _click(at, "bf_edit_preset_web")
+        ti = at.text_input(key="bf_edit_type_preset_web")
+        assert getattr(ti, "disabled", True) is True
+        assert not _has(at.selectbox, "bf_edit_type_preset_web")
+
+    def test_edit_dialog_preview_button(self, env):
+        """编辑弹窗支持试抓预览：打桩成功时显示成功提示与 3 条样例。"""
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _click(at, "bf_edit_src_alpha")
+        assert _has(at.button, "bf_edit_preview_src_alpha")
+        _click(at, "bf_edit_preview_src_alpha")
+        assert _alert(at, "success", T("source_preview_ok").format(count=3))
+        text = _text(at)
+        assert "样例 1" in text and "https://example.com/1" in text
+
+    def test_edit_clears_stale_add_dialog_flag(self, env):
+        """回归：点 X 关掉「添加数据源」后标记残留，再点「编辑」必须只弹编辑窗。
+
+        旧实现两个弹窗是并列 if，标记同时为真时同一脚本运行里先弹添加、再弹编辑，
+        Streamlit 抛 StreamlitInvalidLayoutContextError（Only one dialog is allowed），
+        编辑窗不出现，用户只看到「添加数据源」。
+        """
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        _open_add(at)
+        assert at.session_state["bf_show_add_dialog"] is True
+        # 模拟用户点弹窗右上角 X 关闭（前端关闭，标记残留在会话里）
+        _click(at, "bf_edit_src_alpha")
+        assert at.session_state["bf_show_add_dialog"] is False
+        assert at.session_state["bf_editing_source_id"] == "src_alpha"
+        assert at.text_input(key="bf_edit_name_src_alpha").value == "Alpha"
+        assert not _has(at.text_input, "bf_source_name_input")  # 添加表单没有同时渲染
+
+    def test_stale_add_flag_never_blocks_edit_even_if_set(self, env):
+        """即使两个标记被同时置真（外部残留），渲染层也必须只开一个弹窗。"""
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        at.session_state["bf_show_add_dialog"] = True
+        at.session_state["bf_editing_source_id"] = "src_alpha"
+        at.run()
+        assert not at.exception, _exceptions(at)
+        assert _has(at.text_input, "bf_edit_name_src_alpha")
+        assert not _has(at.text_input, "bf_source_name_input")
+
+    def test_open_add_clears_stale_edit_flag(self, env):
+        """反向互斥：编辑标记残留时点「添加数据源」，只弹添加窗。"""
+        env.seed_sources(_source("Alpha", RSS_URL))
+        at = _open("sources")
+        at.session_state["bf_editing_source_id"] = "src_alpha"
+        _click(at, "bf_open_add_dialog")
+        assert "bf_editing_source_id" not in at.session_state
+        assert _has(at.text_input, "bf_source_name_input")
+        assert not _has(at.text_input, "bf_edit_name_src_alpha")
+
     def test_purpose_badge_and_filter(self, env):
         src_store.add_source("rss", "仅简报源", RSS_URL, OTHER_CAT, purposes=["briefing"])
         src_store.add_source("web", "检索源", "https://example.com/search?q={query}",

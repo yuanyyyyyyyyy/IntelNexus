@@ -2159,6 +2159,21 @@ def render_workbench_css():
         white-space: nowrap !important;
     }
 
+    /* 数据源行内操作按钮（测试/编辑/删除）统一规格：
+       测试/编辑带 help → 按钮外多包一层 span.stTooltipHoverTarget，走不到
+       「.stButton > button」这类直接子代规则，只吃到全局 [data-testid="stMain"]
+       .stButton button（默认 4px 12px）；删除无 help → 裸 .stButton > button，
+       命中全局 .stButton > button 的 10px 24px，同一行里比另两颗大一整圈
+       （2027-01-02 实测 78×44 vs 54×40）。用后代选择器 + key 前缀统一，
+       带不带 tooltip 都命中同一规格。 */
+    [class*="st-key-bf_test_"] .stButton button,
+    [class*="st-key-bf_edit_"] .stButton button,
+    [class*="st-key-delbtn_src_"] .stButton button {
+        padding: 4px 12px !important;
+        font-size: 13px !important;
+        line-height: 1.2 !important;
+    }
+
     /* 数据源行：副标题（类型/关注点/URL）与上次测试单行省略，悬停看全文。
        列窄时自动折行会甩出一个孤零零的「...」并把行高撑乱 */
     .bf-src-meta {

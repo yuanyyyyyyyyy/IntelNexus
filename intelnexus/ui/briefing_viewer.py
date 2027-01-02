@@ -970,13 +970,20 @@ def _finish_source_added() -> None:
 
 def _open_add_dialog_cb(mode: str) -> None:
     """打开「添加数据源」弹窗并选中指定页签（单条 / OPML）。"""
+    # 两个弹窗互斥：清掉可能残留的编辑标记，保证一次脚本运行只开一个 dialog
+    st.session_state.pop("bf_editing_source_id", None)
     st.session_state["bf_show_add_dialog"] = True
     st.session_state["bf_add_dialog_mode"] = mode
 
 
+def _open_edit_dialog_cb(sid: str) -> None:
+    """打开「编辑数据源」弹窗（清掉添加弹窗标记，避免同时开两个 dialog）。"""
+    st.session_state["bf_show_add_dialog"] = False
+    st.session_state["bf_editing_source_id"] = sid
+
+
 def _set_presets_visible_cb(show: bool) -> None:
     st.session_state["bf_src_show_presets"] = bool(show)
-
 
 def _page_step_cb(delta: int) -> None:
     try:
@@ -1528,6 +1535,36 @@ def _render_source_edit_body(source, categories, _lang):
     _sid = source.get("id", "")
     _is_preset = source.get("origin") == "preset"
     _ps = source_purposes(source)
+    try:
+        _current_ft = source_fetch_type(source)
+    except Exception:
+        _current_ft = str(source.get("fetch_type") or "web_engine")
+    if _current_ft not in _SOURCE_TYPE_IDS:
+        _current_ft = "web_engine"
+
+    # 弹窗头部信息条：来源 · 上次测试（类型改由下面的「数据源类型」字段显式展示）。
+    st.caption(" · ".join([
+        get_text("source_origin_preset" if _is_preset else "source_origin_user"),
+        _last_test_text(source),
+    ]))
+
+    # 数据源类型：预置源由内置适配器决定（只读）；自建源可与添加弹窗一样切换，
+    # 选中的类型直接驱动下方分支的字段与保存结果（原先编辑弹窗没有这个字段，
+    # 添加时选错类型只能删掉重建）。
+    _type_key = f"bf_edit_type_{_sid}"
+    if _is_preset:
+        st.text_input(get_text("source_type"),
+                      value=_source_type_label(_current_ft),
+                      disabled=True, key=_type_key,
+                      help=get_text("source_type_preset_locked"))
+        _ft_meta = _current_ft
+    else:
+        if st.session_state.get(_type_key) not in _SOURCE_TYPE_IDS:
+            st.session_state[_type_key] = _current_ft
+        _ft_meta = st.selectbox(
+            get_text("source_type"), list(_SOURCE_TYPE_IDS),
+            format_func=_source_type_label, key=_type_key,
+            help=get_text("source_type_edit_help"))
 
     if _is_preset:
         _ad = _adapter_of(source)
@@ -1709,8 +1746,15 @@ def _render_source_edit_body(source, categories, _lang):
         edit_search, edit_brief = True, False
         st.caption(get_text("source_css_purpose_note"))
     else:
-        edit_url = st.text_input("URL", value=source['url'], key=f"bf_edit_url_{source['id']}")
-        if PURPOSE_BRIEFING in supported_purposes(source_fetch_type(source)):
+        _edit_url_ph = {
+            "rss": get_text("source_url_ph_rss"),
+            "web_engine": get_text("source_url_ph_web"),
+            "onion": get_text("source_url_ph_onion"),
+        }.get(_ft_meta, "")
+        edit_url = st.text_input(
+            get_text("source_url"), value=source['url'],
+            key=f"bf_edit_url_{source['id']}", placeholder=_edit_url_ph)
+        if PURPOSE_BRIEFING in supported_purposes(_ft_meta):
             _ec1, _ec2 = st.columns(2)
             with _ec1:
                 edit_search = st.checkbox(
@@ -1741,8 +1785,43 @@ def _render_source_edit_body(source, categories, _lang):
             format_func=lambda x: categories[x],
             key=f"bf_edit_cat_{source['id']}"
         )
+    # 试抓预览（与添加弹窗同源）：改完 URL 先试抓 3 条确认可用，再保存。
+    # 仅 RSS / 网页模板可试抓（站内域名源、洋葱源、JSON/CSS 各自分支不走这里）。
+    if _ft_meta in ("rss", "web_engine") and not (_edit_scoped or _edit_json or _edit_css):
+        _pv_fp = repr((_ft_meta, edit_url.strip()))
+        _pv_skey = f"bf_edit_pv_{_sid}"
+        if st.button(get_text("source_preview_btn"), key=f"bf_edit_preview_{_sid}"):
+            _pv_res = _preview_user_source({
+                "name": edit_name.strip() or source.get("name", "") or "preview",
+                "url": edit_url.strip(),
+                "fetch_type": _ft_meta,
+            }, get_text("source_preview_query_default"))
+            st.session_state[_pv_skey] = {**_pv_res, "fp": _pv_fp}
+        _saved_pv = st.session_state.get(_pv_skey)
+        if isinstance(_saved_pv, dict) and _saved_pv.get("fp") == _pv_fp:
+            if _saved_pv.get("success"):
+                _pv_items = _saved_pv.get("items") or []
+                st.success(get_text("source_preview_ok").format(count=len(_pv_items)))
+                for _idx, _it in enumerate(_pv_items, 1):
+                    st.markdown(
+                        f"{_idx}. **{html.escape(str(_it.get('title', '')))}**  \n"
+                        f"   {html.escape(str(_it.get('url', '')))}")
+            else:
+                st.error(str(_saved_pv.get("message") or get_text("source_preview_failed")))
     ecol1, ecol2 = st.columns(2)
     _save_err = None
+    # 保存时按当前选中的「数据源类型」落盘（type/fetch_type/source_type 三处保持一致，
+    # 与添加弹窗写入的结构相同）；旧类型是洋葱时顺带还原代理标记
+    _type_upd = {
+        "fetch_type": _ft_meta,
+        "type": _ft_meta,
+        "source_type": "rss" if _ft_meta == "rss" else "web",
+    }
+    if _ft_meta == "onion" and not source.get("requires_proxy"):
+        _type_upd["requires_proxy"] = True
+    elif (_current_ft == "onion" and _ft_meta != "onion"
+          and source.get("requires_proxy")):
+        _type_upd["requires_proxy"] = False
     with ecol1:
         if st.button(get_text("save"), key=f"bf_save_{source['id']}"):
             # 先归一化再判空：只输入空格的名称/URL 不是有效输入
@@ -1758,7 +1837,7 @@ def _render_source_edit_body(source, categories, _lang):
                 _save_err = ("warning", get_text("purpose_required"))
             elif edit_brief and not edit_cat:
                 _save_err = ("error", get_text("source_category_required"))
-            elif (source.get("fetch_type") == "web_engine"
+            elif (_ft_meta == "web_engine"
                   and PURPOSE_SEARCH in _new_purposes
                   and "{query}" not in url):
                 _save_err = ("error", get_text("source_query_required"))
@@ -1777,7 +1856,7 @@ def _render_source_edit_body(source, categories, _lang):
                 elif update_source(source['id'], {
                         "name": name, "url": f"https://{_dom}",
                         "site_domain": _dom, "category": "custom",
-                        "purposes": [PURPOSE_SEARCH]}):
+                        "purposes": [PURPOSE_SEARCH], **_type_upd}):
                     _invalidate_source_caches()
                     _close_edit_dialog()
                     st.rerun()
@@ -1794,6 +1873,7 @@ def _render_source_edit_body(source, categories, _lang):
                     "json_url": _je_url_field.strip() or "url",
                     "json_summary": _je_summary.strip(),
                     "json_date": _je_date.strip(),
+                    **_type_upd,
                 }
                 if _je_token.strip():
                     _jupd["json_token"] = _je_token.strip()
@@ -1814,6 +1894,7 @@ def _render_source_edit_body(source, categories, _lang):
                     "css_link": _ce_link.strip(),
                     "css_summary": _ce_summary.strip(),
                     "css_date": _ce_date.strip(),
+                    **_type_upd,
                 }
                 if update_source(source['id'], _cupd):
                     _invalidate_source_caches()
@@ -1825,7 +1906,7 @@ def _render_source_edit_body(source, categories, _lang):
             elif update_source(source['id'], {
                     "name": name, "url": url,
                     "category": edit_cat if edit_brief else "custom",
-                    "purposes": list(_new_purposes)}):
+                    "purposes": list(_new_purposes), **_type_upd}):
                 _invalidate_source_caches()
                 _close_edit_dialog()
                 st.rerun()
@@ -1861,14 +1942,24 @@ def _dialog_add_source():
         _render_opml_import_body()
 
 
+def _close_add_dialog():
+    """关闭「添加数据源」弹窗（含点击右上角 X / ESC 关闭）。"""
+    st.session_state["bf_show_add_dialog"] = False
+
+
 def _show_add_dialog():
-    st.dialog(get_text("add_data_source"), width=_SOURCE_DIALOG_WIDTH)(_dialog_add_source)()
+    # on_dismiss：用户点 X / ESC 关窗时清掉标记。不接这个回调的话标记会一直
+    # 留在 session_state，下一次任意 rerun（比如点「编辑」）会先弹添加窗，
+    # 同一脚本运行里再弹编辑窗 → Streamlit 报 Only one dialog is allowed。
+    st.dialog(get_text("add_data_source"), width=_SOURCE_DIALOG_WIDTH,
+              on_dismiss=_close_add_dialog)(_dialog_add_source)()
 
 
 def _show_edit_dialog(source, categories, lang):
     def _body():
         _render_source_edit_body(source, categories, lang)
-    st.dialog(get_text("edit_source_dialog_title"), width=_SOURCE_DIALOG_WIDTH)(_body)()
+    st.dialog(get_text("edit_source_dialog_title"), width=_SOURCE_DIALOG_WIDTH,
+              on_dismiss=_close_edit_dialog)(_body)()
 
 
 def render_data_sources_panel():
@@ -2368,8 +2459,8 @@ def render_data_sources_panel():
                             except Exception:
                                 pass
                     if st.button(get_text("edit"), key=f"bf_edit_{_sid}",
-                                 help=get_text("edit_source_help")):
-                        st.session_state["bf_editing_source_id"] = _sid
+                                 help=get_text("edit_source_help"),
+                                 on_click=_open_edit_dialog_cb, args=(_sid,)):
                         st.rerun()
                     # 二次确认不放窄列里（「确认删除」会被挤成省略号），
                     # 只登记待确认 id，确认条在列表下方整行宽度渲染
@@ -2460,17 +2551,19 @@ def render_data_sources_panel():
     st.markdown('</div>', unsafe_allow_html=True)
 
     # ---- 弹窗：添加数据源 / 编辑数据源 ----
-    if st.session_state.get("bf_show_add_dialog"):
-        _show_add_dialog()
+    # 互斥：同一次脚本运行里只能开一个 dialog（Streamlit 会抛
+    # StreamlitInvalidLayoutContextError: Only one dialog is allowed...），
+    # 用 if/elif 让两个标记即使同时为真也只渲染一个，编辑优先（更贴近用户刚点的按钮）。
     _editing_id = st.session_state.get("bf_editing_source_id")
+    _edit_rec = None
     if _editing_id:
         _edit_rec = next((r for r in records if r.get("id") == _editing_id), None)
         if _edit_rec is None:
             st.session_state.pop("bf_editing_source_id", None)
-        else:
-            _show_edit_dialog(_edit_rec, categories, _lang)
-
-
+    if _edit_rec is not None:
+        _show_edit_dialog(_edit_rec, categories, _lang)
+    elif st.session_state.get("bf_show_add_dialog"):
+        _show_add_dialog()
 
 
 def _trigger_manual_push(subscriber_id: str) -> tuple:
