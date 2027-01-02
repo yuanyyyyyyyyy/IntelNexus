@@ -1144,6 +1144,51 @@ def test_source(source_url: str, fetch_type: str = "web_engine", timeout: int = 
             "exercised_search": exercised_on_fail}
 
 
+def _test_onion_record(record: Dict, timeout: int = 8) -> Dict:
+    """onion 源测试：走 ``UserSource._fetch_onion`` 同款链路真实抓一次。
+
+    旧实现让 .onion URL 落入 ``test_source`` 的通用分支直接 ``http_get``——
+    没有 Tor SOCKS5 回退、不带认证，能正常检索的洋葱站也会被判「连接失败」，
+    再经 ``record_probe_result`` 写成 degraded。这里直接复用源自身的抓取方法
+    （全局代理优先、未配置时回退本地 Tor；basic / cookie 认证随记录生效），
+    所以结论与被动口径天然等价。
+
+    ``timeout`` 不生效：``_fetch_onion`` 自带 30s 请求超时（Tor 建链慢）。
+    """
+    import time
+    try:
+        from intelnexus.core.search.sources.user_source import UserSource
+    except Exception as e:
+        return {"success": False, "latency_ms": 0, "exercised_search": False,
+                "message": f"洋葱源测试不可用: {type(e).__name__}"}
+    try:
+        source = UserSource(dict(record))
+    except Exception as e:
+        return {"success": False, "latency_ms": 0, "exercised_search": False,
+                "message": f"洋葱源配置无效: {type(e).__name__}: {str(e)[:80]}"}
+    source.last_error = None
+    t0 = time.time()
+    try:
+        # 直接调用源对象的私有抓取方法：它就是检索时走的那条链路，不另造一份
+        items = source._fetch_onion("test", 5)
+    except Exception as e:
+        return {"success": False, "latency_ms": int((time.time() - t0) * 1000),
+                "exercised_search": True,
+                "message": f"连接失败: {type(e).__name__}: {str(e)[:120]}"}
+    elapsed = int((time.time() - t0) * 1000)
+    if items:
+        return {"success": True, "latency_ms": elapsed, "exercised_search": True,
+                "message": f"洋葱站可用（{len(items)} 条，{elapsed}ms）"}
+    err = str(getattr(source, "last_error", "") or "").strip()
+    if err:
+        # 真实抓取对同一情况置 last_error（被动记失败）
+        return {"success": False, "latency_ms": elapsed, "exercised_search": True,
+                "message": err}
+    # 可达但没解析到结果链接：真实检索同样得到空结果且无错误（被动只记观测）
+    return {"success": False, "latency_ms": elapsed, "exercised_search": False,
+            "message": "洋葱站未返回结果链接（非 200 响应或页面结构不符）"}
+
+
 def test_source_record(record: Dict, timeout: int = 8) -> Dict:
     """统一的数据源测试入口：预置源走适配器探针，自建源沿用 test_source。
 
@@ -1160,6 +1205,8 @@ def test_source_record(record: Dict, timeout: int = 8) -> Dict:
                     "message": f"内置源测试失败: {type(e).__name__}"}
     ft = source_fetch_type(rec)
     url = str(rec.get("url") or "")
+    if ft == "onion":
+        return _test_onion_record(rec, timeout=timeout)
     if ft == JSON_API_FETCH_TYPE:
         return test_source(url, ft, timeout=timeout, json_cfg=rec)
     if ft == CSS_LIST_FETCH_TYPE:

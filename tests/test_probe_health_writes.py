@@ -11,10 +11,13 @@
    失败≈真实检索报错；被动只记观测的结果为 False）；
 3. 面板闸门 ``_record_probe_if_exercised``：注册表内 + 标志为真才写，缺一不写；
 4. 数据源管理的「异常」判定 ``_source_is_abnormal``：注册表内的源只认健康表，
-   其余源只认上次测试——两处面板的异常数因此对得上。
+   其余源只认上次测试——两处面板的异常数因此对得上；
+5. onion 源的测试走 ``UserSource._fetch_onion`` 同款链路（Tor 回退 + 认证），
+   不再对 .onion 地址裸 ``http_get``。
 """
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -325,3 +328,97 @@ class TestAbnormalSingleSourceOfTruth:
         assert bv._source_is_abnormal(search_rec, {}, None) is False
         feed_rec = {"name": "Feed", "purposes": ["briefing"], "last_test": {"success": False}}
         assert bv._source_is_abnormal(feed_rec, {}, None) is True
+
+
+# ---------------------------------------------------------------------------
+# 5. onion 源测试：走真实链路，不再裸 http_get
+# ---------------------------------------------------------------------------
+
+ONION_REC = {"id": "src_on", "name": "Hidden", "type": "web", "fetch_type": "onion",
+             "url": "http://hidden.onion/search", "requires_proxy": True}
+TOR_FALLBACK = {"http": "socks5h://127.0.0.1:9150", "https": "socks5h://127.0.0.1:9150"}
+
+
+class TestOnionSourceProbe:
+
+    def _patch(self, monkeypatch, result=None, error=None, raise_exc=None):
+        """``_fetch_onion`` 换成桩并记录调用；通用 ``http_get`` 桩记录是否被绕过。"""
+        from intelnexus.core.search.sources import user_source as us
+
+        calls, generic = [], []
+
+        def _fetch(self, query, max_results):
+            calls.append((query, max_results, self.url))
+            if raise_exc is not None:
+                raise raise_exc
+            if error:
+                self.last_error = error
+            return list(result or [])
+
+        monkeypatch.setattr(us.UserSource, "_fetch_onion", _fetch)
+        monkeypatch.setattr(src, "http_get", _http(_Resp(200), generic))
+        return calls, generic
+
+    def test_results_mean_reachable_and_exercise_search(self, monkeypatch):
+        calls, generic = self._patch(
+            monkeypatch, result=[{"title": "t", "url": "http://hidden.onion/a"}])
+        r = src.test_source_record(ONION_REC)
+        assert r["success"] is True and r["exercised_search"] is True
+        assert "洋葱站可用" in r["message"] and "1 条" in r["message"]
+        assert calls == [("test", 5, ONION_REC["url"])]
+        assert generic == []          # 不再对 .onion 地址裸 http_get
+
+    def test_last_error_is_a_passive_failure(self, monkeypatch):
+        self._patch(monkeypatch, error="onion: ConnectionError: Tor 未运行")
+        r = src.test_source_record(ONION_REC)
+        assert r["success"] is False and r["exercised_search"] is True
+        assert r["message"] == "onion: ConnectionError: Tor 未运行"
+
+    def test_exception_is_a_passive_failure(self, monkeypatch):
+        self._patch(monkeypatch, raise_exc=RuntimeError("socks refused"))
+        r = src.test_source_record(ONION_REC)
+        assert r["success"] is False and r["exercised_search"] is True
+        assert "RuntimeError" in r["message"]
+
+    def test_reachable_without_links_only_records_observation(self, monkeypatch):
+        self._patch(monkeypatch, result=[])
+        r = src.test_source_record(ONION_REC)
+        assert r["success"] is False and r["exercised_search"] is False
+
+    def test_real_chain_uses_tor_fallback_and_record_auth(self, monkeypatch):
+        """不打桩 _fetch_onion：无全局代理时建 Tor SOCKS5 会话，认证随记录生效。"""
+        from intelnexus.core.search.sources import user_source as us
+
+        captured = {}
+
+        class _FakeSession:
+            def __init__(self):
+                self.headers = {}
+                self.auth = None
+                self.cookies = self
+
+            def set(self, k, v):          # 兼作 cookies 对象
+                captured["cookie"] = (k, v)
+
+            def get(self, url, timeout):
+                captured["url"], captured["timeout"] = url, timeout
+                return SimpleNamespace(
+                    status_code=200,
+                    text='<html><a href="http://hidden.onion/post/1">A long title</a></html>')
+
+        def _make_session(policy, proxies=None, retries=None):
+            captured["policy"], captured["proxies"] = policy, proxies
+            return _FakeSession()
+
+        monkeypatch.setattr(us, "make_session", _make_session)
+        monkeypatch.setattr(us, "get_tor_proxy_port", lambda: 9150)
+        generic = []
+        monkeypatch.setattr(src, "http_get", _http(_Resp(200), generic))
+        rec = dict(ONION_REC, auth={"type": "cookie", "cookies": {"sid": "abc"}})
+        r = src.test_source_record(rec)
+        assert r["success"] is True and r["exercised_search"] is True
+        assert captured["proxies"] == TOR_FALLBACK            # Tor SOCKS5 回退
+        assert captured["policy"] == "explicit"
+        assert captured["cookie"] == ("sid", "abc")           # 认证随记录生效
+        assert captured["url"] == "http://hidden.onion/search?search=test"
+        assert generic == []
