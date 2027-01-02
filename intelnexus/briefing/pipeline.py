@@ -296,14 +296,18 @@ def _build_briefing_entries(collected_data: dict) -> list:
     try:
         scraped = _extract_scraped(collected_data)
 
-        from intelnexus.analysis.credibility import SourceScorer, ConflictDetector
+        from intelnexus.analysis.credibility import (
+            SourceScorer, ConflictDetector, encode_scraped_embeddings,
+        )
         scorer = SourceScorer()
         scored = scorer.evaluate(
             [dict(e, **{k: e.get(k, "") for k in ("link", "url")}) for e in entries],
             scraped,
         )
         detector = ConflictDetector()
-        conflicts = detector.detect(scored, scraped)
+        conflicts = detector.detect(
+            scored, scraped,
+            emb_by_url=encode_scraped_embeddings(scraped))
 
         # 建立 URL→冲突严重度 的快速索引
         conflict_map = {}

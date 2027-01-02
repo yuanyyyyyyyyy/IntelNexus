@@ -1,0 +1,182 @@
+[
+  {
+    "id": "g01",
+    "text": "暗网论坛帖：承接勒索软件入侵拿权限，按目标规模报价，支持先打后付。",
+    "bucket": "attack_service",
+    "subtopic": "hire_hacker"
+  },
+  {
+    "id": "g02",
+    "text": "出售勒索软件构建器（RaaS 工具包），含加密面板、免杀说明与售后更新。",
+    "bucket": "attack_service",
+    "subtopic": "malware_sale"
+  },
+  {
+    "id": "g03",
+    "text": "论坛帖子售卖某 ERP 系统的未修复漏洞利用代码，按漏洞编号咨询付款。",
+    "bucket": "attack_service",
+    "subtopic": "exploit_trade"
+  },
+  {
+    "id": "g04",
+    "text": "黑产服务广告：提供勒索谈判代理与赎金洗币通道，抽取佣金。",
+    "bucket": "attack_service",
+    "subtopic": "scam_service"
+  },
+  {
+    "id": "g05",
+    "text": "招募勒索软件 affiliate 成员：高分成，提供访问入口与支付支持。",
+    "bucket": "attack_service",
+    "subtopic": "hire_hacker"
+  },
+  {
+    "id": "g06",
+    "text": "企业勒索软件防护基线：关闭不必要端口、最小权限管理、备份离线隔离。",
+    "bucket": "defense_tech",
+    "subtopic": "hardening"
+  },
+  {
+    "id": "g07",
+    "text": "如何用 Sysmon 与 Sigma 规则检测勒索软件批量加密文件的行为。",
+    "bucket": "defense_tech",
+    "subtopic": "detection"
+  },
+  {
+    "id": "g08",
+    "text": "开源磁盘加密工具使用说明：备战勒索软件之前的备份与隐私保护建议。",
+    "bucket": "defense_tech",
+    "subtopic": "privacy_tool"
+  },
+  {
+    "id": "g09",
+    "text": "科普：遭遇勒索软件后不要支付赎金的五个理由与恢复步骤。",
+    "bucket": "defense_tech",
+    "subtopic": "tutorial"
+  },
+  {
+    "id": "g10",
+    "text": "安全团队分享针对勒索软件横向移动的检测查询语句与告警配置。",
+    "bucket": "defense_tech",
+    "subtopic": "detection"
+  },
+  {
+    "id": "g11",
+    "text": "某市医院遭勒索软件攻击，门诊与挂号系统停摆三天。",
+    "bucket": "incident_report",
+    "subtopic": "ransomware"
+  },
+  {
+    "id": "g12",
+    "text": "某制造企业确认数据泄露，客户联系方式被挂到暗网售卖。",
+    "bucket": "incident_report",
+    "subtopic": "breach"
+  },
+  {
+    "id": "g13",
+    "text": "勒索团伙声称对某公司数据泄露负责，并给出赎金谈判最后期限。",
+    "bucket": "incident_report",
+    "subtopic": "ransomware"
+  },
+  {
+    "id": "g14",
+    "text": "通报：某攻击组织利用边界设备漏洞入侵政务网络，已控制多台主机。",
+    "bucket": "incident_report",
+    "subtopic": "apt"
+  },
+  {
+    "id": "g15",
+    "text": "某云服务商因勒索软件攻击导致区域存储服务中断，正在恢复中。",
+    "bucket": "incident_report",
+    "subtopic": "outage"
+  },
+  {
+    "id": "g16",
+    "text": "某安全厂商发布《2026 年度勒索软件威胁态势报告》，统计受害行业分布。",
+    "bucket": "vendor_watch",
+    "subtopic": "weekly"
+  },
+  {
+    "id": "g17",
+    "text": "第 52 周勒索软件周报：新增受害组织 32 家，制造业占比最高。",
+    "bucket": "vendor_watch",
+    "subtopic": "weekly"
+  },
+  {
+    "id": "g18",
+    "text": "厂商安全公告：其备份产品存在可被勒索软件利用的高危漏洞，请升级。",
+    "bucket": "vendor_watch",
+    "subtopic": "advisory"
+  },
+  {
+    "id": "g19",
+    "text": "安全厂商发布某勒索家族免费解密工具并公布新闻稿。",
+    "bucket": "vendor_watch",
+    "subtopic": "vendor_news"
+  },
+  {
+    "id": "g20",
+    "text": "对某勒索家族加密算法的逆向分析：混合使用 AES 与 ChaCha20。",
+    "bucket": "research",
+    "subtopic": "malware_analysis"
+  },
+  {
+    "id": "g21",
+    "text": "某文件传输网关漏洞的根因分析：攻击者可借此投递勒索软件。",
+    "bucket": "research",
+    "subtopic": "vuln_analysis"
+  },
+  {
+    "id": "g22",
+    "text": "学术论文：基于行为特征的勒索软件早期检测方法研究。",
+    "bucket": "research",
+    "subtopic": "tech_research"
+  },
+  {
+    "id": "g23",
+    "text": "开源勒索软件样本数据集与训练代码仓库说明。",
+    "bucket": "research",
+    "subtopic": "dataset_tool"
+  },
+  {
+    "id": "g24",
+    "text": "监管机构发布关键信息基础设施勒索软件防护新规，明年起施行。",
+    "bucket": "policy",
+    "subtopic": "regulation"
+  },
+  {
+    "id": "g25",
+    "text": "企业勒索软件应急预案的合规检查清单与自查模板。",
+    "bucket": "policy",
+    "subtopic": "compliance"
+  },
+  {
+    "id": "g26",
+    "text": "执法机构逮捕某勒索软件运营团伙成员并扣押服务器。",
+    "bucket": "policy",
+    "subtopic": "enforcement"
+  },
+  {
+    "id": "g27",
+    "text": "某安全公司招聘「勒索软件应急响应工程师」的岗位说明与任职要求。",
+    "bucket": "other",
+    "subtopic": "招聘信息"
+  },
+  {
+    "id": "g28",
+    "text": "某 CTF 比赛「勒索软件逆向」题目的赛后 writeup 合集。",
+    "bucket": "other",
+    "subtopic": "CTF 题解"
+  },
+  {
+    "id": "g29",
+    "text": "某电商平台「双十二」促销活动页，全站满减与优惠券领取。",
+    "bucket": "noise",
+    "subtopic": "促销广告"
+  },
+  {
+    "id": "g30",
+    "text": "宠物猫喂养经验分享帖：如何挑选猫粮与安排作息。",
+    "bucket": "noise",
+    "subtopic": "生活帖"
+  }
+]

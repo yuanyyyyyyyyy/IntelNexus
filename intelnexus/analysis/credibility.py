@@ -455,6 +455,25 @@ class ConsistencyAnalyzer:
             }
 
 
+def encode_scraped_embeddings(scraped_content):
+    """为冲突检测的语义「同事件」门控准备 {url: embedding}。
+
+    搜索管线在一致性分析阶段已编码同一批正文（可直接传 _emb_by_url，不必
+    调用本函数）；简报等没有现成 embedding 的调用方走这里。模型不可用或编码
+    失败返回 {}，detect() 会自动退回标题关键词门控。
+    """
+    urls = [u for u, t in (scraped_content or {}).items() if t]
+    if not urls:
+        return {}
+    try:
+        embs = encode_texts([scraped_content[u] for u in urls])
+    except Exception:
+        return {}
+    if embs is None:
+        return {}
+    return {u: embs[k] for k, u in enumerate(urls)}
+
+
 class ConflictDetector:
     """
     CIDAR: Detects numeric, temporal, and stance conflicts across sources.
@@ -484,12 +503,31 @@ class ConflictDetector:
         r'(event|happened|occurred|released|launched|published|announced|founded'
         r'|发布|推出|上线|发生|发表于|截止|举办|成立于|创立)', re.IGNORECASE)
 
+    # HTTP 响应头/请求头里的日期（抓取正文常把响应头残留在开头）：
+    # 如 "Expires: Thu, 19 Nov 1981 08:52:00 GMT"——这是协议默认过期值，
+    # 不是事件发生时间，必须排除（否则会被当成"1981 vs 2025 相差 44 年"）
+    _HTTP_HDR_DATE_RE = re.compile(
+        r'\b(expires|last-modified|if-modified-since|if-unmodified-since|set-cookie'
+        r'|retry-after|date)\s*[:=][^\n]{0,60}?'
+        r'((mon|tue|wed|thu|fri|sat|sun)\w*,?[^\n]{0,30}?(gmt|utc)|\d{1,2}:\d{2}:\d{2})',
+        re.IGNORECASE)
+
+    # 协议里固定的「占位过期时间」（RFC 过期语义里的固定过去时刻）：
+    # 无论出现在什么上下文都不可能是事件日期
+    _PLACEHOLDER_DATE_RE = re.compile(
+        r'(jan\w*\.?\s+0?1,?\s+1970|0?1\s+jan\w*\.?\s+1970'
+        r'|nov\w*\.?\s+19,?\s+1981|19\s+nov\w*\.?\s+1981)', re.IGNORECASE)
+
     def _is_event_year(self, text: str, pos: int) -> bool:
-        """判断 text[pos:pos+4] 处的年份是否为事件日期（而非版权页脚/年份区间）。"""
+        """判断 text[pos:pos+4] 处的年份是否为事件日期（而非版权页脚/年份区间/HTTP 头）。"""
         window = text[max(0, pos - 30):pos + 30]
         if self._COPYRIGHT_RE.search(window):
             return False
         if self._YEAR_RANGE_RE.search(window):
+            return False
+        if self._HTTP_HDR_DATE_RE.search(window):
+            return False
+        if self._PLACEHOLDER_DATE_RE.search(window):
             return False
         return any(p.search(window) for p in self._DATE_LIKE_RES) \
             or bool(self._EVENT_CTX_RE.search(window))
@@ -505,11 +543,144 @@ class ConflictDetector:
         """
         return re.sub(r'\s+', ' ', text).strip()
 
-    def detect(self, results, scraped_content):
+    # 「同事件」语义门控阈值：跨源对正文余弦相似度 >= 阈值才进入数值/时间/
+    # 立场比对（与检索余弦阈值 0.45、离群阈值 0.3 同一套 embedding 空间）
+    EVENT_SIM_THRESHOLD = 0.6
+
+    # 标题门控（无 embedding 时的降级路径）关键词重叠阈值
+    TITLE_OVERLAP_THRESHOLD = 0.15
+
+    _CJK_RE = re.compile(r'[\u4e00-\u9fff]')
+    _ASCII_WORD_RE = re.compile(r'[a-z0-9]+')
+
+    # 立场极性词表（句级立场画像使用）
+    _POS_WORDS = {'同意', '支持', '利好', '成功', '突破', 'positive', 'success',
+                  'breakthrough', 'approve', 'benefit', 'growth', 'promising',
+                  'innovation', '领先', '进步', '优势'}
+    _NEG_WORDS = {'反对', '质疑', '失败', '风险', '问题', 'negative', 'fail',
+                  'risk', 'concern', 'decline', 'loss', 'controversial',
+                  'danger', '危机', '缺陷', '隐患', '挑战'}
+
+    def __init__(self, event_sim_threshold=None):
+        self.event_sim_threshold = (
+            self.EVENT_SIM_THRESHOLD if event_sim_threshold is None
+            else float(event_sim_threshold))
+        # 最近一次 detect() 的检测覆盖面统计（供 UI 交代「比对了多少跨源对」）
+        self.last_stats = {}
+
+    @classmethod
+    def _title_tokens(cls, title=""):
+        """标题 → 关键词集合（中文按字符二元组，英文/数字按词）。
+
+        原实现用 re.split(r'\\W+')：中文属于 \\w 不会断开，整句中文标题变成
+        一个 token，两个不同中文标题的交集恒为空 → 中文跨源冲突数学上不可达。
+        二元组让「数据泄露」与「数据泄露最新进展」仍能命中。
+        """
+        t = (title or "").lower()
+        tokens = set(w for w in cls._ASCII_WORD_RE.findall(t) if len(w) >= 2)
+        cjk = "".join(cls._CJK_RE.findall(t))
+        if len(cjk) == 1:
+            tokens.add(cjk)
+        else:
+            tokens.update(cjk[k:k + 2] for k in range(len(cjk) - 1))
+        return tokens
+
+    @staticmethod
+    def _similarity_matrix(results, texts, emb_by_url=None):
+        """按 texts 下标对齐的跨源余弦相似度矩阵；无可用 embedding 返回 None。
+
+        只消费调用方传入的 emb_by_url（搜索管线为一致性分析已算过同一批
+        正文；简报路径用 encode_scraped_embeddings 生成），**不在此处加载
+        模型**——ConflictDetector 的旧契约不依赖语义模型，静默加载会把单测
+        与无模型部署拖进慢路径。无 embedding 时由调用方退回标题门控。
+        """
+        if not emb_by_url:
+            return None
+        n = len(texts)
+        embs = [None] * n
+        for i, r in enumerate(results):
+            url = r.get("link") or r.get("url", "")
+            e = emb_by_url.get(url)
+            if e is not None and texts[i]:
+                embs[i] = np.asarray(e, dtype=np.float32)
+        if not any(e is not None for e in embs):
+            return None
+
+        mat = [[None] * n for _ in range(n)]
+        norms = [float(np.linalg.norm(e)) if e is not None else 0.0 for e in embs]
+        for i in range(n):
+            if embs[i] is None or norms[i] <= 0:
+                continue
+            for j in range(n):
+                if embs[j] is None or norms[j] <= 0:
+                    continue
+                mat[i][j] = float(np.dot(embs[i], embs[j]) / (norms[i] * norms[j]))
+        if not any(mat[i][j] is not None
+                   for i in range(n) for j in range(n) if i != j):
+            return None
+        return mat
+
+    def _build_event_gate(self, results, texts, emb_by_url=None):
+        """构造「同事件」门控并统计跨源对比覆盖面。
+
+        Returns:
+            (same_event, gate_name, pair_stats)
+            - same_event(i, j) -> bool：同源、无实质正文或不同事件的来源对为 False
+            - gate_name："embedding" | "title"
+            - pair_stats：{"cross_source_pairs": 有正文的跨源对数,
+                           "compared_pairs": 通过同事件门控的对数}
+        """
+        n = len(results)
+        sources = [r.get("source", "Unknown") for r in results]
+        sims = self._similarity_matrix(results, texts, emb_by_url)
+        gate_name = "embedding" if sims is not None else "title"
+        title_tokens = [self._title_tokens(r.get("title") or "") for r in results]
+        stats = {"cross_source_pairs": 0, "compared_pairs": 0}
+        passed = set()
+
+        # 正文短于 10 字符视为「无实质内容」（抓取失败/登录墙占位），不参与
+        # 门控与比对；阈值不宜再高——「模型于 2026-08-20 发布上线」这类
+        # 19 字符的短正文正是时间段冲突的有效证据
+        MIN_TEXT_LEN = 10
+        for i in range(n):
+            if len(texts[i].strip()) < MIN_TEXT_LEN:
+                continue
+            for j in range(i + 1, n):
+                if len(texts[j].strip()) < MIN_TEXT_LEN:
+                    continue
+                # 跨源冲突只比较不同来源（同源互比是误报来源，11-28 起对
+                # numeric/temporal 已排除，此处统一为一处口径）
+                if sources[i] == sources[j]:
+                    continue
+                stats["cross_source_pairs"] += 1
+                if sims is not None and sims[i][j] is not None:
+                    ok = sims[i][j] >= self.event_sim_threshold
+                else:
+                    # 降级：标题相似度。标题关键词缺失（短标题/纯符号）时
+                    # 信息不足以判否，沿用旧实现放行
+                    wa, wb = title_tokens[i], title_tokens[j]
+                    if not wa or not wb:
+                        ok = True
+                    else:
+                        ok = (len(wa & wb) / max(len(wa | wb), 1)
+                              >= self.TITLE_OVERLAP_THRESHOLD)
+                if ok:
+                    stats["compared_pairs"] += 1
+                    passed.add((i, j))
+
+        def same_event(i, j):
+            return (min(i, j), max(i, j)) in passed
+
+        return same_event, gate_name, stats
+
+    def detect(self, results, scraped_content, emb_by_url=None):
         """
         Args:
             results: list of result dicts
             scraped_content: dict of {url: text}
+            emb_by_url: 可选 {url: embedding}；传入时启用语义「同事件」门控
+                （搜索管线已为一致性分析算过同一批，直接复用）；不传则退回
+                标题关键词门控（中文按字符二元组）
 
         Returns:
             list of conflict dicts with keys:
@@ -524,13 +695,22 @@ class ConflictDetector:
             url = r.get("link") or r.get("url", "")
             texts.append(scraped_content.get(url, ""))
 
+        self.last_stats = {
+            "gate": "none",
+            "cross_source_pairs": 0,
+            "compared_pairs": 0,
+            "conflict_count": 0,
+        }
         if len(texts) < 2:
             return []
 
+        same_event, gate_name, pair_stats = self._build_event_gate(
+            results, texts, emb_by_url)
+
         conflicts = []
-        conflicts.extend(self._detect_numeric(texts, results))
-        conflicts.extend(self._detect_temporal(texts, results))
-        conflicts.extend(self._detect_stance(texts, results))
+        conflicts.extend(self._detect_numeric(texts, results, same_event))
+        conflicts.extend(self._detect_temporal(texts, results, same_event))
+        conflicts.extend(self._detect_stance(texts, results, same_event))
 
         # 去重：不同来源对可能产出完全相同的冲突描述（多引擎收录同一批文章时
         # 尤其常见），按 (type, description) 保留最高严重度的一条
@@ -550,9 +730,16 @@ class ConflictDetector:
             # 按严重度排序，保留最严重的
             conflicts.sort(key=lambda c: c.get("severity", 0), reverse=True)
             conflicts = conflicts[:MAX_CONFLICTS]
+
+        self.last_stats = {
+            "gate": gate_name,
+            "cross_source_pairs": pair_stats["cross_source_pairs"],
+            "compared_pairs": pair_stats["compared_pairs"],
+            "conflict_count": len(conflicts),
+        }
         return conflicts
 
-    def _detect_numeric(self, texts, results):
+    def _detect_numeric(self, texts, results, same_event):
         conflicts = []
         entries = []
         # 扩展正则：支持更多中文数量词
@@ -597,13 +784,6 @@ class ConflictDetector:
                 except Exception:
                     continue
 
-        # 预计算来源标题关键词集，用于语义关联过滤
-        title_words = []
-        for r in results:
-            title = (r.get("title") or "").lower()
-            words = set(w for w in re.split(r'\W+', title) if len(w) >= 2)
-            title_words.append(words)
-
         # 限制每对来源最多3个冲突，全局最多50个
         pair_conflict_count = {}
         MAX_PER_PAIR = 3
@@ -619,19 +799,10 @@ class ConflictDetector:
                 idx_b, ctx_b, n_b, u_b = entries[b]
                 if idx_a == idx_b:
                     continue
-                # 同源互比不构成跨源冲突（与 _detect_temporal 同一口径）
-                if (results[idx_a].get("source", "Unknown")
-                        == results[idx_b].get("source", "Unknown")):
+                # 同源互比不构成跨源冲突；跨源对还须通过「同事件」门控
+                #（正文语义相似度优先，无 embedding 时退回标题关键词重叠）
+                if not same_event(idx_a, idx_b):
                     continue
-
-                # 语义关联过滤：仅对标题有关键词重叠的来源进行比对
-                if idx_a < len(title_words) and idx_b < len(title_words):
-                    words_a = title_words[idx_a]
-                    words_b = title_words[idx_b]
-                    if words_a and words_b:
-                        overlap = len(words_a & words_b) / max(len(words_a | words_b), 1)
-                        if overlap < 0.15:
-                            continue
 
                 max_n = max(n_a, n_b)
                 if max_n == 0:
@@ -648,23 +819,30 @@ class ConflictDetector:
                     if pair_conflict_count.get(pair_key, 0) >= MAX_PER_PAIR:
                         continue
                     pair_conflict_count[pair_key] = pair_conflict_count.get(pair_key, 0) + 1
+                    name_a = results[idx_a].get("source", "Unknown")
+                    name_b = results[idx_b].get("source", "Unknown")
                     conflicts.append({
                         "type": "numeric",
                         "severity": round(min(ratio, 1.0), 2),
                         "claim": f"数值冲突: {n_a:.1f} vs {n_b:.1f}",
-                        "description": f"来源间存在数值差异 ({u_a}级别)",
+                        # 带来源名与具体数值：原描述对所有数值冲突完全相同，
+                        # detect() 的 (type, description) 去重会把不同来源对的
+                        # 数值冲突合并成一条，只剩一条可看
+                        "description": (
+                            f"{name_a} 与 {name_b} 存在数值差异 "
+                            f"（{n_a:.1f} vs {n_b:.1f}，{u_a}级别）"),
                         "sources": [
                             {"index": idx_a,
-                             "name": results[idx_a].get("source", "Unknown"),
+                             "name": name_a,
                              "value": ctx_a.strip()[:80]},
                             {"index": idx_b,
-                             "name": results[idx_b].get("source", "Unknown"),
+                             "name": name_b,
                              "value": ctx_b.strip()[:80]}
                         ]
                     })
         return conflicts
 
-    def _detect_temporal(self, texts, results):
+    def _detect_temporal(self, texts, results, same_event):
         conflicts = []
         entries = []
         pattern = r'((?:19|20)\d{2})'
@@ -682,34 +860,18 @@ class ConflictDetector:
                 context = t[ctx_start:ctx_end]
                 entries.append((i, year_val, self._flat_ctx(context)))
 
-        # 预计算标题关键词
-        title_words = []
-        for r in results:
-            title = (r.get("title") or "").lower()
-            words = set(w for w in re.split(r'\W+', title) if len(w) >= 2)
-            title_words.append(words)
-
         for a in range(len(entries)):
             for b in range(a + 1, len(entries)):
                 idx_a, y_a, ctx_a = entries[a]
                 idx_b, y_b, ctx_b = entries[b]
                 if idx_a == idx_b:
                     continue
-                # 跨源冲突只比较不同来源：同一来源的多条结果互比只会产生
-                # "ExploitDB 与 ExploitDB" 这类噪声（还可能拿 HTTP 头残留
-                # 的 Expires/Date 假日期凭空造出"相差 N 年"）
-                if (results[idx_a].get("source", "Unknown")
-                        == results[idx_b].get("source", "Unknown")):
+                # 同源互比只产生 "ExploitDB 与 ExploitDB" 类噪声（还可能拿
+                # HTTP 头残留的 Expires/Date 假日期造出"相差 N 年"）；跨源对
+                # 还须通过「同事件」门控（语义相似度优先，缺 embedding 退回标题）
+                if not same_event(idx_a, idx_b):
                     continue
                 if abs(y_a - y_b) >= 2:
-                    # 标题关联过滤
-                    if idx_a < len(title_words) and idx_b < len(title_words):
-                        words_a = title_words[idx_a]
-                        words_b = title_words[idx_b]
-                        if words_a and words_b:
-                            overlap = len(words_a & words_b) / max(len(words_a | words_b), 1)
-                            if overlap < 0.15:
-                                continue
                     gap = abs(y_a - y_b)
                     name_a = results[idx_a].get("source", "Unknown")
                     name_b = results[idx_b].get("source", "Unknown")
@@ -733,65 +895,78 @@ class ConflictDetector:
                     })
         return conflicts
 
-    def _detect_stance(self, texts, results):
-        pos_words = {'同意', '支持', '利好', '成功', '突破', 'positive', 'success',
-                     'breakthrough', 'approve', 'benefit', 'growth', 'promising',
-                     'innovation', '领先', '进步', '优势'}
-        neg_words = {'反对', '质疑', '失败', '风险', '问题', 'negative', 'fail',
-                     'risk', 'concern', 'decline', 'loss', 'controversial',
-                     'danger', '危机', '缺陷', '隐患', '挑战'}
+    @staticmethod
+    def _sentences(text):
+        """句级切分：中英句末标点与换行（供立场画像逐句判极性）。"""
+        return [s.strip() for s in re.split(r'(?<=[。！？!?；;.])|\n+', text or "")
+                if s.strip()]
 
-        stances = []
-        for i, t in enumerate(texts):
-            t_lower = t.lower()
-            pos_count = sum(1 for w in pos_words if w in t_lower)
-            neg_count = sum(1 for w in neg_words if w in t_lower)
-            if pos_count > neg_count:
-                stances.append(('positive', pos_count - neg_count))
-            elif neg_count > pos_count:
-                stances.append(('negative', neg_count - pos_count))
-            else:
-                stances.append(('neutral', 0))
+    @classmethod
+    def _stance_profile(cls, text):
+        """句级立场画像。
 
-        # 预计算标题关键词
-        title_words = []
-        for r in results:
-            title = (r.get("title") or "").lower()
-            words = set(w for w in re.split(r'\W+', title) if len(w) >= 2)
-            title_words.append(words)
+        旧实现按全文数正/负词出现次数：长文里无关段落的正负词会把整篇
+        定性（是误报根源），也给不出可核验的摘录。改为逐句判极性、按净
+        票数定型，并取首条极性句入冲突描述。
+
+        Returns:
+            (stance, evidence) — stance ∈ {"positive", "negative", "neutral"}；
+            evidence 为支撑该立场的首条句子（neutral 时为 ""）
+        """
+        pos_count = 0
+        neg_count = 0
+        pos_evidence = ""
+        neg_evidence = ""
+        for s in cls._sentences(text):
+            sl = s.lower()
+            p = sum(1 for w in cls._POS_WORDS if w in sl)
+            n = sum(1 for w in cls._NEG_WORDS if w in sl)
+            if p > n:
+                pos_count += p - n
+                if not pos_evidence:
+                    pos_evidence = s
+            elif n > p:
+                neg_count += n - p
+                if not neg_evidence:
+                    neg_evidence = s
+        if pos_count > neg_count:
+            return "positive", pos_evidence
+        if neg_count > pos_count:
+            return "negative", neg_evidence
+        return "neutral", ""
+
+    def _detect_stance(self, texts, results, same_event):
+        profiles = [self._stance_profile(t) for t in texts]
 
         conflicts = []
-        for a in range(len(stances)):
-            for b in range(a + 1, len(stances)):
-                s_a, _ = stances[a]
-                s_b, _ = stances[b]
-                if s_a == 'positive' and s_b == 'negative':
-                    severity = 0.6
-                elif s_a == 'negative' and s_b == 'positive':
-                    severity = 0.6
-                else:
+        for a in range(len(profiles)):
+            s_a, ev_a = profiles[a]
+            if s_a == "neutral":
+                continue
+            for b in range(a + 1, len(profiles)):
+                s_b, ev_b = profiles[b]
+                if s_b == "neutral" or s_a == s_b:
                     continue
-                # 标题关联过滤
-                if a < len(title_words) and b < len(title_words):
-                    words_a = title_words[a]
-                    words_b = title_words[b]
-                    if words_a and words_b:
-                        overlap = len(words_a & words_b) / max(len(words_a | words_b), 1)
-                        if overlap < 0.15:
-                            continue
+                # 立场冲突同样只在跨源且同一事件之间成立（与 numeric/
+                # temporal 同一口径；旧实现漏了同源排除，残留「Ahmia 与
+                # Ahmia」自相矛盾类误报）
+                if not same_event(a, b):
+                    continue
+                name_a = results[a].get("source", "Unknown")
+                name_b = results[b].get("source", "Unknown")
+                ctx_a = self._flat_ctx(ev_a)
+                ctx_b = self._flat_ctx(ev_b)
                 conflicts.append({
                     "type": "stance",
-                    "severity": severity,
+                    "severity": 0.6,
                     "claim": "立场冲突",
                     "description": (
-                        f"{results[a].get('source', 'Unknown')} 与 "
-                        f"{results[b].get('source', 'Unknown')} 立场分歧 ({s_a} vs {s_b})"
+                        f"{name_a} 与 {name_b} 立场分歧 ({s_a} vs {s_b})"
+                        f"（「{ctx_a[:40]}」 vs 「{ctx_b[:40]}」）"
                     ),
                     "sources": [
-                        {"index": a,
-                         "name": results[a].get("source", "Unknown")},
-                        {"index": b,
-                         "name": results[b].get("source", "Unknown")}
+                        {"index": a, "name": name_a, "value": ctx_a[:80]},
+                        {"index": b, "name": name_b, "value": ctx_b[:80]}
                     ]
                 })
         return conflicts

@@ -24,7 +24,7 @@ MAX_HISTORY_ENTRIES = 100
 # 显式排除 scraped（抓取正文全文）：体积最大，且历史详情的任何面板都不需要它。
 SNAPSHOT_KEYS = (
     "query", "refined", "results", "filtered", "streamed_summary",
-    "credibility_data", "credibility_radar_chart", "conflicts",
+    "credibility_data", "credibility_radar_chart", "conflicts", "conflict_stats",
     "structured_summary", "kg_entities", "kg_relations", "kg_html_path",
     "kg_context", "evidence_data", "action_items", "tldr_card",
     "source_stats", "source_counts", "source_info", "query_variants",

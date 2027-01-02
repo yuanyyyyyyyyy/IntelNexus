@@ -1,0 +1,152 @@
+{
+  "id": "intel_topics",
+  "version": "2027.01",
+  "description": "威胁/事件类查询的资料主题分组码本：一级桶只做统计与跨轮对比，二级细类只做展示。改词表 = 改本文件并升 version，不改 .py。",
+  "other_share_warn": 0.15,
+  "buckets": [
+    {
+      "key": "attack_service",
+      "label": "攻击服务与招揽",
+      "role": "content",
+      "definition": "招揽、提供或售卖攻击能力的内容：雇佣黑客、黑客出租、攻击工具或恶意软件售卖、诈骗工具、黑产服务与数据交易广告。",
+      "examples": [
+        "「雇佣黑客」服务站点的报价与接单页",
+        "勒索软件附属成员（affiliate）招募帖"
+      ],
+      "counter_examples": [
+        "已经发生的攻击事件报道（归 incident_report）",
+        "漏洞技术分析文章（归 research）"
+      ],
+      "children": [
+        { "key": "hire_hacker", "label": "雇佣黑客/黑客出租" },
+        { "key": "malware_sale", "label": "恶意软件与工具售卖" },
+        { "key": "exploit_trade", "label": "漏洞与数据交易" },
+        { "key": "scam_service", "label": "诈骗与黑产服务" }
+      ]
+    },
+    {
+      "key": "defense_tech",
+      "label": "防护与技术资料",
+      "role": "content",
+      "definition": "帮助防守方加固或检测的内容：系统加固与基线配置、检测与响应方法、加密与隐私工具、面向读者的防护教程与科普。",
+      "examples": [
+        "勒索软件防护清单与备份策略指南",
+        "开源 EDR 工具的部署与规则说明"
+      ],
+      "counter_examples": [
+        "厂商发布的态势报告或周报（归 vendor_watch）",
+        "披露漏洞机理的研究（归 research）"
+      ],
+      "children": [
+        { "key": "hardening", "label": "加固与基线" },
+        { "key": "detection", "label": "检测与响应" },
+        { "key": "privacy_tool", "label": "加密与隐私工具" },
+        { "key": "tutorial", "label": "教程与科普" }
+      ]
+    },
+    {
+      "key": "incident_report",
+      "label": "事件通报",
+      "role": "content",
+      "definition": "具体发生的攻击、勒索、泄露、失陷事件的报道与通报，含受害方确认、攻击者声称负责、监管或应急机构的单起事件通告。",
+      "examples": [
+        "某医院遭勒索软件攻击致系统停摆的报道",
+        "某企业确认数据泄露的公告与影响范围"
+      ],
+      "counter_examples": [
+        "行业级态势报告（归 vendor_watch）",
+        "未针对具体事件的攻击手法科普（归 defense_tech 或 research）"
+      ],
+      "children": [
+        { "key": "ransomware", "label": "勒索事件" },
+        { "key": "breach", "label": "数据泄露" },
+        { "key": "apt", "label": "定向攻击" },
+        { "key": "outage", "label": "服务中断" }
+      ]
+    },
+    {
+      "key": "vendor_watch",
+      "label": "厂商态势与周报",
+      "role": "content",
+      "definition": "安全厂商、研究机构或行业组织定期发布的态势报告、周报月报、产品公告与安全公告（advisory）。",
+      "examples": [
+        "某厂商《2026 年度勒索软件态势报告》",
+        "月度漏洞利用观察周报"
+      ],
+      "counter_examples": [
+        "针对单个新漏洞的技术分析（归 research）",
+        "单起事件的突发报道（归 incident_report）"
+      ],
+      "children": [
+        { "key": "weekly", "label": "周报/月报" },
+        { "key": "advisory", "label": "安全公告" },
+        { "key": "vendor_news", "label": "厂商动态" }
+      ]
+    },
+    {
+      "key": "research",
+      "label": "研究与分析",
+      "role": "content",
+      "definition": "面向技术机理的内容：漏洞分析、恶意软件逆向与机理分析、攻防技术研究、数据集与工具的技术说明。",
+      "examples": [
+        "某勒索家族加密流程的逆向分析",
+        "新披露漏洞的根因与利用条件分析"
+      ],
+      "counter_examples": [
+        "面向读者的防护教程（归 defense_tech）",
+        "厂商定期周报（归 vendor_watch）"
+      ],
+      "children": [
+        { "key": "vuln_analysis", "label": "漏洞分析" },
+        { "key": "malware_analysis", "label": "恶意软件分析" },
+        { "key": "tech_research", "label": "技术研究" },
+        { "key": "dataset_tool", "label": "数据集与工具" }
+      ]
+    },
+    {
+      "key": "policy",
+      "label": "政策与合规",
+      "role": "content",
+      "definition": "法规、标准、监管要求、合规治理与执法处罚相关内容。",
+      "examples": [
+        "某国发布关键基础设施网络安全新规",
+        "监管机构对数据泄露企业的处罚通报"
+      ],
+      "counter_examples": [
+        "厂商自己的合规产品宣传（归 vendor_watch）",
+        "事件本身的技术报道（归 incident_report）"
+      ],
+      "children": [
+        { "key": "regulation", "label": "法规标准" },
+        { "key": "compliance", "label": "合规治理" },
+        { "key": "enforcement", "label": "执法处罚" }
+      ]
+    },
+    {
+      "key": "other",
+      "label": "其他（相关但未归类）",
+      "role": "other",
+      "definition": "与查询主题相关，但不属于以上任何一类，或无法确定归属：词表未覆盖的内容与不确定项都放这里，并在 subtopic 用 2~6 字自由短语说明它是什么。",
+      "examples": [
+        "与主题相关但体裁特殊的内容（招聘、恐吓信、论坛活动）"
+      ],
+      "counter_examples": [
+        "与查询主题完全无关的页面（归 noise）"
+      ],
+      "children": []
+    },
+    {
+      "key": "noise",
+      "label": "无关 / 噪音",
+      "role": "noise",
+      "definition": "与查询主题无关的页面、灌水、垃圾内容；仅在明确判断为无关时使用，不要用它代替「相关但未归类」。",
+      "examples": [
+        "论坛版规、签到帖、与主题无关的广告"
+      ],
+      "counter_examples": [
+        "相关但确定不了属于哪一类（归 other）"
+      ],
+      "children": []
+    }
+  ]
+}

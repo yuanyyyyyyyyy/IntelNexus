@@ -42,6 +42,8 @@ DATA_FILES = [
     (".streamlit/config.toml", ".streamlit"),
     # 预设数据
     ("presets", "presets"),
+    # 主题码本（威胁/事件类查询的资料主题分组词表，运行时从 JSON 读取）
+    ("intelnexus/config/topic_taxonomy.json", "intelnexus/config"),
     # 默认数据文件（首次运行的初始状态）
     # 注意：data/ 目录含用户凭据（email_settings.json 等），不打包进 EXE
     # 用户需在运行后通过 UI 配置或手动创建 data/ 目录

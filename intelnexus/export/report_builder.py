@@ -4,15 +4,17 @@
 将搜索结果、分析数据与 LLM 输出组装为结构化情报报告。
 
 架构：混合生成模式
-- 程序化生成：板块 01/03/04/05/07/14/15（确定性高、零 LLM 成本）
-- LLM 生成：板块 02/08/09/10/11/12/13（需要语义理解）
+- 程序化生成：板块 01/03/04/05/07/09/14/15（确定性高、零 LLM 成本）
+- LLM 生成：板块 02/08/10/11/12/13（需要语义理解）
 - 混合生成：板块 06 证据链分析（结论—证据节点取自 LLM 输出，可信度统计摘要
   与跨源冲突由程序化确定性补充，LLM 路径与降级路径都输出统计，不是整块消失）
+- 混合生成：板块 09 舆情与主题分布（LLM 只做逐条分类，候选集/去除/计数/百分比/
+  样本阈值由 analysis.stance 程序化完成；样本不足时不输出任何比例）
 
 15 板块结构：
  01. 报告概览          02. 核心摘要(LLM)       03. 事件画像
  04. 来源分析          05. 关键情报            06. 证据链分析(LLM)
- 07. 实体关系图谱      08. 事件演化时间线      09. 舆情趋势(LLM)
+ 07. 实体关系图谱      08. 事件演化时间线      09. 舆情与主题分布(程序化)
  10. 影响评估(LLM)     11. 风险评估(LLM)       12. 攻击面分析(LLM)
  13. 情报判断(LLM)     14. 历史关联            15. 原始证据
 """
@@ -23,6 +25,16 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from intelnexus.analysis.stance import (
+    MIN_SAMPLE,
+    QUERY_KIND_MIXED,
+    QUERY_KIND_SUBJECT,
+    QUERY_KIND_THREAT,
+    SUBJECT_COUNTED_LABELS,
+    SUBJECT_LABELS_ZH,
+    stance_lenses,
+)
+from intelnexus.config import topic_taxonomy as taxonomy
 from intelnexus.core.logger import get_logger
 from intelnexus.core.search.source_meta import summarize_empty_channels
 from intelnexus.ui.icons import icon
@@ -40,8 +52,6 @@ _SECTION_PATTERNS = {
     "evidence_chain": re.compile(
         # LLM 按模板会写出「证据链分析」标题，后缀必须可选，否则板块永远提取不到
         r'##\s*(?:六[、.]\s*)?证据链(?:\s*分析)?\s*\n+(.*?)(?=\n+##\s|$)', re.DOTALL | re.IGNORECASE),
-    "sentiment_analysis": re.compile(
-        r'##\s*(?:八[、.]\s*)?舆情趋势(?: 分析)?\s*\n+(.*?)(?=\n+##\s|$)', re.DOTALL | re.IGNORECASE),
     "impact_assessment": re.compile(
         r'##\s*(?:九[、.]\s*)?影响评估\s*\n+(.*?)(?=\n+##\s|$)', re.DOTALL | re.IGNORECASE),
     "risk_assessment": re.compile(
@@ -68,17 +78,18 @@ def _extract_llm_section(llm_output: str, key: str) -> str:
 
 
 def extract_analytical_sections(llm_output: str) -> Dict[str, str]:
-    """提取 LLM 生成的七个分析板块。
+    """提取 LLM 生成的六个分析板块。
+
+    舆情分布已改为程序化统计（analysis.stance），不再从 LLM 输出提取。
 
     Returns:
-        {"executive_summary", "evidence_chain", "sentiment_analysis",
+        {"executive_summary", "evidence_chain",
          "impact_assessment", "risk_assessment", "attack_surface",
          "intelligence_judgment"}
     """
     return {
         "executive_summary": _extract_llm_section(llm_output, "executive_summary"),
         "evidence_chain": _extract_llm_section(llm_output, "evidence_chain"),
-        "sentiment_analysis": _extract_llm_section(llm_output, "sentiment_analysis"),
         "impact_assessment": _extract_llm_section(llm_output, "impact_assessment"),
         "risk_assessment": _extract_llm_section(llm_output, "risk_assessment"),
         "attack_surface": _extract_llm_section(llm_output, "attack_surface"),
@@ -492,7 +503,8 @@ def _get_source_role(source_name: str) -> str:
 
 def build_key_intelligence(results: List[dict],
                            kg_entities: List[dict] = None,
-                           top_n: int = 10) -> str:
+                           top_n: int = 10,
+                           stance_labels: Optional[Dict[str, str]] = None) -> str:
     """板块 05：关键情报（程序化筛选 + 实体关联）。"""
     lines = ["## 五、关键情报", ""]
 
@@ -541,6 +553,10 @@ def build_key_intelligence(results: List[dict],
         lines.append(f"- **可信度**：{score:.0%}")
         if link:
             lines.append(f"- **链接**：[{link}]({link})")
+        if stance_labels and link:
+            tag = stance_labels.get(_evidence_url_key(link))
+            if tag:
+                lines.append(f"- **分组**：{tag}")
 
         if kg_entities:
             related = _find_related_entities(title, kg_entities)
@@ -1022,14 +1038,377 @@ def build_event_evolution(results: List[dict],
     return "\n".join(lines)
 
 
-def build_sentiment_analysis(llm_sections: Dict[str, str]) -> str:
-    """板块 09：舆情趋势（LLM 生成）。"""
-    content = llm_sections.get("sentiment_analysis", "")
-    if not content:
-        return "> （舆情趋势分析未生成，请检查 LLM 输出）"
-    # 清理标题
-    content = re.sub(r'^##\s*(?:八[、.]?\s*)?舆情趋势(?:分析)?\s*\n', '', content, flags=re.MULTILINE)
-    return content.strip()
+def _stance_label_name(kind: str, label: str) -> str:
+    if kind == QUERY_KIND_THREAT:
+        return taxonomy.label_of(None, label)
+    return SUBJECT_LABELS_ZH.get(label, label)
+
+
+def _clip(text: str, limit: int = 88) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    return s if len(s) <= limit else s[:limit].rstrip() + "…"
+
+
+def _normalize_stance_changes(stance_change: Any) -> List[dict]:
+    """把 stance_change（None / 单个 dict / 列表）统一成比较项列表。"""
+    if isinstance(stance_change, dict):
+        return [stance_change]
+    if isinstance(stance_change, list):
+        return [c for c in stance_change if isinstance(c, dict)]
+    return []
+
+
+_LENS_TITLES = {
+    QUERY_KIND_SUBJECT: "主体评价倾向",
+    QUERY_KIND_THREAT: "资料主题分组",
+}
+
+_MIXED_LENS_TITLES = (
+    (QUERY_KIND_SUBJECT, _LENS_TITLES[QUERY_KIND_SUBJECT]),
+    (QUERY_KIND_THREAT, _LENS_TITLES[QUERY_KIND_THREAT]),
+)
+
+
+def _fmt_delta(d: int) -> str:
+    if d > 0:
+        return f"+{d}"
+    if d < 0:
+        return str(d)
+    return "0"
+
+
+def _md_cell(text: str) -> str:
+    """表格单元格转义：竖线会破坏 Markdown 表格。"""
+    return str(text or "").replace("|", "｜").replace("\n", " ").strip()
+
+
+def _source_counts(records: List[dict]) -> List[tuple]:
+    """按来源统计条数（降序）。"""
+    counts: Dict[str, int] = {}
+    for r in records:
+        src = str(r.get("source") or "").strip()
+        if not src:
+            continue
+        counts[src] = counts.get(src, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def _bias_clause(records: List[dict], n: int) -> str:
+    """单源偏置披露：某一来源占有效样本 ≥60% 时写进结论句。"""
+    if n <= 0:
+        return ""
+    srcs = _source_counts(records)
+    if not srcs:
+        return ""
+    name, cnt = srcs[0]
+    if cnt / n < 0.6:
+        return ""
+    if cnt == n:
+        return f"本次 {n} 条全部来自同一来源 {name}，分布受采集来源主导，不等同于舆论。"
+    return (
+        f"本次 {n} 条中 {cnt} 条（{round(cnt * 100 / n)}%）来自同一来源 {name}，"
+        "分布受采集来源主导，不等同于舆论。"
+    )
+
+
+def _example_titles(records: List[dict], label: str, limit: int = 2) -> str:
+    """该组代表条目：按可信度取前 limit 条标题（纯事实，不下判断）。"""
+    rows = [r for r in records if r.get("label") == label]
+    rows.sort(
+        key=lambda r: r.get("credibility_score")
+        if isinstance(r.get("credibility_score"), (int, float)) else -1,
+        reverse=True,
+    )
+    titles = []
+    for r in rows[:limit]:
+        t = _clip(_md_cell(r.get("title") or r.get("evidence") or ""), 24)
+        if t:
+            titles.append(t)
+    return "；".join(titles) if titles else "—"
+
+
+def _subtopic_groups_line(records: List[dict], tax: Dict[str, Any]) -> str:
+    """按一级桶汇总二级细类（仅展示）：「桶 → 细类 A 2、细类 B 1；…」。
+
+    细类只来自逐条分类记录的 subtopic（子类键或自由短语），不参与统计与跨轮；
+    「无关 / 噪音」桶不展示细类。
+    """
+    if not isinstance(tax, dict):
+        return ""
+    order = list(taxonomy.bucket_keys(tax))
+    noise_key = taxonomy.role_key(tax, "noise")
+    grouped: Dict[str, Dict[str, int]] = {}
+    for r in records:
+        bucket = str(r.get("label") or "")
+        raw = str(r.get("subtopic") or "").strip()
+        if not bucket or not raw or bucket == noise_key:
+            continue
+        name = taxonomy.subtopic_display(tax, bucket, raw)
+        per = grouped.setdefault(bucket, {})
+        per[name] = per.get(name, 0) + 1
+    parts: List[str] = []
+    for bucket in order:
+        per = grouped.get(bucket)
+        if not per:
+            continue
+        items = sorted(per.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+        detail = "、".join(f"{name} {cnt}" for name, cnt in items)
+        if len(per) > 4:
+            detail += " 等"
+        parts.append(f"{taxonomy.label_of(tax, bucket)} → {detail}")
+    return "；".join(parts)
+
+
+def _render_stance_lens(lens: dict, change: Optional[dict] = None) -> List[str]:
+    """渲染单个分布（主体评价倾向 / 资料主题分组）。
+
+    固定结构：一行结论 → 一张表（有历史时多「上次 / 变化」两列）→
+    来源构成行 → 一条脚注。不重复摘录（完整条目在「十五、原始证据」）。
+    """
+    status = lens.get("status")
+    kind = lens.get("kind") or ""
+    is_threat = kind == QUERY_KIND_THREAT
+    total = int(lens.get("total_candidates") or 0)
+    n = int(lens.get("sample_n") or 0)
+    excluded = lens.get("excluded") or {}
+    off = int(excluded.get("off_subject") or 0)
+    unclassified = int(lens.get("unclassified") or 0)
+    min_sample = int(lens.get("min_sample") or MIN_SAMPLE)
+
+    lines: List[str] = []
+    if status == "unavailable":
+        reason = lens.get("reason") or "逐条分类未完成"
+        lines.append(f"> 逐条分类未完成（{_clip(reason, 60)}），本节不输出任何比例。")
+        return lines
+
+    if status == "insufficient":
+        lines.append(
+            f"> 有效样本 {n} 条（少于下限 {min_sample} 条），不做分组、不输出比例。"
+        )
+        return lines
+
+    counts = lens.get("counts") or {}
+    pct = lens.get("pct") or {}
+    weighted = lens.get("weighted_pct")
+    tx = taxonomy.get_taxonomy() if is_threat else None
+    order = list(taxonomy.bucket_keys(tx)) if is_threat else list(SUBJECT_COUNTED_LABELS)
+    records = [r for r in (lens.get("records") or [])
+               if isinstance(r, dict) and r.get("label") in order]
+
+    # 码本版本不同的分类结果（旧缓存/旧快照）不混进当前口径：宁可不报数
+    if is_threat:
+        cur_ver = taxonomy.version_label(tx)
+        lens_ver = str(lens.get("taxonomy_version") or "")
+        if lens_ver and lens_ver != cur_ver:
+            lines.append(
+                f"> 分类结果来自旧版词表（{lens_ver}），与当前 {cur_ver} 不一致，"
+                "本节不输出比例（请重新运行分类）。"
+            )
+            return lines
+
+    # 旧版「信源类型」分类结果（缓存/旧快照）与当前主题词表不重叠：宁可不报数
+    total_counted = sum(
+        int(v) for v in counts.values() if isinstance(v, (int, float))
+    )
+    if total_counted > 0 and not any(int(counts.get(k, 0)) > 0 for k in order):
+        lines.append("> 分类结果与当前口径不一致，本节不输出比例（请重新运行分类）。")
+        return lines
+
+    change = change if isinstance(change, dict) else None
+    delta = change.get("delta") if change and isinstance(change.get("delta"), dict) else {}
+    prev_pct = change.get("from_pct") if change and isinstance(change.get("from_pct"), dict) else {}
+    if not delta:
+        change, delta, prev_pct = None, {}, {}
+
+    visible = [
+        k for k in order
+        if int(counts.get(k, 0)) > 0 or int(prev_pct.get(k, 0)) > 0
+    ]
+    folded = [k for k in order if k not in visible]
+    if not visible:
+        visible = list(order)
+
+    non_top = set(taxonomy.non_top_keys(tx)) if is_threat else set()
+    pool = [k for k in visible if k not in non_top] or visible
+    top = max(pool, key=lambda k: (int(counts.get(k, 0)), int(pct.get(k, 0))))
+    top_name = _stance_label_name(kind, top)
+    top_count = int(counts.get(top, 0))
+    top_pct = int(pct.get(top, 0))
+
+    if is_threat:
+        lead = f"{n} 条资料分 {len(visible)} 组，最多的是「{top_name}」{top_count} 条（{top_pct}%）"
+    else:
+        rest = " · ".join(
+            f"{_stance_label_name(kind, k)} {int(pct.get(k, 0))}%"
+            for k in visible if k != top
+        )
+        lead = f"共 **{n}** 条有效样本：**{top_name}最多 {top_pct}%**（{top_count} 条）"
+        if rest:
+            lead += f" · {rest}"
+    if change:
+        prev_date = str(change.get("from_timestamp") or "")[:10]
+        lead += f"；较 {prev_date}：{top_name} {_fmt_delta(int(delta.get(top, 0)))} 个百分点"
+    lead += "。"
+    bias = _bias_clause(records, n)
+    if bias:
+        lead += bias
+    lines.append(lead)
+    lines.append("")
+
+    headers = ["主题" if is_threat else "倾向", "条数", "占比"]
+    aligns = ["---", "---:", "---:"]
+    if weighted:
+        headers.append("可信度加权")
+        aligns.append("---:")
+    if change:
+        headers.extend(["上次", "变化"])
+        aligns.extend(["---:", "---:"])
+    if records:
+        headers.append("代表条目（示例）")
+        aligns.append("---")
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("|" + "|".join(aligns) + "|")
+    for k in visible:
+        row = [
+            _stance_label_name(kind, k),
+            str(int(counts.get(k, 0))),
+            f"{int(pct.get(k, 0))}%",
+        ]
+        if weighted:
+            row.append(f"{int(weighted.get(k, 0))}%")
+        if change:
+            row.append(f"{int(prev_pct.get(k, 0))}%")
+            row.append(_fmt_delta(int(delta.get(k, 0))))
+        if records:
+            row.append(_example_titles(records, k))
+        lines.append("| " + " | ".join(row) + " |")
+    lines.append("")
+
+    if is_threat:
+        sub_txt = _subtopic_groups_line(records, tx)
+        if sub_txt:
+            lines.append(f"> 细类（仅展示，不参与统计与跨轮）：{sub_txt}")
+            lines.append("")
+        other_key = taxonomy.role_key(tx, "other")
+        other_count = int(counts.get(other_key, 0))
+        warn = taxonomy.other_share_warn(tx)
+        if n > 0 and other_count >= 2 and other_count / n >= warn:
+            lines.append(
+                f"> 词表缺口提示：「{taxonomy.label_of(tx, other_key)}」{other_count} 条"
+                f"（{round(other_count * 100 / n)}%）≥ {round(warn * 100)}%，"
+                "建议把上面的自由细类评估后加入码本（升 version）。"
+            )
+            lines.append("")
+
+    srcs = _source_counts(records)
+    if srcs:
+        src_txt = " · ".join(f"{name} {cnt}" for name, cnt in srcs[:5])
+        if len(srcs) > 5:
+            src_txt += f" 等 {len(srcs)} 个来源"
+        lines.append(f"> 来源构成：{src_txt}；完整渠道分布见「四、来源分析」。")
+        lines.append("")
+
+    foot_parts: List[str] = []
+    if is_threat:
+        foot_parts.append(
+            f"口径：资料主题分组（威胁/事件类不做正负评价，按内容主题归入 "
+            f"{len(taxonomy.content_keys(tx))} 类一级词表 {taxonomy.version_label(tx)}；"
+            f"「{taxonomy.label_of(tx, taxonomy.role_key(tx, 'other'))}」与"
+            f"「{taxonomy.label_of(tx, taxonomy.role_key(tx, 'noise'))}」为兜底组，不参与「最多」结论）"
+        )
+    else:
+        foot_parts.append("口径：对查询主体的评价倾向（正面 / 中性 / 负面）")
+    foot_parts.append("LLM 逐条打标签、代码计数（占比按条数，可信度加权按 credibility_score 归一）")
+    if is_threat:
+        foot_parts.append(f"有效样本 {n} 条 = 候选 {total} − 未分类 {unclassified}")
+    else:
+        foot_parts.append(
+            f"有效样本 {n} 条 = 候选 {total} − 非目标主体 {off} − 未分类 {unclassified}"
+        )
+    if weighted is None:
+        foot_parts.append("部分记录缺少可信度评分，未输出加权口径")
+    if folded:
+        names = " / ".join(_stance_label_name(kind, k) for k in folded)
+        foot_parts.append(
+            f"其余 {len(folded)} 类（{names}）{'两次' if change else '本次'}均为 0，已省略"
+        )
+    if change:
+        prev_date = str(change.get("from_timestamp") or "")[:10]
+        foot_parts.append(
+            f"变化为与 {prev_date} 快照（N={change.get('from_sample_n', '?')}）比较的百分点差，"
+            "两次分母为各自有效样本、非同一批资料"
+        )
+    if is_threat:
+        foot_parts.append("分组标签同时挂在「五、关键情报」每条与「十五、原始证据」上，完整条目见板块十五")
+    foot_parts.append("样本为检索结果，不代表总体舆论")
+    lines.append("> " + "；".join(foot_parts) + "。")
+    return lines
+
+
+def _stance_label_map(stance_data: Optional[dict]) -> Dict[str, str]:
+    """逐条分类记录 -> 「URL 归一键 → 分组标签」映射（供板块五/十五挂标签）。"""
+    if not isinstance(stance_data, dict):
+        return {}
+    found: Dict[str, List[str]] = {}
+    for lens in stance_lenses(stance_data):
+        kind = lens.get("kind") or ""
+        for r in lens.get("records") or []:
+            if not isinstance(r, dict):
+                continue
+            key = _evidence_url_key(str(r.get("url") or ""))
+            if not key:
+                continue
+            label = str(r.get("label") or "")
+            if kind == QUERY_KIND_THREAT:
+                name = taxonomy.label_of(None, label) if label else ""
+                piece = f"主题：{name}" if name else ""
+            else:
+                name = SUBJECT_LABELS_ZH.get(label)
+                piece = f"倾向：{name}" if name and label != "off_subject" else ""
+            if piece and piece not in found.setdefault(key, []):
+                found[key].append(piece)
+    return {k: " · ".join(v) for k, v in found.items() if v}
+
+
+def build_stance_analysis(stance_data: Optional[dict],
+                          stance_change: Any = None) -> str:
+    """板块 09：舆情与主题分布（程序化聚合，LLM 仅做逐条分类/打标签）。
+
+    数据的生成规则见 :mod:`intelnexus.analysis.stance`：
+    - 分母由代码从相关性过滤后的候选集确定，不采信 LLM 自报的样本规模；
+    - 样本低于阈值时不渲染任何百分比；报告里的比例均可由逐条记录复算；
+    - 传入 ``stance_change``（两次有效同口径快照的对比项，单条 dict 或列表）时，
+      在同一张表里多出「上次 / 变化」两列，不再另起一张对比表；
+    - ``kind == "mixed"`` 时并列渲染「主体评价倾向」与「资料主题分组」两个
+      独立口径（各自的阈值与对比列），不混算一份比例。
+    """
+    if not stance_data:
+        return "> 本次未执行逐条评价分类，不输出舆情比例。"
+
+    changes = _normalize_stance_changes(stance_change)
+    change_by_kind = {str(c.get("kind") or ""): c for c in changes}
+
+    if stance_data.get("kind") == QUERY_KIND_MIXED and isinstance(stance_data.get("lenses"), dict):
+        lines: List[str] = [
+            "> 本主题同时涉及主体与事件，按两个口径分别统计：两套分母、各自阈值，不可相加。",
+            "",
+        ]
+        for lens_kind, title in _MIXED_LENS_TITLES:
+            lens = stance_data["lenses"].get(lens_kind)
+            if not isinstance(lens, dict):
+                continue
+            lines.append(f"### {title}")
+            lines.append("")
+            lines.extend(_render_stance_lens(lens, change_by_kind.get(lens_kind)))
+            lines.append("")
+        return "\n".join(lines).strip()
+
+    kind = str(stance_data.get("kind") or "")
+    title = _LENS_TITLES.get(kind, "分布")
+    lines = [f"### {title}", ""]
+    lines.extend(_render_stance_lens(stance_data, change_by_kind.get(kind)))
+    return "\n".join(lines).strip()
+
 
 
 def build_impact_assessment(llm_sections: Dict[str, str]) -> str:
@@ -1158,6 +1537,39 @@ def build_event_history(event_changes: Optional[dict] = None,
                      "不等同于风险等级升高或降低。")
         lines.append("")
 
+    # 舆情分布变化（详细对比表在板块 09，此处只给摘要行；混合口径会有两行）
+    stance_changes = _normalize_stance_changes(event_changes.get("stance_change"))
+    multi_lens = len(stance_changes) > 1
+    for sc in stance_changes:
+        delta = sc.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        kind = str(sc.get("kind") or "")
+        from_pct = sc.get("from_pct") or {}
+        to_pct = sc.get("to_pct") or {}
+        parts = []
+        for key, d in delta.items():
+            if int(d) == 0:
+                continue
+            sign = "+" if int(d) > 0 else ""
+            parts.append(
+                f"{_stance_label_name(kind, key)} {int(from_pct.get(key, 0))}% → "
+                f"{int(to_pct.get(key, 0))}%（{sign}{int(d)}）"
+            )
+        if not parts:
+            continue
+        has_changes = True
+        prev_ts = str(sc.get("from_timestamp") or "")[:10]
+        lens_name = ""
+        if multi_lens:
+            lens_name = "·主体评价" if kind == QUERY_KIND_SUBJECT else (
+                "·主题分组" if kind == QUERY_KIND_THREAT else f"·{kind}")
+        prefix = f"**舆情分布变化{lens_name}**"
+        if prev_ts:
+            prefix += f"（较 {prev_ts} 快照）"
+        lines.append(prefix + "：" + "；".join(parts))
+        lines.append("")
+
     new_findings = event_changes.get("new_findings", [])
     if new_findings:
         has_changes = True
@@ -1220,7 +1632,8 @@ def _evidence_fallback_title(text: str, max_len: int = 40) -> str:
 
 
 def build_evidence_appendix(scraped: Dict[str, str],
-                            results: List[dict] = None) -> str:
+                            results: List[dict] = None,
+                            stance_labels: Optional[Dict[str, str]] = None) -> str:
     """板块 14：原始证据（程序化生成）。
 
     条目以「标题」为主行（来源域名次之，URL 单列可复制）：URL 只是溯源
@@ -1302,6 +1715,10 @@ def build_evidence_appendix(scraped: Dict[str, str],
         # 完整链接优先保留在 URL 行（可复制），解析不出真实地址的包装壳显式标注
         flag = "（跳转包装，未解析）" if _is_unresolved_wrapper(url) else ""
         lines.append(f"- URL：`{url}`{flag}")
+        if stance_labels:
+            tag = stance_labels.get(_evidence_url_key(url))
+            if tag:
+                lines.append(f"- 分组：{tag}")
         status = "已抓取全文" if src["has_content"] else "仅元数据"
         if src.get("weak"):
             status += " · 弱相关（未纳入结论推导）"
@@ -1333,6 +1750,7 @@ def build_intelligence_report(
     event_changes: Optional[dict] = None,
     risk_level: Optional[str] = None,
     risk_reason: str = "",
+    stance_data: Optional[dict] = None,
 ) -> str:
     """组装完整的情报搜索报告。
 
@@ -1340,7 +1758,7 @@ def build_intelligence_report(
         query: 用户查询
         search_mode: 搜索模式
         model: LLM 模型名
-        llm_output: LLM 生成的原始报告（含 6 个分析板块）
+        llm_output: LLM 生成的原始报告（含 LLM 分析板块；舆情分布不走 LLM）
         results: 搜索结果列表
         source_counts: 来源计数
         source_stats: 来源状态
@@ -1352,12 +1770,22 @@ def build_intelligence_report(
         scraped: 抓取的网页内容
         report_id: 自定义报告编号
         event_changes: 历史事件变化检测数据
+        stance_data: 程序化舆情分布数据（见 analysis.stance.analyze_stance）
 
     Returns:
         完整的 Markdown 报告字符串
     """
-    # 1. 提取 LLM 生成的六个分析板块
+    # 1. 提取 LLM 生成的六个分析板块（舆情分布由 stance_data 程序化生成）
     llm_sections = extract_analytical_sections(llm_output)
+
+    # 跨轮舆情对比：只有两次有效同口径快照才存在 stance_change；
+    # 板块名固定为「舆情与主题分布」，不随有无历史改名（有无对比由表列体现）。
+    stance_change = (
+        event_changes.get("stance_change")
+        if isinstance(event_changes, dict) else None
+    )
+    stance_heading = "## 九、舆情与主题分布"
+    stance_labels = _stance_label_map(stance_data)
 
     result_count = len(results) if results else 0
 
@@ -1383,7 +1811,7 @@ def build_intelligence_report(
         "",
         "---",
         "",
-        build_key_intelligence(results, kg_entities),
+        build_key_intelligence(results, kg_entities, stance_labels=stance_labels),
         "",
         "---",
         "",
@@ -1399,13 +1827,14 @@ def build_intelligence_report(
         "",
         "---",
         "",
-        # LLM 板块
-        "## 九、舆情趋势",
+        # 程序化板块（LLM 逐条分类 + 代码聚合，见 analysis.stance）
+        stance_heading,
         "",
-        build_sentiment_analysis(llm_sections),
+        build_stance_analysis(stance_data, stance_change),
         "",
         "---",
         "",
+        # LLM 板块
         "## 十、影响评估",
         "",
         build_impact_assessment(llm_sections),
@@ -1428,7 +1857,7 @@ def build_intelligence_report(
         "---",
         "",
         # 程序化板块
-        build_evidence_appendix(scraped or {}, results),
+        build_evidence_appendix(scraped or {}, results, stance_labels=stance_labels),
     ]
 
     return "\n".join(sections)

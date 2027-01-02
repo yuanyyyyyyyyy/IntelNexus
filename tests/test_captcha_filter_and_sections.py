@@ -59,26 +59,36 @@ class TestEntityNoiseFilter:
 
 
 class TestEvidenceChainMandatory:
-    def test_validate_counts_evidence_chain(self):
+    def test_validate_counts_required_sections(self):
         from intelnexus.core.llm.core import _validate_llm_output
         filler = "这是一段足够长的分析正文，用于通过输出长度下限校验。" * 3
         output = (
             "## 二、核心摘要\n" + filler + "\n"
             "## 六、证据链\n" + filler + "\n"
-            "## 八、舆情趋势\n" + filler + "\n"
             "## 九、影响评估\n" + filler + "\n"
         )
-        assert _validate_llm_output(output) == 4
+        assert _validate_llm_output(output) == 3
+
+    def test_sentiment_section_no_longer_required(self):
+        """舆情分布已改为程序化统计，LLM 输出即使不含该板块也应通过计数。"""
+        from intelnexus.core.llm.core import _validate_llm_output
+        filler = "这是一段足够长的分析正文，用于通过输出长度下限校验。" * 3
+        output = (
+            "## 二、核心摘要\n" + filler + "\n"
+            "## 六、证据链\n" + filler + "\n"
+            "## 九、影响评估\n" + filler + "\n"
+        )
+        assert "舆情" not in output
+        assert _validate_llm_output(output) == 3
 
     def test_validate_without_evidence_chain(self):
         from intelnexus.core.llm.core import _validate_llm_output
         filler = "这是一段足够长的分析正文，用于通过输出长度下限校验。" * 3
         output = (
             "## 二、核心摘要\n" + filler + "\n"
-            "## 八、舆情趋势\n" + filler + "\n"
             "## 九、影响评估\n" + filler + "\n"
         )
-        assert _validate_llm_output(output) == 3
+        assert _validate_llm_output(output) == 2
 
     def test_short_output_returns_zero(self):
         from intelnexus.core.llm.core import _validate_llm_output

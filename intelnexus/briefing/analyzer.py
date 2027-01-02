@@ -12,11 +12,22 @@ from typing import Dict, List, Optional
 from datetime import datetime, timedelta
 
 from intelnexus.briefing.config import (
-    WATCH_CATEGORIES, BRIEFING_CONFIG,
+    WATCH_CATEGORIES, BRIEFING_CONFIG, get_all_categories,
     # 关注点分组定义在 config，与推送板块归属共用同一份真理，禁止在此重复定义
     AI_DYNAMIC_CATS, CYBER_DYNAMIC_CATS, CVE_CATS,
     POLICY_CATS, ATTACK_CATS, PROTECTION_CATS,
 )
+
+
+def _category_name(category_id: str) -> str:
+    """关注点展示名：读运行时可配置的关注点表（含用户覆盖与自建），回退代码默认。"""
+    try:
+        cfg = get_all_categories().get(category_id)
+        if isinstance(cfg, dict) and cfg.get("name"):
+            return cfg["name"]
+    except Exception:
+        pass
+    return WATCH_CATEGORIES.get(category_id, {}).get("name", category_id)
 from intelnexus.briefing.prompts import get_prompt
 from intelnexus.briefing.templates import (
     render_markdown_briefing,
@@ -397,14 +408,18 @@ class AIBriefingAnalyzer:
                 scraped[url] = text
 
         try:
-            from intelnexus.analysis.credibility import SourceScorer, ConflictDetector
+            from intelnexus.analysis.credibility import (
+                SourceScorer, ConflictDetector, encode_scraped_embeddings,
+            )
             scorer = SourceScorer()
             scored = scorer.evaluate(
                 [dict(r, **{"url": r.get("url") or r.get("link", "")}) for r in all_items],
                 scraped
             )
             detector = ConflictDetector()
-            conflicts = detector.detect(scored, scraped)
+            conflicts = detector.detect(
+                scored, scraped,
+                emb_by_url=encode_scraped_embeddings(scraped))
         except Exception as e:
             logger.warning(f"可信度概览评估失败，降级跳过: {e}")
             return ""
@@ -1593,7 +1608,7 @@ class AIBriefingAnalyzer:
         """生成趋势研判与防护建议"""
         highlights = []
         for category, results in collected_data.items():
-            cat_name = WATCH_CATEGORIES.get(category, {}).get("name", category)
+            cat_name = _category_name(category)
             if results:
                 highlights.append(f"{cat_name}: {len(results)}条信息")
 
@@ -1744,8 +1759,7 @@ class AIBriefingAnalyzer:
         # 覆盖范围：从 categories 提取
         cat_names = []
         for cat_id in collected_data:
-            cat_info = WATCH_CATEGORIES.get(cat_id, {})
-            name = cat_info.get("name", cat_id)
+            name = _category_name(cat_id)
             if name not in cat_names:
                 cat_names.append(name)
         coverage = "、".join(cat_names) if cat_names else "全部类目"
@@ -1847,7 +1861,7 @@ class AIBriefingAnalyzer:
         # 4. 基于采集量的风险提示：某类目条目超过 50 条表明该议题热度异常升高
         for cat_id, items in collected_data.items():
             if len(items) >= 50:
-                cat_name = WATCH_CATEGORIES.get(cat_id, {}).get("name", cat_id)
+                cat_name = _category_name(cat_id)
                 alerts.append({
                     "level": "⚠️ 关注",
                     "event": f"「{cat_name}」本期采集到 {len(items)} 条情报，热度显著升高",
@@ -1908,8 +1922,7 @@ class AIBriefingAnalyzer:
             sorted_topics = sorted(topic_freq.items(), key=lambda x: x[1], reverse=True)
             lines = []
             for cat_id, count in sorted_topics[:3]:
-                cat_info = WATCH_CATEGORIES.get(cat_id, {})
-                cat_name = cat_info.get("name", cat_id)
+                cat_name = _category_name(cat_id)
                 lines.append(f"**建议关注：** {cat_name}")
                 lines.append(f"原因：本期采集到 {count} 条相关情报")
                 lines.append("")

@@ -22,12 +22,25 @@ Event Store Module
           "risk_level": "低|中|高",
           "key_findings": ["发现1", "发现2"],
           "source_count": N,
-          "result_count": N
+          "result_count": N,
+          "stance": [
+            {"kind": "subject", "status": "ok", "sample_n": N,
+             "pct": {"support": 33, ...}, "counts": {"support": 4, ...}},
+            {"kind": "threat", "status": "ok", "sample_n": N,
+             "pct": {"attack_service": 40, ...}, "counts": {...}}
+          ]
         }
       ]
     }
   }
 }
+
+stance 字段可选（旧快照没有），由 ``analysis.stance.summarize_stance_snapshot``
+生成，是一个「口径列表」：主体/威胁单一查询一条，混合查询两条；只在有效样本
+达到阈值、确实产出百分比时写入。兼容早期单口径 dict 写法。跨轮对比按 kind
+各自向前找「最近一次同 kind 且 status=ok」的快照，样本不足/不可用的记录不参与。
+威胁口径额外带 ``taxonomy_version``（主题码本版本），版本不同或旧快照没有版本
+号时不做跨轮对比，避免把两套词表的百分比错配相减。
 """
 
 import json
@@ -38,6 +51,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from intelnexus.analysis.stance import QUERY_KIND_THREAT
 from intelnexus.core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -86,6 +100,95 @@ def _save_store(store: Dict[str, Any]) -> None:
         tmp_path.replace(_STORE_PATH)
     except OSError as e:
         logger.error(f"事件存储保存失败: {e}")
+
+
+def _normalize_stance_lenses(raw: Any) -> List[Dict[str, Any]]:
+    """把快照里的 stance 统一成口径列表（兼容早期单口径 dict 写法）。"""
+    if isinstance(raw, dict):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [x for x in raw if isinstance(x, dict)]
+    return []
+
+
+def _compute_stance_change(
+    snapshots: List[Dict[str, Any]], new_snapshot: Dict[str, Any]
+) -> Optional[List[Dict[str, Any]]]:
+    """逐个口径对比最近一次有效舆情分布快照与本次快照。
+
+    - 每个口径（kind）各自向前找「同 kind 且 status=ok」的最近快照比较；
+      中间样本不足/不可用/缺该口径的快照跳过。
+    - 某个口径没有可比较的历史时跳过该口径；全部无法比较返回 None。
+    - 返回差值的列表（单一口径一条，混合口径最多两条），渲染在
+      report_builder 层完成。
+    """
+    new_lenses = _normalize_stance_lenses(new_snapshot.get("stance"))
+    if not new_lenses:
+        return None
+
+    results: List[Dict[str, Any]] = []
+    for nl in new_lenses:
+        if nl.get("status") != "ok":
+            continue
+        kind = str(nl.get("kind") or "")
+        new_pct = nl.get("pct")
+        if not isinstance(new_pct, dict) or not new_pct:
+            continue
+
+        prev_snap: Optional[Dict[str, Any]] = None
+        prev_stance: Optional[Dict[str, Any]] = None
+        for snap in reversed(snapshots):
+            for pl in _normalize_stance_lenses(snap.get("stance")):
+                if pl.get("status") == "ok" and str(pl.get("kind") or "") == kind:
+                    prev_snap, prev_stance = snap, pl
+                    break
+            if prev_stance is not None:
+                break
+        if prev_stance is None or prev_snap is None:
+            continue
+
+        if kind == QUERY_KIND_THREAT:
+            new_ver = str(nl.get("taxonomy_version") or "")
+            prev_ver = str(prev_stance.get("taxonomy_version") or "")
+            # 码本版本不同（或旧快照没有版本号）不做跨轮对比：
+            # 避免把两套词表的百分比相减（键含义不同、缺项被当 0）
+            if not new_ver or new_ver != prev_ver:
+                continue
+
+        prev_pct = prev_stance.get("pct")
+        if not isinstance(prev_pct, dict):
+            continue
+        keys = [k for k in prev_pct if k in new_pct]
+        if not keys:
+            continue
+
+        try:
+            delta = {k: int(new_pct[k]) - int(prev_pct[k]) for k in keys}
+            from_pct = {k: int(prev_pct[k]) for k in keys}
+            to_pct = {k: int(new_pct[k]) for k in keys}
+            from_n = int(prev_stance.get("sample_n") or 0)
+            to_n = int(nl.get("sample_n") or 0)
+        except (TypeError, ValueError):
+            continue
+
+        prev_ts = str(prev_snap.get("timestamp") or "")
+        days_between = 0
+        try:
+            days_between = max(0, (datetime.now() - datetime.fromisoformat(prev_ts)).days)
+        except (TypeError, ValueError):
+            pass
+
+        results.append({
+            "kind": kind,
+            "from_timestamp": prev_ts,
+            "from_sample_n": from_n,
+            "to_sample_n": to_n,
+            "from_pct": from_pct,
+            "to_pct": to_pct,
+            "delta": delta,
+            "days_between": days_between,
+        })
+    return results or None
 
 
 class EventStore:
@@ -177,6 +280,12 @@ class EventStore:
                 "heat_change": "+35" | "-10" | None,
                 "risk_change": "低 → 中" | None,
                 "new_findings": ["新发现1", ...],
+                "stance_change": [
+                    {"kind": "subject",
+                     "from_timestamp": "...", "from_pct": {...}, "to_pct": {...},
+                     "delta": {...}, "days_between": N},
+                    {"kind": "threat", ...}  # 仅混合口径可能出现第二条
+                ] | None,
                 "search_count": N,
                 "days_since_last": N,
             }
@@ -193,6 +302,7 @@ class EventStore:
             "new_findings": [],
             "search_count": self.get_event(topic).get("search_count", 0),
             "days_since_last": 0,
+            "stance_change": None,
         }
 
         # 身份状态变化
@@ -236,6 +346,11 @@ class EventStore:
             ).days
         except (KeyError, ValueError):
             pass
+
+        # 舆情分布变化（与最近一次有效 stance 快照比较，样本不足的不参与）
+        event = self.get_event(topic) or {}
+        changes["stance_change"] = _compute_stance_change(
+            event.get("snapshots", []) or [], new_snapshot)
 
         return changes
 
